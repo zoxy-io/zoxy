@@ -63,11 +63,11 @@ const init_attempts_max: u8 = 5;
 /// `listeners_reserved` is what the old `listeners_max` used to supply
 /// implicitly: contract tests bind a handful of sockets, so a small fixed
 /// reservation covers every scenario here.
-const listeners_reserved: u32 = 8;
+pub const listeners_reserved: u32 = 8;
 /// Every test ring registers a small provided-buffer group, sized so the
 /// group tests can exhaust it on purpose while the rest never notice it.
-const buffer_group_count: u32 = 2;
-const buffer_group_bytes: u32 = 512;
+pub const buffer_group_count: u32 = 2;
+pub const buffer_group_bytes: u32 = 512;
 
 fn initTestIo(xev_io: *XevIo, arena: std.mem.Allocator, cq_entries: u32) !void {
     var attempt: u8 = 1;
@@ -312,7 +312,7 @@ test "contract: echo on XevIo over real loopback" {
 /// `NoBuffers` delivered as a completion; a returned buffer is selectable
 /// again; and EOF consumes nothing. Driven under the SimIo adversary
 /// (splits every delivery) and over XevIo's real loopback alike.
-fn GroupContract(comptime IoType: type) type {
+pub fn GroupContract(comptime IoType: type) type {
     Io.assertIoInterface(IoType);
     return struct {
         io: *IoType,
@@ -414,7 +414,7 @@ fn GroupContract(comptime IoType: type) type {
 
 /// The story needs a group of exactly two 512-byte buffers — what the
 /// XevIo test harness registers, and what the SimIo variant passes.
-fn runGroupContract(comptime IoType: type, io: *IoType) !void {
+pub fn runGroupContract(comptime IoType: type, io: *IoType) !void {
     const Contract = GroupContract(IoType);
     var c: Contract = .{ .io = io };
     const listener = try io.listen(&.{ .ip = try std.Io.net.IpAddress.parseLiteral("127.0.0.1:0") }, null);
@@ -504,7 +504,7 @@ const random_sentinel: u8 = 0xAA;
 /// byte of the request is written, and two draws do not repeat. Key
 /// material is the one thing the data path cannot check for itself — a
 /// stuck source produces a handshake that looks perfectly well-formed.
-fn runRandomContract(comptime IoType: type, io: *IoType) !void {
+pub fn runRandomContract(comptime IoType: type, io: *IoType) !void {
     var draws: [random_draws][Io.random_bytes_max]u8 = @splat(@splat(random_sentinel));
     for (&draws) |*draw| {
         io.fillRandom(draw[0..]);
@@ -1470,7 +1470,7 @@ test "xevio: the listener table reserves a slot for the admin listener" {
 /// Asked of the kernel rather than reasoned about: on io_uring the armed
 /// recv completes `EndOfStream`, which is the shape `SimIo` already
 /// modelled for a FIN.
-fn runReadShutdownContract(comptime IoType: type, io: *IoType) !void {
+pub fn runReadShutdownContract(comptime IoType: type, io: *IoType) !void {
     const Contract = GroupContract(IoType);
     var c: Contract = .{ .io = io };
     const listener = try io.listen(&.{ .ip = try std.Io.net.IpAddress.parseLiteral("127.0.0.1:0") }, null);
@@ -1537,7 +1537,7 @@ test "contract: a read-half shutdown forces an armed recv on XevIo" {
 /// last armed receive is then cancelled, which is how a drain closes a
 /// datagram socket, and both sockets close. Without an adversary every
 /// datagram must make the round trip whole.
-fn DatagramScenario(comptime IoType: type) type {
+pub fn DatagramScenario(comptime IoType: type) type {
     Io.assertIoInterface(IoType);
     return struct {
         io: *IoType,
@@ -1569,7 +1569,7 @@ fn DatagramScenario(comptime IoType: type) type {
             return std.fmt.bufPrint(out, "datagram-{d:0>2}", .{index}) catch unreachable;
         }
 
-        fn start(scenario: *Self, address: std.Io.net.IpAddress) !void {
+        pub fn start(scenario: *Self, address: std.Io.net.IpAddress) !void {
             scenario.server = try scenario.io.udpBind(address);
             scenario.server_address = scenario.io.udpAddress(scenario.server);
             assert(scenario.server_address.getPort() != 0);
@@ -1643,7 +1643,7 @@ fn DatagramScenario(comptime IoType: type) type {
             scenario.io.udpClose(scenario.client);
         }
 
-        fn verify(scenario: *const Self) !void {
+        pub fn verify(scenario: *const Self) !void {
             try std.testing.expectEqual(datagram_count, scenario.sent);
             try std.testing.expectEqual(datagram_count, scenario.echoed);
             try std.testing.expectEqual(datagram_count, scenario.received);
@@ -1684,7 +1684,7 @@ test "contract: datagram echo on XevIo over real loopback" {
 /// One segmented send (UDP GSO) of three datagrams, two of `segment`
 /// octets and a shorter last one: the receiver must see three datagrams,
 /// in order, each its own slice of what was sent.
-fn SegmentScenario(comptime IoType: type) type {
+pub fn SegmentScenario(comptime IoType: type) type {
     Io.assertIoInterface(IoType);
     return struct {
         io: *IoType,
@@ -1708,7 +1708,7 @@ fn SegmentScenario(comptime IoType: type) type {
 
         /// False when the backend cannot segment on this socket: nothing
         /// is sent, and the caller skips.
-        fn start(scenario: *Self, address: std.Io.net.IpAddress) !bool {
+        pub fn start(scenario: *Self, address: std.Io.net.IpAddress) !bool {
             scenario.server = try scenario.io.udpBind(address);
             scenario.server_address = scenario.io.udpAddress(scenario.server);
             scenario.client = try scenario.io.udpBind(address);
@@ -1752,7 +1752,7 @@ fn SegmentScenario(comptime IoType: type) type {
             scenario.io.udpClose(scenario.client);
         }
 
-        fn verify(scenario: *const Self) !void {
+        pub fn verify(scenario: *const Self) !void {
             try std.testing.expectEqual(@as(u32, scenario.burst.len), scenario.sent);
             try std.testing.expectEqual(datagram_count, scenario.received);
             try std.testing.expectEqual(@as(u8, 0), scenario.mismatched);
@@ -1880,4 +1880,9 @@ test "simio: the datagram adversary drops, doubles, corrupts and rebinds" {
     const rebound = try sendOneDatagram(.{ .udp_rebind_percent = 100 }, 7);
     try std.testing.expectEqual(@as(u8, 1), rebound.copies);
     try std.testing.expect(rebound.last_peer_port != clean.last_peer_port);
+}
+
+// The ZevIo scenarios run only in a build that has zev (`-Dio-backend=zev`).
+test {
+    if (comptime @import("io_options").backend == .zev) _ = @import("zev_contract_test.zig");
 }

@@ -67,6 +67,11 @@ const boundaries = [_]Boundary{
         .message = "xev may only be imported under src/io/ (DESIGN.md §4)",
     },
     .{
+        .needle = "@import(\"zev\")",
+        .confined_to = "io/",
+        .message = "zev may only be imported under src/io/ (DESIGN.md §4)",
+    },
+    .{
         .needle = "@import(\"zssl\")",
         .confined_to = "tls/",
         .message = "zssl may only be imported under src/tls/ — the crypto boundary (DESIGN.md §4)",
