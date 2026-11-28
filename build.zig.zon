@@ -197,11 +197,21 @@
             .hash = "libxev-0.0.0-86vtcxuDFAB_NXH5YretjkCVWx8-MGlWxZ4fp_GZ1C_7",
         },
         // zev (zoxy-io/zev): the event loop the report's first adoption step
-        // runs behind the seam, selected by `-Dio-backend=zev`. A path while
-        // the adapter is measured A/B against the libxev fork; it becomes a
-        // hash-pinned, audited dependency like the rest before it ships.
-        // Lazy: only `-Dio-backend=zev` needs it, so no other build does.
-        .zev = .{ .path = "../zev", .lazy = true },
+        // runs behind the seam, selected by `-Dio-backend=zev`, while the
+        // adapter is measured A/B against the libxev fork. Pinned by content
+        // hash like the rest, at zev's main 3102a73 — the library commit
+        // 241e26d plus two documentation commits — which this adapter's
+        // contract suite and live gate were run against. Lazy: only
+        // `-Dio-backend=zev` needs it, so no other build fetches it.
+        //
+        // zoxy-io/zev is private as of this pin, so a machine without access
+        // cannot fetch it; the default backend never does. It moves only
+        // after re-audit, as every pin here does.
+        .zev = .{
+            .url = "git+https://github.com/zoxy-io/zev#3102a730d3913f3a05fbd40ee37d39ecdd7bec6f",
+            .hash = "zev-0.1.0-HmZpd0HvAwD3oitjGTTcn6KN_C-XxsPt50S2t-dwQt0P",
+            .lazy = true,
+        },
         // Load generator, §9 Tier 0/1 only — never linked into the proxy
         // (no `src/` file imports it), so a bump moves what the benchmark
         // measures *with*, not what it measures. Held at the same version
