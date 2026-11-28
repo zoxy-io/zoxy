@@ -163,7 +163,7 @@ audited commit, and a pin moves only after a re-audit.
 | dependency | what it is | where it may be imported |
 |---|---|---|
 | libxev | proactor event loop: io_uring, with kqueue and epoll for development | `src/io/` |
-| zev | zero-allocation event loop: io_uring, kqueue for development, and a simulator; `-Dio-backend=zev` only, a lazy path dependency until it is pinned | `src/io/` |
+| zev | zero-allocation event loop: io_uring, kqueue for development, and a simulator; `-Dio-backend=zev` only, a lazy dependency pinned by hash (the repository is private as of the pin) | `src/io/` |
 | hparse | HTTP/1.1 head syntax: SIMD, zero-copy, no allocation | `src/http/parser.zig` |
 | h2 | HTTP/2 frames, HPACK, RFC 9113 §8 field rules; holds no allocator | `src/http/h2/` |
 | h3 | QUIC (RFC 9000, 9001, 9002), QPACK's static table, HTTP/3 (RFC 9114); sans-I/O, holds no allocator, its packet protection a comptime backend | `src/http/h3/` |
@@ -199,7 +199,7 @@ live, stays auditable Zig.
     synthesizes (`io/zev_contract_test.zig`) and the live gate run against
     it. It refuses a kernel older than 6.1 (`KernelTooOld`) rather than
     taking a plain ring. The fork stays the shipped backend until zoxy's
-    benchmark has compared the two and zev is pinned by content hash;
+    benchmark has compared the two on the bench host;
   - `SimIo` is the simulator's (§9);
   - `io/contract_test.zig` runs the same suite against `XevIo` and
     `SimIo`, and its generic scenarios against `ZevIo` in a zev build;
