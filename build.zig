@@ -71,7 +71,7 @@ pub fn build(b: *std.Build) void {
     const io_backend = b.option(
         IoBackend,
         "io-backend",
-        "libxev backend: platform default, or epoll to exercise the readiness model on Linux",
+        "libxev backend: platform default, epoll to exercise the readiness model on Linux, or zev",
     ) orelse .default;
     // Its own options module rather than a field on `build_options`: that
     // one is imported by `src/main.zig`, and a module reached from two
@@ -100,6 +100,11 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     const xev_module = xev_dependency.module("xev");
+    // zev, for `-Dio-backend=zev` (src/io/ZevIo.zig) and only then: a lazy
+    // dependency, so no other build needs it. Imported only under src/io/,
+    // the same boundary as xev (scripts/lint.zig).
+    const zev_module = zevModule(b, io_backend, target, optimize);
+    const zev_fast_module = zevModule(b, io_backend, target, std.lang.Optimize.safe);
 
     // hparse — the hardened head-parser fork — is pinned by content hash
     // to an audited zoxy-io/hparse commit (DESIGN.md §7); the pin moves
@@ -209,6 +214,7 @@ pub fn build(b: *std.Build) void {
         },
     });
     linkLibcrypto(zoxy_module, libcrypto);
+    if (zev_module) |module| zoxy_module.addImport("zev", module);
     // `src/io/XevIo.zig` reads the backend choice from here.
     zoxy_module.addOptions("io_options", io_options);
     // The stock binary's JSON front-end (#417): the config file's DTOs,
@@ -468,6 +474,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "zssl", .module = zssl_fast_dependency.module("zssl") },
         },
     });
+    if (zev_fast_module) |module| zoxy_fast_module.addImport("zev", module);
     linkLibcrypto(zoxy_fast_module, libcrypto_fast);
     // The ReleaseSafe twin of the library module needs the same backend
     // choice: it is the same `src/root.zig`, so `XevIo` asks it the same
@@ -1052,7 +1059,22 @@ var static_link: bool = false;
 /// (io_uring on Linux, kqueue on macOS); `epoll` overrides it to the
 /// readiness model on Linux — see the option's own comment for why that
 /// is worth being able to ask for.
-const IoBackend = enum { default, epoll };
+/// `zev` runs the data path on zev (src/io/ZevIo.zig) instead of libxev:
+/// io_uring on Linux, kqueue on macOS — the A/B the report's first step
+/// measures.
+const IoBackend = enum { default, epoll, zev };
+
+/// zev's module when the build asked for that backend, fetched lazily.
+fn zevModule(
+    b: *std.Build,
+    io_backend: IoBackend,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+) ?*std.Build.Module {
+    if (io_backend != .zev) return null;
+    const dependency = b.lazyDependency("zev", .{ .target = target, .optimize = optimize }) orelse return null;
+    return dependency.module("zev");
+}
 
 /// The JSON front-end module over one build of the library (#417). One
 /// per library build, because the ReleaseSafe twin's front-end must reach

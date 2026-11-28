@@ -20,7 +20,9 @@ const std = @import("std");
 /// below fold away.
 const xev_root = @import("xev");
 const xev = switch (@import("io_options").backend) {
-    .default => xev_root,
+    // Under `-Dio-backend=zev` this backend still builds — for the contract
+    // suite's A/B — on the platform's own libxev backend.
+    .default, .zev => xev_root,
     .epoll => xev_root.Epoll,
 };
 /// Socket addresses are POSIX, not a backend's: libxev exports `net` from

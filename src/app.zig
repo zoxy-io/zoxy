@@ -29,7 +29,7 @@ const constants = @import("constants.zig");
 const extension = @import("extension.zig");
 const Budget = @import("budget.zig").Budget;
 const Server = @import("Server.zig").Server;
-const XevIo = @import("io/XevIo.zig");
+const ProductionIo = @import("io/production.zig").Io;
 const Credentials = @import("tls/Credentials.zig");
 const certificate_set = @import("tls/certificate_set.zig");
 const libcrypto_heap = @import("tls/libcrypto_heap.zig");
@@ -44,7 +44,7 @@ const assert = std.debug.assert;
 /// The application half of a build that lists `extensions`.
 pub fn App(comptime extensions: extension.Extensions) type {
     return struct {
-        pub const runtime: extension.Runtime = .{ .Io = XevIo, .extensions = extensions };
+        pub const runtime: extension.Runtime = .{ .Io = ProductionIo, .extensions = extensions };
         pub const ServerType = Server(runtime);
         pub const BudgetType = Budget(runtime);
 
@@ -322,7 +322,7 @@ pub fn App(comptime extensions: extension.Extensions) type {
             // Read before the gauntlet: `ensureFdBudget` raises the soft
             // limit toward the demand, so asking afterwards would report
             // what this check just did rather than what it found.
-            const limit = try XevIo.fdLimit();
+            const limit = try ProductionIo.fdLimit();
             const verdict = startFits(init.arena.allocator(), config, demands);
             try writeCheckReport(init.io, config, demands, loaded.arena_bytes, startup.build, &.{
                 .subject = startup.source,
@@ -344,8 +344,8 @@ pub fn App(comptime extensions: extension.Extensions) type {
             // sink was still *created* if absent, exactly as a start creates
             // it: the alternative is a check that passes on a log directory
             // the start then cannot write.
-            if (resources.log_sink_fd != XevIo.log_sink_stdout) {
-                XevIo.closeLogSink(resources.log_sink_fd);
+            if (resources.log_sink_fd != ProductionIo.log_sink_stdout) {
+                ProductionIo.closeLogSink(resources.log_sink_fd);
             }
             return .ok;
         }
@@ -407,7 +407,7 @@ pub fn App(comptime extensions: extension.Extensions) type {
             // fds are pre-budgeted rather than shed (§8), so this is both
             // the first thing the box can refuse and the first thing
             // asked of it.
-            try XevIo.ensureFdBudget(demands.fds);
+            try ProductionIo.ensureFdBudget(demands.fds);
             const log_sink_fd = try openLogSinkFd(config);
             // Certificates parsed before the loop: a pair that will not
             // parse stops the process here, where the error can still
@@ -428,7 +428,7 @@ pub fn App(comptime extensions: extension.Extensions) type {
 /// The process's one loop, and whether a serve has claimed it. The
 /// signal dispositions aim at this address, which must hold still for the
 /// process's whole life (§3).
-var global_io: XevIo = undefined;
+var global_io: ProductionIo = undefined;
 var serving: bool = false;
 
 /// The fixed libcrypto heap's storage (§4). Static rather than carved
@@ -443,8 +443,8 @@ var libcrypto_heap_storage: [constants.libcrypto_heap_bytes]u8 align(16) = undef
 
 /// Everything a start takes from the box before the loop exists.
 const StartupResources = struct {
-    /// The fd `XevIo` writes access-log bytes to (§8).
-    log_sink_fd: @TypeOf(XevIo.log_sink_stdout),
+    /// The fd `ProductionIo` writes access-log bytes to (§8).
+    log_sink_fd: @TypeOf(ProductionIo.log_sink_stdout),
     /// One slot per listener, null where the listener is plaintext —
     /// empty when nothing terminates TLS.
     tls_credentials: []const ?Credentials,
@@ -458,7 +458,7 @@ const StartupResources = struct {
 /// the descriptor limit it found on the way in, and its verdict.
 const CheckReport = struct {
     subject: []const u8,
-    limit: XevIo.FdLimit,
+    limit: ProductionIo.FdLimit,
     verdict: CheckExit,
 };
 
@@ -527,19 +527,19 @@ fn limitText(value: ?u64, buffer: []u8) []const u8 {
     return rendered;
 }
 
-/// The §8 access-log sink as the fd `XevIo` will write: the inherited
+/// The §8 access-log sink as the fd `ProductionIo` will write: the inherited
 /// stdout, or the file the config named — opened here, before the loop
 /// exists, so a path that cannot open stops the process while the banner
 /// above still names what it tried.
-fn openLogSinkFd(config: *const Config) !@TypeOf(XevIo.log_sink_stdout) {
-    const sink = config.access_log_sink orelse return XevIo.log_sink_stdout;
+fn openLogSinkFd(config: *const Config) !@TypeOf(ProductionIo.log_sink_stdout) {
+    const sink = config.access_log_sink orelse return ProductionIo.log_sink_stdout;
     switch (sink) {
-        .stdout => return XevIo.log_sink_stdout,
+        .stdout => return ProductionIo.log_sink_stdout,
         .file => |path| {
             // An empty path is refused when the config is built (§8), so
             // a failure here is the filesystem's answer, not a shape.
             assert(path.len >= 1);
-            return XevIo.openLogSink(path) catch |err| {
+            return ProductionIo.openLogSink(path) catch |err| {
                 std.debug.print("zoxy: cannot open access log '{s}': {t}\n", .{ path, err });
                 return err;
             };
