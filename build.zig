@@ -612,6 +612,23 @@ pub fn build(b: *std.Build) void {
         });
         micro_step.dependOn(&b.addInstallArtifact(micro_exe, .{}).step);
     }
+    // zev's bench scenarios on libxev (zoxy-io/zev#4): the reference point
+    // for zev's own numbers, so it measures the libxev this build pins.
+    // io_uring only, like zev's bench, so it is built for Linux alone.
+    if (target.result.os.tag == .linux) {
+        const twin_exe = b.addExecutable(.{
+            .name = "zoxy-bench-libxev_scenarios",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("bench/micro/libxev_scenarios.zig"),
+                .target = target,
+                .optimize = .safe,
+                .imports = &.{
+                    .{ .name = "xev", .module = xev_module },
+                },
+            }),
+        });
+        micro_step.dependOn(&b.addInstallArtifact(twin_exe, .{}).step);
+    }
 
     const lint_run = b.addRunArtifact(lint_exe);
     lint_run.addDirectoryArg(b.path("src"));
