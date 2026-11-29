@@ -1067,6 +1067,40 @@ test "drain: an accept that raced the drain is shed quietly and witnessed" {
     try bed.expectDrained();
 }
 
+test "drain: the loop stops only once an accept that raced it has delivered (#509)" {
+    // The shape the test above holds the pools open to avoid: the racer
+    // alone, beginning the drain from its own connect delivery, while the
+    // accept that took its connection is still to deliver. The drain then
+    // has no connection to wait for, and stopping there left that socket
+    // open and the listener never closed — which ZevIo's teardown asserts
+    // against on io_uring too. Under delays the accept delivers before
+    // the drain on some seeds and after it on others: on every one, the
+    // run ends with no accept owed and no socket open.
+    var shed: u64 = 0;
+    var seed: u64 = 1;
+    while (seed <= 16) : (seed += 1) {
+        var bed: TestBed = undefined;
+        try bed.setUp(std.testing.allocator, .{
+            .sim = .{ .seed = seed, .faults = simulated.shortAndDelayed(2_000_000) },
+            .idle_timeout_ms = 60_000,
+        });
+        defer bed.tearDown();
+
+        bed.scenario.clients_count = 1;
+        const racer = &bed.scenario.clients[0];
+        racer.drain_on_connect = true;
+        racer.start(&bed.scenario, TestBed.bindAddress());
+        try bed.sim_io.run();
+
+        // Asked before anything settles: what the drain's stop left.
+        try std.testing.expect(bed.server.listenersDone());
+        shed += bed.server.counters.get("shed_draining");
+        try bed.expectDrained();
+    }
+    // Some seeds deliver the accept after the drain began, and it is shed.
+    try std.testing.expect(shed >= 1);
+}
+
 test "server: conn-slot exhaustion sheds with RST; deadline reaps the holder" {
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
