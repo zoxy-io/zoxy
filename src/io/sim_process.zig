@@ -32,6 +32,73 @@ const key_stream_salt: u64 = 0x7a746c736b657900;
 
 pub const PathKind = enum(u8) { socket, file };
 
+/// The seam's op kinds, as the census counts their deliveries and a strand
+/// names what it takes (#509, X3): what SimIo counted, so the census reads
+/// the same.
+pub const OpKind = enum(u8) {
+    accept,
+    connect,
+    recv,
+    recv_group,
+    send,
+    close,
+    log_write,
+    timer,
+    timer_cancel,
+    connect_cancel,
+    recv_from,
+    send_to,
+    datagram_cancel,
+
+    /// The kind zev's simulator strands for this one, if its op reaches the
+    /// backend at all: timers are the loop's, and a cancel's callback, like
+    /// `close`'s, is a post.
+    pub fn backendKind(kind: OpKind) ?zev.Simulator.StrandKind {
+        return switch (kind) {
+            .accept => .accept,
+            .connect => .connect,
+            .recv => .recv,
+            .recv_group => .recv_select,
+            .send => .send,
+            .log_write => .write,
+            .recv_from => .recv_from,
+            .send_to => .send_to,
+            .close, .timer, .timer_cancel, .connect_cancel, .datagram_cancel => null,
+        };
+    }
+};
+
+/// What a seed did, delivery by delivery: every seam delivery and every
+/// step of the twin is folded into one hash, so two runs of a seed compare
+/// in one word, and each delivery is counted by kind for the census.
+pub const Trace = struct {
+    hash: u64 = std.hash.Fnv1a_64.init().value,
+    delivered: [kind_count]u64 = @splat(0),
+
+    const kind_count = @typeInfo(OpKind).@"enum".field_names.len;
+
+    pub fn mix(trace: *Trace, value: u64) void {
+        var fnv: std.hash.Fnv1a_64 = .{ .value = trace.hash };
+        var bytes: [8]u8 = undefined;
+        std.mem.writeInt(u64, &bytes, value, .little);
+        fnv.update(&bytes);
+        trace.hash = fnv.final();
+    }
+
+    pub fn deliver(trace: *Trace, kind: OpKind, detail: u64) void {
+        const before = trace.delivered[@backingInt(kind)];
+        trace.delivered[@backingInt(kind)] = before + 1;
+        trace.mix(@backingInt(kind));
+        trace.mix(detail);
+        assert(trace.delivered[@backingInt(kind)] > before);
+    }
+
+    pub fn deliveredCount(trace: *const Trace, kind: OpKind) u64 {
+        assert(@backingInt(kind) < kind_count);
+        return trace.delivered[@backingInt(kind)];
+    }
+};
+
 pub fn SimProcess(comptime Loop: type) type {
     comptime {
         // A path's length is a `u8` in the table.
@@ -58,6 +125,13 @@ pub fn SimProcess(comptime Loop: type) type {
         paths: [paths_max]PathEntry = undefined,
         paths_count: u8 = 0,
         dump_on_abort: bool = true,
+        trace: Trace = .{},
+        /// The kinds `strandNext` waits for, and the kind it took once it has.
+        strand_next: std.EnumSet(OpKind) = .empty,
+        stranded_next: ?OpKind = null,
+        /// Ops stranded so far: a run that stranded any is left, like one
+        /// that aborted, to its arena, with its ops armed for good.
+        strands_taken: u32 = 0,
 
         /// Where a scheduled signal goes when it comes due: the seam's own
         /// handler path, so the simulated one is the real one's.
@@ -79,6 +153,7 @@ pub fn SimProcess(comptime Loop: type) type {
                 assert(cell.exit_code != 0);
                 process.alarm_fired = true;
                 process.alarm_reason = cell.reason;
+                process.trace.mix(0x414c_524d ^ @as(u64, cell.exit_code));
                 // The watchdog ends a process that has not ended itself; one
                 // that has is stopped all the same.
                 if (process.aborted_with == null) return process.abort(cell.exit_code);
@@ -96,6 +171,7 @@ pub fn SimProcess(comptime Loop: type) type {
                 const process = cell.process.?;
                 assert(!cell.timer.armed());
                 assert(@intFromPtr(cell) >= @intFromPtr(&process.signals));
+                process.trace.mix(0x5349_4700 ^ @as(u64, @backingInt(cell.signal)));
                 process.signal_sink.deliver(process.signal_sink.context, cell.signal);
             }
         };
@@ -171,6 +247,8 @@ pub fn SimProcess(comptime Loop: type) type {
             const before = process.wall_offset_ns;
             process.wall_offset_ns += step_ns;
             assert(process.wall_offset_ns > before);
+            // Two runs of a seed step alike, or they are different runs.
+            process.trace.mix(0x5741_4c4c ^ step_ns);
         }
 
         // --- The alarm watchdog and abort ----------------------------------
@@ -199,7 +277,31 @@ pub fn SimProcess(comptime Loop: type) type {
             assert(code != 0);
             assert(process.aborted_with == null);
             process.aborted_with = code;
+            process.trace.mix(0x4142_5254 ^ @as(u64, code));
             process.loop.stop();
+        }
+
+        /// Whether `timer` is one of the twin's own (the alarm, a scheduled
+        /// signal): a strand of the seam's timers spares them, as a stalled
+        /// loop does not stop the kernel's alarm (zoxy-io/zev#12).
+        pub fn ownsTimer(process: *const Self, timer: *const Loop.Timer) bool {
+            assert(process.alarm.process == process);
+            if (timer == &process.alarm.timer) return true;
+            for (&process.signals) |*cell| {
+                if (timer == &cell.timer) return true;
+            }
+            return false;
+        }
+
+        /// Takes the `strandNext` latch if it waits for `kind`.
+        pub fn takeStrandNext(process: *Self, kind: OpKind) bool {
+            if (!process.strand_next.contains(kind)) return false;
+            assert(process.stranded_next == null);
+            process.strand_next = .empty;
+            process.stranded_next = kind;
+            process.strands_taken += 1;
+            process.trace.mix(0x5354_524e ^ @as(u64, @backingInt(kind)));
+            return true;
         }
 
         // --- Signals --------------------------------------------------------
