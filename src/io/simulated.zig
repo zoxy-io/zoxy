@@ -1,0 +1,21 @@
+//! The backend zoxy's tests and its simulation harness run (DESIGN.md §9):
+//! `ZevIo` over zev's deterministic simulator, the production adapter
+//! itself, so what the sim exercises is what ships (#509). Build one with
+//! `initSim`; the process is the simulated twin (`sim_process.zig`).
+
+const zev = @import("zev");
+
+pub const Io = @import("zev_io.zig").ZevIoOver(zev.Simulator);
+/// The simulator's faults and errnos, for a test to name without importing
+/// zev, which only `src/io/` may.
+pub const Faults = zev.Simulator.Faults;
+pub const Errno = zev.Simulator.Errno;
+pub const StrandKind = zev.Simulator.StrandKind;
+
+/// Transfers cut short half the time, at a uniform length: SimIo's
+/// `partial_io`, which cut half of them short (a quarter to one byte).
+pub const short_transfers: Faults = blk: {
+    var faults = Faults.none;
+    faults.partial_ppm = 500_000;
+    break :blk faults;
+};
