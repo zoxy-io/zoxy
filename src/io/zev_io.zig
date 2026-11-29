@@ -306,6 +306,76 @@ pub fn ZevIoOver(comptime Backend: type) type {
             return io.sim.trace.hash;
         }
 
+        // Faults a scenario aims at one op, named by the cause the seam
+        // reports for them (§8): the simulator fails the op with an errno
+        // of that class, so `notePressure`'s own mapping is what turns it
+        // back into the cause.
+
+        /// The next dial to `address` fails, under `cause`.
+        pub fn failNextDial(io: *ZevIo, address: *const Io.Address, cause: Io.Pressure.Cause) void {
+            comptime assert(simulated);
+            assert(io.sim.loop == &io.loop);
+            io.loop.backend.failNextDial(&zevAddress(address), causeErrno(cause));
+        }
+
+        /// Every dial to `address` hangs until cancelled, whether or not
+        /// anything listens there.
+        pub fn blackHole(io: *ZevIo, address: *const Io.Address) void {
+            comptime assert(simulated);
+            assert(io.sim.loop == &io.loop);
+            io.loop.backend.blackHole(&zevAddress(address));
+        }
+
+        /// The next accept on `listener` that finds a connection fails,
+        /// under `cause`; the connection waits for the next accept.
+        pub fn failNextAccept(io: *ZevIo, listener: Listener, cause: Io.Pressure.Cause) void {
+            comptime assert(simulated);
+            assert(listener.index < io.listeners_count);
+            io.loop.backend.failNextAccept(io.listeners[listener.index].listener, causeErrno(cause));
+        }
+
+        /// The next `setNodelay` or `setLingerRst` fails, under `cause`.
+        pub fn failNextSetOption(io: *ZevIo, cause: Io.Pressure.Cause) void {
+            comptime assert(simulated);
+            assert(io.sim.loop == &io.loop);
+            io.loop.backend.failNextSetOption(causeErrno(cause));
+        }
+
+        /// The next receive or send on `socket` fails, under `cause`.
+        pub fn failNextTransfer(io: *ZevIo, socket: Socket, cause: Io.Pressure.Cause) void {
+            comptime assert(simulated);
+            assert(io.sim.loop == &io.loop);
+            io.loop.backend.failNextTransfer(socket, causeErrno(cause));
+        }
+
+        /// An errno the simulator classes as `cause`, so the delivery's
+        /// pressure reads back as it.
+        fn causeErrno(cause: Io.Pressure.Cause) zev.Simulator.Errno {
+            comptime assert(simulated);
+            return switch (cause) {
+                .out_of_buffers => .no_buffers,
+                .out_of_memory => .out_of_memory,
+                .fd_limit => .fd_limit,
+                .address_unavailable => .address_unavailable,
+                .other => .invalid,
+            };
+        }
+
+        fn zevAddress(address: *const Io.Address) zev.Address {
+            return switch (address.*) {
+                .ip => |ip| .{ .ip = ip },
+                .unix => |path| .{ .unix = path },
+            };
+        }
+
+        /// The socket at the other end of a connection a scenario holds one
+        /// end of: how a test aims a fault at the proxy's side of it.
+        pub fn peerSocket(io: *const ZevIo, socket: Socket) ?Socket {
+            comptime assert(simulated);
+            assert(io.loop.backend.openSockets() >= 1);
+            return io.loop.backend.peerSocket(socket);
+        }
+
         /// Every stream socket a scenario opened is closed again.
         pub fn socketsReleased(io: *const ZevIo) bool {
             comptime assert(simulated);

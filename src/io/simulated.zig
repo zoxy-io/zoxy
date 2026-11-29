@@ -19,3 +19,12 @@ pub const short_transfers: Faults = blk: {
     faults.partial_ppm = 500_000;
     break :blk faults;
 };
+
+/// `short_transfers`, with every completion delayed by up to `delay_ns_max`:
+/// SimIo's `connect_delay_ns_max`, though zev's delay is every op's, not
+/// only a dial's.
+pub fn shortAndDelayed(delay_ns_max: u64) Faults {
+    var faults = short_transfers;
+    faults.delay_ns_max = delay_ns_max;
+    return faults;
+}

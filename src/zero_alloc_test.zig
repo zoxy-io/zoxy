@@ -8,6 +8,7 @@
 const std = @import("std");
 
 const server_test = @import("server_test.zig");
+const simulated = @import("io/simulated.zig");
 
 /// Runs the same scenario under `failing` end to end and returns the
 /// allocation count observed right after init. The §8 access log renders
@@ -21,7 +22,7 @@ fn runOnce(failing: *std.testing.FailingAllocator) !usize {
     try bed.setUp(failing.allocator(), .{
         .sim = .{
             .seed = 7,
-            .adversary = .{ .partial_io = true, .connect_delay_ns_max = 1_000_000 },
+            .faults = simulated.shortAndDelayed(1_000_000),
         },
         .access_log = true,
     });
