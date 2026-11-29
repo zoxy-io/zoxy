@@ -633,7 +633,7 @@ const RingSample = struct {
     /// `io_uring_enter`, so this is the nearest thing to an enter count
     /// obtainable here — the syscall tracepoint needs a
     /// `perf_event_paranoid` this box does not grant, and counting inside
-    /// libxev would be a fork change. It counts the enters that *slept*,
+    /// zev would be a library change. It counts the enters that *slept*,
     /// which is the half that matters: completions per wake is the loop's
     /// batch depth, and batch depth is what separates "submission-bound"
     /// from "already coalescing".

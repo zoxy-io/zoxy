@@ -38,9 +38,9 @@ carries a tarball per platform (`x86_64` and `aarch64`, Linux and macOS)
 holding the one binary: unpack it and put `zoxy` on your `PATH`. To build
 from source, see the repository's [README](../README.md#development).
 
-Production means Linux, where zoxy runs on `io_uring`; an `http` listener
-needs kernel 5.19 or newer. The macOS build is for development, and is
-enough for everything on this page.
+Production means Linux 6.1 or newer, where zoxy runs on `io_uring`; an
+older kernel is refused at startup (`KernelTooOld`). The macOS build is
+for development, and is enough for everything on this page.
 
 #### Write a config
 

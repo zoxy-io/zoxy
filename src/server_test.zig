@@ -748,8 +748,8 @@ test "server: the pressure cause travels from the seam to its own counter" {
     // The other half of the diagnosis. The op says which syscall failed;
     // the cause says what to do about it — shed load for out-of-buffers,
     // raise a limit for fd_limit, widen the port range for
-    // address_unavailable. Production recovers it from the errno the
-    // audited libxev fork keeps on the completion; the sim states it.
+    // address_unavailable. Production recovers it from the errno zev
+    // delivers beside every result; the sim states it.
     //
     // Driven per cause so no arm of the classification is plumbing nobody
     // exercised: all five landed on one counter before this.

@@ -1,5 +1,5 @@
-//! The contract suite over `ZevIo` (§9), compiled only into a build with
-//! zev (`-Dio-backend=zev`): the generic scenarios, what this backend
+//! The contract suite over `ZevIo` (§9), the production backend: the
+//! generic scenarios `SimIo` also runs, what this backend
 //! synthesizes rather than inherits from zev (timer cancels on both sides
 //! of the race, the posted close callback, listener closes cancelling an
 //! armed accept, the access log across a reopen, the signal wait's
@@ -340,10 +340,44 @@ test "zevio: the signal wait re-arms after every wake" {
 // --- Seam translation on a real kernel ---------------------------------------
 //
 // The arms `SimIo` cannot reach, because it is a different backend and
-// never runs this file's errno mapping: each is pinned here on a real
-// socket, carried over from the suite `XevIo` ran (contract_test.zig's
-// header lists them). The io_uring-only ones skip off Linux, as they did
-// on kqueue: the arm under test is the production ring's.
+// never runs ZevIo's errno mapping (issue #106, kind D): every named arm
+// is either pinned below on a real socket or has a written verdict here,
+// decided per arm, never by omission. The io_uring-only ones skip off
+// Linux by authority: the arm under test is the production ring's.
+//
+//   listen  AddressInUse       tested: the squatted-port test.
+//   listen  AddressUnavailable tested: the TEST-NET-3 bind test, its
+//           EADDRNOTAVAIL pinned (a full listener table reports the
+//           same error with no errno: the admin-slot test).
+//   listen  AccessDenied       tested, environment-guarded: the
+//           privileged-port test skips where the port is grantable.
+//   listen  PathNotSocket      tested: the unix lifecycle test.
+//   accept  Canceled           tested: both listener-close tests.
+//   connect Refused            tested: the closed-port dial test.
+//   connect Canceled           tested: the stuck-dial cancel test.
+//   connect Unreachable        not tested: EHOSTUNREACH needs a
+//           packet-dropping route (root-only netns setup) and ETIMEDOUT
+//           needs seconds of dropped SYNs; zev classifies both
+//           (`unreachable_host`, `timed_out`) and the §8 dial-deadline
+//           behavior above it is sim-covered. Revisit if a netns harness
+//           ever lands.
+//   recv    EndOfStream        tested: the echo scenario's FIN path.
+//   recv    Reset              tested: the linger-RST recv test, its
+//           ECONNRESET pinned.
+//   send    Reset (EPIPE)      tested: the write-shutdown send test, its
+//           EPIPE pinned.
+//   send    Reset (ECONNRESET) not tested directly: pinning the errno
+//           needs a send already blocked when the RST lands, and an
+//           unread-data close races the submission otherwise. The arm
+//           shares its class with the recv test's pin, so a regression
+//           cannot change what the caller observes.
+//   recv/send Canceled         unreachable through the seam today: no
+//           caller cancels a data op (§5 cancels connects and timers
+//           only); the arms stay mapped for a future drain that does.
+//   *       else => Unexpected counts as kernel pressure (§8), and
+//           `lastPressure` keeps the raw errno beside it, ETIMEDOUT on data
+//           ops included. (zev classifies ENETUNREACH on a dial as
+//           unreachable, so it arrives as Unreachable, not Unexpected.)
 
 /// A raw loopback listener the seam did not make: no SO_REUSEPORT, and
 /// the backlog the test asks for.
@@ -445,7 +479,7 @@ const ClockProbe = struct {
 test "zevio: the clock is frozen within a batch and advances across ticks" {
     // zev reads the clock once per tick, after the wait: every callback in
     // one batch sees that reading, and a later tick sees a later one. The
-    // property XevIo needed a stale-cache regression test for, asked of the
+    // property libxev's lazily refreshed clock once got wrong, asked of the
     // reads the server actually makes, inside callbacks.
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();

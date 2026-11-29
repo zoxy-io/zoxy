@@ -1,9 +1,8 @@
-//! What only a program owning a process may do (#417), shared by both
-//! production backends: the fd limit, the access log's file sink, a unix
+//! What only a program owning a process may do (#417): the fd limit, the access log's file sink, a unix
 //! path's file type and a socket's bound port, the `alarm(2)` watchdog
 //! and its handler, entropy, and the wall clock. None of it is an event
-//! loop's, so none of it is libxev's or zev's: `XevIo` and `ZevIo`
-//! re-export these, and raw syscalls still live only under `src/io/`
+//! loop's, so none of it is zev's: `ZevIo` re-exports these, and raw
+//! syscalls still live only under `src/io/`
 //! (DESIGN.md §4).
 
 const builtin = @import("builtin");
@@ -18,7 +17,7 @@ const linux = std.os.linux;
 
 /// Which door the OS CSPRNG is behind. Linux has the `getrandom` syscall;
 /// Darwin publishes no stable syscall ABI, so `fillRandom` goes through
-/// libSystem there. Keyed on the OS, not on `xev.backend` — the event
+/// libSystem there. Keyed on the OS, not on the event loop's backend — the event
 /// backend and the entropy source are unrelated choices.
 const uses_getrandom_syscall = builtin.os.tag == .linux;
 
@@ -72,7 +71,7 @@ pub fn fileTypeAt(path: [*:0]const u8) ?bool {
 /// Open the §8 access log's `file` sink: append-only, created if absent,
 /// never truncated. `O_APPEND` rather than a positioned write, for two
 /// reasons that both bite later if skipped: the ring's write op targets
-/// the fd's own position (the fork submits offset −1), and append-only is
+/// the fd's own position (zev submits offset −1), and append-only is
 /// what makes an external copy-truncate rotation safe — every write lands
 /// at the current end, wherever a rotation just put it. Standalone and
 /// synchronous: one open at startup before the loop exists, under
@@ -332,8 +331,8 @@ pub fn nowWallNs() u64 {
     // mode on a running kernel — EFAULT and EINVAL are both unreachable
     // from here — so the result is an invariant, asserted rather than
     // absorbed into a zero stamp that would date every line to 1970 and
-    // report a fifty-year duration. Same shape as `shutdown` and `closeFd`:
-    // the read goes through `posix.system`, so its return convention matches
+    // report a fifty-year duration. The read goes through `posix.system`,
+    // so its return convention matches
     // the `posix.errno` that checks it — on kqueue that is libc's -1 sentinel,
     // on io_uring the raw kernel value. A bare `linux.clock_gettime` here
     // would pair a kernel-ABI return (a positive errno, never -1) with a
@@ -348,7 +347,7 @@ pub fn nowWallNs() u64 {
 
 /// Reads the kernel-assigned port back from an ephemeral bind. Handles
 /// both address families (IPv4/IPv6 share the family/port prefix). Public
-/// for the raw-libxev smoke test, which lives under src/io/ too.
+/// for the contract tests' raw sockets, which live under src/io/ too.
 pub fn boundPort(fd: posix.socket_t) error{Unexpected}!u16 {
     const port = addressOf(fd, posix.system.getsockname).getPort();
     // Both failure modes land here as zero: a getsockname that did not
@@ -372,12 +371,10 @@ fn closeFd(fd: posix.socket_t) void {
 /// differ only in which end they name, and sharing the decode is what keeps
 /// the family fork written once.
 ///
-/// A failure yields `address_unknown` rather than an error: the only caller
-/// that can fail meaningfully is `boundPort` (which reads the zero port
-/// back as one), and the other — the access log — asks about a peer that
-/// may already have reset, where "unknown" is the honest answer and there
-/// is nothing an access-log line could do with an error anyway.
-pub fn addressOf(fd: posix.socket_t, comptime getter: anytype) std.Io.net.IpAddress {
+/// A failure yields `address_unknown` rather than an error: its one caller,
+/// `boundPort`, reads the zero port back as one. (A peer's address comes
+/// from zev, through `ZevIo.peerAddress`.)
+fn addressOf(fd: posix.socket_t, comptime getter: anytype) std.Io.net.IpAddress {
     var storage: posix.sockaddr.in6 = undefined;
     var length: posix.socklen_t = @sizeOf(posix.sockaddr.in6);
     const rc = getter(fd, @ptrCast(&storage), &length);
@@ -397,9 +394,8 @@ pub fn addressOf(fd: posix.socket_t, comptime getter: anytype) std.Io.net.IpAddr
     assert(family_port.family == posix.AF.INET6);
     assert(length >= @sizeOf(posix.sockaddr.in6));
     // `fromIp6` unwraps an IPv4-mapped address back to the IPv4 one it
-    // is, so a client reaching a dual-stack listener is logged as the
-    // address it dialed from rather than as `::ffff:a.b.c.d`. The scope
-    // is dropped: it names a local interface, not the peer.
+    // is, as zev's own `toIp` does for peers. The scope is dropped: it
+    // names a local interface, not the peer.
     return .fromIp6(.{
         .port = port,
         .bytes = storage.addr,
@@ -408,6 +404,6 @@ pub fn addressOf(fd: posix.socket_t, comptime getter: anytype) std.Io.net.IpAddr
     });
 }
 
-pub const address_unknown: std.Io.net.IpAddress = .{
+const address_unknown: std.Io.net.IpAddress = .{
     .ip4 = .{ .bytes = .{ 0, 0, 0, 0 }, .port = 0 },
 };

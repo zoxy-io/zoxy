@@ -363,11 +363,14 @@ pub fn Driver(comptime runtime: Runtime) type {
             // A target always exists: the transport's, or the unheard window.
             assert(deadline_ns != 0);
             assert(deadline_ns >= conn.birth_ns);
-            // A re-base is a cancel and a fresh arm on the ring, and QUIC
-            // moves its deadline on nearly every packet: at 2k req/s on 200
-            // connections the old test, against the stored target, re-based
-            // 5.2 times a request, and io_uring's timeout removal was 13% of
-            // the process. Two things keep most of them off the ring.
+            // A re-base is the seam's cancel and re-arm: two deliveries and a
+            // tick before the timer is set again. On zev that is userspace
+            // (a timer stop, posts and a set); under libxev it was a kernel
+            // timeout removal, and since QUIC moves its deadline on nearly
+            // every packet, the old test, against the stored target,
+            // re-based 5.2 times a request at 2k req/s on 200 connections
+            // and the removals were 13% of the process. Two things keep
+            // most re-bases from happening at all.
             //
             // The comparison is with where the timer is armed, not with the
             // stored target: a target that moved later left the timer where

@@ -2,7 +2,7 @@
 //! behind the cluster the harness marks `"protocol": "h2c"` — so the
 //! shipped binary's origin leg, its connection pool and the zero-delay
 //! deliveries its exchanges complete through run on a real kernel, under
-//! libxev, rather than only under the simulator.
+//! zev, rather than only under the simulator.
 //!
 //! It answers every stream the way a gRPC server ends a call: a head, a
 //! body, and a trailer section carrying `grpc-status` — so the leg judges

@@ -746,8 +746,9 @@ pub const Counters = struct {
     kernel_pressure_send: Value = Value.init(0),
     kernel_pressure_set_option: Value = Value.init(0),
     /// The same failures split a second way — by *why* the kernel refused,
-    /// recovered from the errno the audited libxev fork now keeps on the
-    /// completion (zoxy-io/libxev#2). Two partitions of one total, because
+    /// recovered from the errno zev delivers beside every result (its
+    /// `Outcome.errno`, classified by `Loop.errorClass`). Two partitions of
+    /// one total, because
     /// the op and the cause answer different questions: the op says which
     /// syscall to look at, the cause says what to do about it.
     ///

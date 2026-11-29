@@ -9,7 +9,7 @@
 //! - `zig build test` — the build's extensions under the simulator
 //!   (`zoxy.testing`), held to the zero-allocation gate and a replayed
 //!   seed;
-//! - `zig build smoke` — the binary on real sockets (`XevIo`, Linux)
+//! - `zig build smoke` — the binary on real sockets (`ZevIo`, Linux)
 //!   against live origins, drained by SIGTERM.
 
 const std = @import("std");
@@ -65,6 +65,6 @@ pub fn build(b: *std.Build) void {
     // A live run is its own point: never cached, and its verdict shown.
     smoke_run.has_side_effects = true;
     smoke_run.stdio = .inherit;
-    const smoke_step = b.step("smoke", "zoxy-edge on real sockets (XevIo, Linux) against live origins");
+    const smoke_step = b.step("smoke", "zoxy-edge on real sockets (ZevIo, Linux) against live origins");
     smoke_step.dependOn(&smoke_run.step);
 }

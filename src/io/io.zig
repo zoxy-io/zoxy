@@ -1,8 +1,9 @@
-//! The Io seam (DESIGN.md §4): the data path never names xev or an fd —
+//! The Io seam (DESIGN.md §4): the data path never names zev or an fd —
 //! it is generic over a backend type that satisfies this contract
-//! (`assertIoInterface`). Two backends exist: `XevIo` (production, libxev
-//! on io_uring — slice 6) and `SimIo` (deterministic simulation: virtual
-//! sockets, virtual clock, seeded adversarial scheduler — §9).
+//! (`assertIoInterface`). Two backends exist: `ZevIo` (production: zev,
+//! on io_uring, or kqueue for macOS development) and `SimIo`
+//! (deterministic simulation: virtual sockets, virtual clock, seeded
+//! adversarial scheduler — §9).
 //!
 //! Contract shape, mirrored by both backends (callbacks are comptime fn
 //! parameters in last position and run to completion, §4):
@@ -100,7 +101,7 @@ const std = @import("std");
 const constants = @import("../constants.zig");
 
 pub const SimIo = @import("SimIo.zig");
-pub const XevIo = @import("XevIo.zig");
+pub const ZevIo = @import("ZevIo.zig");
 
 /// Signals the loop reacts to, delivered through the seam so the
 /// simulator can inject drain as just another scheduled event (§4).
@@ -470,5 +471,5 @@ pub fn assertIoInterface(comptime IoType: type) void {
 
 test "assertIoInterface: both backends satisfy the contract" {
     comptime assertIoInterface(SimIo);
-    comptime assertIoInterface(XevIo);
+    comptime assertIoInterface(ZevIo);
 }
