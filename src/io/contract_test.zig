@@ -344,7 +344,9 @@ pub fn GroupContract(comptime IoType: type) type {
             c.classic = result;
         }
 
-        fn pair(c: *Contract, listener: IoType.Listener) !struct { IoType.Socket, IoType.Socket } {
+        /// A connected loopback pair over `listener`, client first: both
+        /// completions have delivered when this returns.
+        pub fn pair(c: *Contract, listener: IoType.Listener) !struct { IoType.Socket, IoType.Socket } {
             c.accepted = null;
             c.connected = null;
             c.accept_completion = .{};
