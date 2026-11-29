@@ -231,6 +231,97 @@ pub fn ZevIoOver(comptime Backend: type) type {
             return &io.sim;
         }
 
+        // --- Over the simulator: the trace, the census and strands (X3) -------
+
+        /// Every delivery and every step of the twin, in one word: two runs
+        /// of a seed must agree on it.
+        pub fn traceHash(io: *const ZevIo) u64 {
+            comptime assert(simulated);
+            return io.sim.trace.hash;
+        }
+
+        /// Deliveries so far of one seam op kind, for the census.
+        pub fn deliveredCount(io: *const ZevIo, kind: sim_process.OpKind) u64 {
+            comptime assert(simulated);
+            return io.sim.trace.deliveredCount(kind);
+        }
+
+        /// Strand every armed seam op of `kind`: armed for good, never
+        /// delivered, as a loop that has stopped delivering leaves them.
+        /// Timers are the seam's own, the twin's alarm and signals spared:
+        /// a stranded one is left idle in zev, so it could be armed again,
+        /// which SimIo's could not, but its callback never comes to do so.
+        /// The rest are zev's simulator's to take. A cancel's or a close's
+        /// callback is a post, out of reach once queued: only `strandNext`
+        /// takes one, and naming one here is a mistake. Returns how many.
+        pub fn strandPending(io: *ZevIo, kind: sim_process.OpKind) u32 {
+            comptime assert(simulated);
+            // A post is out of reach: asking for one is a mistake, not a miss.
+            assert(kind == .timer or kind.backendKind() != null);
+            const taken = if (kind == .timer)
+                io.strandTimers()
+            else
+                io.loop.backend.strandPending(kind.backendKind().?);
+            io.sim.strands_taken += taken;
+            io.sim.trace.mix(0x5354_5244 ^ (@as(u64, @backingInt(kind)) << 32) ^ taken);
+            assert(!io.hasPending(kind));
+            return taken;
+        }
+
+        /// Strand the next seam op submitted of any kind in `kinds`, and only
+        /// that one; `strandedNext` says which it took.
+        pub fn strandNext(io: *ZevIo, kinds: std.EnumSet(sim_process.OpKind)) void {
+            comptime assert(simulated);
+            assert(kinds.count() >= 1);
+            assert(!kinds.contains(.close));
+            assert(io.sim.strand_next.count() == 0);
+            io.sim.strand_next = kinds;
+            io.sim.stranded_next = null;
+            io.sim.trace.mix(0x4e45_5854 ^ @as(u64, kinds.bits.mask));
+        }
+
+        pub fn strandedNext(io: *const ZevIo) ?sim_process.OpKind {
+            comptime assert(simulated);
+            return io.sim.stranded_next;
+        }
+
+        /// Whether a seam op of `kind` is armed and may still deliver.
+        pub fn hasPending(io: *ZevIo, kind: sim_process.OpKind) bool {
+            comptime assert(simulated);
+            assert(io.sim.loop == &io.loop);
+            if (kind == .timer) return io.seamTimer() != null;
+            const backend_kind = kind.backendKind() orelse return false;
+            return io.loop.backend.hasPending(backend_kind);
+        }
+
+        /// Stop every armed seam timer without delivering it: the cell is
+        /// left idle in zev, and a cancel of it delivers only its own
+        /// callback, as a cancel of a lost op does. zev's timers never reach
+        /// the backend, so this is the seam's to do.
+        fn strandTimers(io: *ZevIo) u32 {
+            var taken: u32 = 0;
+            // Bounded by the heap: each pass stops one timer, and stopping
+            // re-sifts it, so the search starts again.
+            while (io.seamTimer()) |timer| : (taken += 1) {
+                assert(taken < io.loop.timers.capacity());
+                const cell: *Completion = @fieldParentPtr("timer", timer);
+                io.loop.timerStop(Completion, .timer, cell);
+                assert(!cell.timer.armed());
+            }
+            return taken;
+        }
+
+        /// An armed seam timer in the loop's heap, if any: every timer there
+        /// that is not the twin's is a `Completion`'s.
+        fn seamTimer(io: *ZevIo) ?*Loop.Timer {
+            assert(io.loop.timers.count <= io.loop.timers.capacity());
+            for (io.loop.timers.nodes[0..io.loop.timers.count]) |timer| {
+                assert(timer.armed());
+                if (!io.sim.ownsTimer(timer)) return timer;
+            }
+            return null;
+        }
+
         /// A scheduled signal comes due: delivered as a real handler would.
         fn deliverSimulatedSignal(context: *anyopaque, signal: Io.Signal) void {
             const io: *ZevIo = @ptrCast(@alignCast(context));
@@ -247,6 +338,10 @@ pub fn ZevIoOver(comptime Backend: type) type {
                 // a simulated one leaves them to its arena, which owns every
                 // byte the loop and the simulator hold.
                 if (io.sim.aborted_with != null) return;
+                // Stranded ops stay armed for good, and leave the same: an op
+                // in flight beside the signal wait is one of them.
+                const waiting: u32 = @intFromBool(io.signal_cell.wait.armed());
+                if (io.sim.strands_taken != 0 and io.loop.ops_in_flight > waiting) return;
             }
             for (io.listeners[0..io.listeners_count]) |*entry| {
                 if (!entry.open) continue;
@@ -310,10 +405,12 @@ pub fn ZevIoOver(comptime Backend: type) type {
             return io.last_pressure;
         }
 
-        /// Run `callback(userdata)` on the next tick, on `completion`'s post.
+        /// Run `callback(userdata)` on the next tick, on `completion`'s post:
+        /// the delivery of a seam op of `kind` that zev completes inline.
         fn postCallback(
             io: *ZevIo,
             completion: *Completion,
+            comptime kind: sim_process.OpKind,
             comptime Userdata: type,
             userdata: *Userdata,
             comptime callback: fn (*Userdata) void,
@@ -324,9 +421,60 @@ pub fn ZevIoOver(comptime Backend: type) type {
             completion.io = io;
             io.loop.post(Completion, .post, completion, struct {
                 fn run(cell: *Completion) void {
+                    cell.io.?.traced(kind, 0);
                     callback(userdataOf(Userdata, cell.context));
                 }
             }.run);
+        }
+
+        /// Over the simulator, one delivery into the trace and the census.
+        fn traced(io: *ZevIo, comptime kind: sim_process.OpKind, detail: u64) void {
+            if (comptime simulated) io.sim.trace.deliver(kind, detail);
+        }
+
+        /// `traced` for a zev outcome. The detail is worked out only over the
+        /// simulator, so a delivery on a real backend does nothing here.
+        fn tracedOutcome(io: *ZevIo, comptime kind: sim_process.OpKind, outcome: anytype) void {
+            if (comptime !simulated) return;
+            io.traced(kind, outcomeDetail(outcome));
+        }
+
+        /// What a delivery says about how it went, for the trace: its value,
+        /// or its error's name hashed, with the top bit set: a name, unlike an
+        /// error's number, is the same in every build.
+        fn outcomeDetail(outcome: anytype) u64 {
+            comptime assert(simulated);
+            const error_bit: u64 = 1 << 63;
+            const value = outcome.value catch |err| {
+                return error_bit | (std.hash.Fnv1a_64.hash(@errorName(err)) >> 1);
+            };
+            const Value = @TypeOf(value);
+            if (Value == u32) return value;
+            if (Value == zev.Socket) return @intCast(@backingInt(value));
+            if (Value == zev.Selected) return (@as(u64, value.buffer_id) << 32) | value.len;
+            if (Value == zev.Datagram) return (@as(u64, value.peer.getPort()) << 32) | value.len;
+            @compileError("zev_io: no trace detail for " ++ @typeName(Value));
+        }
+
+        /// Over the simulator, whether `strandNext` takes this seam timer or
+        /// cancel whole, so the caller must not perform it.
+        fn strandSkips(io: *ZevIo, comptime kind: sim_process.OpKind) bool {
+            comptime assert(kind.backendKind() == null);
+            comptime assert(kind != .close);
+            if (comptime !simulated) return false;
+            return io.sim.takeStrandNext(kind);
+        }
+
+        /// Over the simulator, an op that reaches the backend and that
+        /// `strandNext` takes: performed as ever, with zev's simulator told
+        /// to strand it at submit, before it reaches anything.
+        fn strandAtSubmit(io: *ZevIo, comptime kind: sim_process.OpKind) void {
+            const backend_kind = comptime kind.backendKind().?;
+            if (comptime !simulated) return;
+            if (!io.sim.takeStrandNext(kind)) return;
+            assert(io.sim.strand_next.count() == 0);
+            io.loop.backend.strandNext(.initOne(backend_kind));
+            assert(io.loop.backend.strandedNext() == null);
         }
 
         // --- Streams ----------------------------------------------------------------
@@ -474,9 +622,11 @@ pub fn ZevIoOver(comptime Backend: type) type {
             io.bind(completion, userdata);
             completion.use = .{ .listener = listener.index };
             entry.armed_accept = completion;
+            io.strandAtSubmit(.accept);
             io.loop.accept(Completion, .op, completion, entry.listener, struct {
                 fn deliver(cell: *Completion, outcome: zev.Accept) void {
                     const owner = cell.io.?;
+                    owner.tracedOutcome(.accept, outcome);
                     const accepted_on = &owner.listeners[cell.use.listener];
                     assert(accepted_on.armed_accept == cell);
                     accepted_on.armed_accept = null;
@@ -501,8 +651,10 @@ pub fn ZevIoOver(comptime Backend: type) type {
                 .ip => |ip| .{ .ip = ip },
                 .unix => |path| .{ .unix = path },
             } };
+            io.strandAtSubmit(.connect);
             io.loop.connect(Completion, .op, completion, &completion.use.dial, struct {
                 fn deliver(cell: *Completion, outcome: zev.Connect) void {
+                    cell.io.?.tracedOutcome(.connect, outcome);
                     cell.io.?.notePressure(outcome.errno);
                     callback(userdataOf(Userdata, cell.context), outcome.value);
                 }
@@ -521,8 +673,9 @@ pub fn ZevIoOver(comptime Backend: type) type {
         ) void {
             assert(connect_completion != cancel_completion);
             assert(!cancel_completion.post.queued());
+            if (io.strandSkips(.connect_cancel)) return;
             io.loop.cancel(Completion, .op, connect_completion);
-            io.postCallback(cancel_completion, Userdata, userdata, callback);
+            io.postCallback(cancel_completion, .connect_cancel, Userdata, userdata, callback);
         }
 
         pub fn recv(
@@ -536,8 +689,10 @@ pub fn ZevIoOver(comptime Backend: type) type {
         ) void {
             assert(buffer.len >= 1);
             io.bind(completion, userdata);
+            io.strandAtSubmit(.recv);
             io.loop.recv(Completion, .op, completion, socket, buffer, struct {
                 fn deliver(cell: *Completion, outcome: zev.Recv) void {
+                    cell.io.?.tracedOutcome(.recv, outcome);
                     cell.io.?.notePressure(outcome.errno);
                     callback(userdataOf(Userdata, cell.context), outcome.value);
                 }
@@ -555,8 +710,10 @@ pub fn ZevIoOver(comptime Backend: type) type {
         ) void {
             assert(io.loop.bufferCount() >= 1);
             io.bind(completion, userdata);
+            io.strandAtSubmit(.recv_group);
             io.loop.recvSelect(Completion, .op, completion, socket, struct {
                 fn deliver(cell: *Completion, outcome: zev.RecvSelect) void {
+                    cell.io.?.tracedOutcome(.recv_group, outcome);
                     cell.io.?.notePressure(outcome.errno);
                     const context = userdataOf(Userdata, cell.context);
                     const selected = outcome.value catch |err| return callback(context, err);
@@ -593,8 +750,10 @@ pub fn ZevIoOver(comptime Backend: type) type {
         ) void {
             assert(bytes.len >= 1);
             io.bind(completion, userdata);
+            io.strandAtSubmit(.send);
             io.loop.send(Completion, .op, completion, socket, bytes, struct {
                 fn deliver(cell: *Completion, outcome: zev.Send) void {
+                    cell.io.?.tracedOutcome(.send, outcome);
                     cell.io.?.notePressure(outcome.errno);
                     callback(userdataOf(Userdata, cell.context), outcome.value);
                 }
@@ -612,7 +771,7 @@ pub fn ZevIoOver(comptime Backend: type) type {
             comptime callback: fn (*Userdata) void,
         ) void {
             io.loop.closeSocket(socket);
-            io.postCallback(completion, Userdata, userdata, callback);
+            io.postCallback(completion, .close, Userdata, userdata, callback);
         }
 
         pub fn closeNow(io: *ZevIo, socket: Socket) void {
@@ -662,8 +821,10 @@ pub fn ZevIoOver(comptime Backend: type) type {
             assert(bytes.len >= 1);
             io.bind(completion, userdata);
             const file: zev.File = if (comptime simulated) io.sim.sink_file else @fromBackingInt(io.log_sink_fd);
+            io.strandAtSubmit(.log_write);
             io.loop.write(Completion, .op, completion, file, bytes, struct {
                 fn deliver(cell: *Completion, outcome: zev.Write) void {
+                    cell.io.?.tracedOutcome(.log_write, outcome);
                     cell.io.?.notePressure(outcome.errno);
                     const context = userdataOf(Userdata, cell.context);
                     const written = outcome.value catch return callback(context, error.Unexpected);
@@ -699,14 +860,19 @@ pub fn ZevIoOver(comptime Backend: type) type {
             completion.io = io;
             const Thunks = struct {
                 fn fired(cell: *Completion) void {
+                    cell.io.?.traced(.timer, 0);
                     callback(userdataOf(Userdata, cell.context), {});
                 }
 
                 fn canceled(cell: *Completion) void {
+                    cell.io.?.traced(.timer, 1);
                     callback(userdataOf(Userdata, cell.context), error.Canceled);
                 }
             };
             completion.use = .{ .canceled = Thunks.canceled };
+            // Stranded, the timer is never armed: it never fires, and a cancel
+            // of it delivers only the cancel's own callback.
+            if (io.strandSkips(.timer)) return;
             // Outside a tick zev reads the clock afresh, so a timer armed during
             // startup is measured from when it was armed.
             io.loop.timerSet(Completion, .timer, completion, io.loop.now() + delay_ns, Thunks.fired);
@@ -726,11 +892,12 @@ pub fn ZevIoOver(comptime Backend: type) type {
         ) void {
             assert(timer_completion != cancel_completion);
             if (timer_completion.timer.armed()) assert(!timer_completion.post.queued());
+            if (io.strandSkips(.timer_cancel)) return;
             if (timer_completion.timer.armed()) {
                 io.loop.timerStop(Completion, .timer, timer_completion);
                 io.loop.post(Completion, .post, timer_completion, deliverSynthesized);
             }
-            io.postCallback(cancel_completion, Userdata, userdata, callback);
+            io.postCallback(cancel_completion, .timer_cancel, Userdata, userdata, callback);
         }
 
         fn deliverSynthesized(cell: *Completion) void {
@@ -910,8 +1077,10 @@ pub fn ZevIoOver(comptime Backend: type) type {
             assert(buffer.len >= 1);
             completion.context = userdata;
             completion.io = io;
+            io.strandAtSubmit(.recv_from);
             io.loop.recvFrom(DatagramCompletion, .datagram, completion, socket, buffer, struct {
                 fn deliver(cell: *DatagramCompletion, outcome: zev.RecvFrom) void {
+                    cell.io.?.tracedOutcome(.recv_from, outcome);
                     cell.io.?.notePressure(outcome.errno);
                     const context = userdataOf(Userdata, cell.context);
                     const datagram = outcome.value catch |err| return callback(context, err);
@@ -933,8 +1102,10 @@ pub fn ZevIoOver(comptime Backend: type) type {
         ) void {
             completion.context = userdata;
             completion.io = io;
+            io.strandAtSubmit(.send_to);
             io.loop.sendTo(DatagramCompletion, .datagram, completion, socket, bytes, segment, peer, struct {
                 fn deliver(cell: *DatagramCompletion, outcome: zev.SendTo) void {
+                    cell.io.?.tracedOutcome(.send_to, outcome);
                     cell.io.?.notePressure(outcome.errno);
                     callback(userdataOf(Userdata, cell.context), outcome.value);
                 }
@@ -953,8 +1124,9 @@ pub fn ZevIoOver(comptime Backend: type) type {
         ) void {
             assert(target.datagram.armed());
             assert(!cancel_completion.post.queued());
+            if (io.strandSkips(.datagram_cancel)) return;
             io.loop.cancel(DatagramCompletion, .datagram, target);
-            io.postCallback(cancel_completion, Userdata, userdata, callback);
+            io.postCallback(cancel_completion, .datagram_cancel, Userdata, userdata, callback);
         }
 
         comptime {

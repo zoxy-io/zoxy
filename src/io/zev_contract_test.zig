@@ -1222,3 +1222,167 @@ test "zevio sim: an abort with ops still armed tears down to its arena" {
     // With the accept still armed: a teardown that asserts would fail here.
     sim_io.deinit();
 }
+
+// --- The simulated seam: its trace, census and strands (#509, X3) --------------
+
+fn echoTrace(seed: u64) !struct { hash: u64, recvs: u64, accepts: u64 } {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var sim_io: SimZevIo = undefined;
+    try initSimTestIo(&sim_io, arena_state.allocator(), seed, adversary);
+    defer sim_io.deinit();
+    try runSimScenario("echo", &sim_io);
+    return .{
+        .hash = sim_io.traceHash(),
+        .recvs = sim_io.deliveredCount(.recv),
+        .accepts = sim_io.deliveredCount(.accept),
+    };
+}
+
+test "zevio sim: a seed replays its trace, delivery for delivery, and the census counts them" {
+    const first = try echoTrace(3);
+    const again = try echoTrace(3);
+    try testing.expectEqual(first.hash, again.hash);
+    try testing.expect(first.recvs >= 1);
+    try testing.expect(first.accepts >= 1);
+    // Another seed under the adversary is another schedule.
+    try testing.expect((try echoTrace(4)).hash != first.hash);
+}
+
+/// A seam timer, its cancel, an accept, a dial and a log write, for the
+/// strand hooks.
+const StrandProbe = struct {
+    timer: SimZevIo.Completion = .{},
+    cancel: SimZevIo.Completion = .{},
+    accept: SimZevIo.Completion = .{},
+    dial: SimZevIo.Completion = .{},
+    write: SimZevIo.Completion = .{},
+    timer_result: ?(Io.TimerError!void) = null,
+    canceled: bool = false,
+    accepted: bool = false,
+    connected: ?(Io.ConnectError!SimZevIo.Socket) = null,
+    written: bool = false,
+
+    fn onTimer(probe: *StrandProbe, result: Io.TimerError!void) void {
+        assert(probe.timer_result == null);
+        probe.timer_result = result;
+    }
+
+    fn onCancel(probe: *StrandProbe) void {
+        assert(!probe.canceled);
+        probe.canceled = true;
+    }
+
+    fn onAccept(probe: *StrandProbe, result: Io.AcceptError!SimZevIo.Socket) void {
+        _ = result catch {};
+        probe.accepted = true;
+    }
+
+    fn onConnect(probe: *StrandProbe, result: Io.ConnectError!SimZevIo.Socket) void {
+        probe.connected = result;
+    }
+
+    fn onWrite(probe: *StrandProbe, result: Io.LogWriteError!u32) void {
+        _ = result catch {};
+        probe.written = true;
+    }
+};
+
+test "zevio sim: stranded seam timers never fire, a cancel delivers only itself, and the alarm is spared" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var sim_io: SimZevIo = undefined;
+    try initSimTestIo(&sim_io, arena_state.allocator(), 1, zev.Simulator.Faults.none);
+    var probe: StrandProbe = .{};
+    sim_io.timerStart(&probe.timer, std.time.ns_per_s, StrandProbe, &probe, StrandProbe.onTimer);
+    sim_io.alarmStart(2 * std.time.ns_per_s, 5, .drain_stalled);
+    try testing.expect(sim_io.hasPending(.timer));
+    try testing.expectEqual(@as(u32, 1), sim_io.strandPending(.timer));
+    try testing.expect(!sim_io.hasPending(.timer));
+    sim_io.timerCancel(&probe.timer, &probe.cancel, StrandProbe, &probe, StrandProbe.onCancel);
+    try sim_io.run();
+    // The watchdog reports the silence; it does not break it.
+    try testing.expectEqual(@as(?u8, 5), sim_io.simProcess().aborted_with);
+    try testing.expect(sim_io.simProcess().alarm_fired);
+    try testing.expect(probe.canceled);
+    try testing.expect(probe.timer_result == null);
+    try testing.expectEqual(@as(u64, 0), sim_io.deliveredCount(.timer));
+    sim_io.deinit();
+}
+
+test "zevio sim: strandNext takes a timer's cancel whole, and the timer runs to completion" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var sim_io: SimZevIo = undefined;
+    try initSimTestIo(&sim_io, arena_state.allocator(), 1, zev.Simulator.Faults.none);
+    var probe: StrandProbe = .{};
+    sim_io.timerStart(&probe.timer, std.time.ns_per_ms, StrandProbe, &probe, StrandProbe.onTimer);
+    sim_io.strandNext(.initMany(&.{ .timer_cancel, .connect_cancel }));
+    try testing.expect(sim_io.strandedNext() == null);
+    sim_io.timerCancel(&probe.timer, &probe.cancel, StrandProbe, &probe, StrandProbe.onCancel);
+    try testing.expectEqual(@as(?sim_process.OpKind, .timer_cancel), sim_io.strandedNext());
+    try sim_io.run();
+    // The cancel never delivered, and the timer it named fired instead.
+    try testing.expect(!probe.canceled);
+    try probe.timer_result.?;
+    sim_io.deinit();
+}
+
+test "zevio sim: a stranded accept never delivers, and the run reports Deadlock" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var sim_io: SimZevIo = undefined;
+    try initSimTestIo(&sim_io, arena_state.allocator(), 1, zev.Simulator.Faults.none);
+    const listener = try sim_io.listen(&.{ .ip = try std.Io.net.IpAddress.parseLiteral(loopback) }, null);
+    var probe: StrandProbe = .{};
+    sim_io.accept(listener, &probe.accept, StrandProbe, &probe, StrandProbe.onAccept);
+    try testing.expect(sim_io.hasPending(.accept));
+    try testing.expect(!sim_io.hasPending(.recv));
+    try testing.expectEqual(@as(u32, 1), sim_io.strandPending(.accept));
+    try testing.expect(!sim_io.hasPending(.accept));
+    try testing.expectEqual(@as(u32, 0), sim_io.strandPending(.recv));
+    const address: Io.Address = .{ .ip = sim_io.listenerAddress(listener) };
+    sim_io.connect(&address, &probe.dial, StrandProbe, &probe, StrandProbe.onConnect);
+    try testing.expectError(error.Deadlock, sim_io.run());
+    // The dial landed in the backlog; the accept that would take it is lost.
+    _ = try probe.connected.?;
+    try testing.expect(!probe.accepted);
+    sim_io.deinit();
+}
+
+test "zevio sim: strandNext on a backend op takes it at submit, before it writes anything" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var sim_io: SimZevIo = undefined;
+    try initSimTestIo(&sim_io, arena_state.allocator(), 1, zev.Simulator.Faults.none);
+    var probe: StrandProbe = .{};
+    sim_io.strandNext(.initOne(.log_write));
+    sim_io.logWrite("never\n", &probe.write, StrandProbe, &probe, StrandProbe.onWrite);
+    try testing.expectEqual(@as(?sim_process.OpKind, .log_write), sim_io.strandedNext());
+    try testing.expectEqual(zev.Simulator.StrandKind.write, sim_io.loop.backend.strandedNext().?);
+    try testing.expectError(error.Deadlock, sim_io.run());
+    try testing.expect(!probe.written);
+    try testing.expectEqual(@as(usize, 0), sim_io.simProcess().sinkBytes().len);
+    sim_io.deinit();
+}
+
+test "zevio sim: a strand of the seam's timers spares a scheduled signal" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var sim_io: SimZevIo = undefined;
+    try initSimTestIo(&sim_io, arena_state.allocator(), 1, zev.Simulator.Faults.none);
+    var probe: SimProbe = .{ .sim_io = &sim_io };
+    var strand: StrandProbe = .{};
+    sim_io.signalWait(SimProbe, &probe, SimProbe.onSignal);
+    sim_io.timerStart(&strand.timer, std.time.ns_per_s, StrandProbe, &strand, StrandProbe.onTimer);
+    sim_io.simProcess().scheduleSignal(.reopen_log, sim_io.nowNs() + 2 * std.time.ns_per_s);
+    try testing.expectEqual(@as(u32, 1), sim_io.strandPending(.timer));
+    sim_io.simProcess().alarmStart(3 * std.time.ns_per_s, 7, .drain_stalled);
+    try sim_io.run();
+    // The signal came, the seam's timer never did, and the alarm ended it.
+    try testing.expectEqual(@as(u8, 1), probe.signals_len);
+    try testing.expectEqual(Io.Signal.reopen_log, probe.signals[0]);
+    try testing.expect(strand.timer_result == null);
+    try testing.expectEqual(@as(?u8, 7), sim_io.simProcess().aborted_with);
+    sim_io.deinit();
+}
