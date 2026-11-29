@@ -35,7 +35,8 @@ const filter = @import("http/filter.zig");
 const Io = @import("io/io.zig");
 const parser = @import("http/parser.zig");
 const Server = @import("Server.zig").Server;
-const SimIo = @import("io/SimIo.zig");
+const simulated = @import("io/simulated.zig");
+const SimIo = simulated.Io;
 const Credentials = @import("tls/Credentials.zig");
 const TlsClient = @import("tls/TestClient.zig").TestClient(SimIo);
 
@@ -529,7 +530,7 @@ const HttpOrigin = struct {
     /// path above the dial cannot tell which it got.
     fn startUnix(origin: *HttpOrigin, io: *SimIo, path: []const u8) !void {
         origin.io = io;
-        origin.listener = try io.listenUnix(path);
+        origin.listener = try io.listen(&.{ .unix = path }, null);
         origin.listening = true;
         origin.armAccept();
     }
@@ -662,7 +663,7 @@ const Http1Bed = struct {
         tls: bool = false,
         /// #304: the TLS listener's client CA, when `tls` is set.
         tls_client_ca: ?config_module.Config.Listener.ClientCa = null,
-        /// Socket-ring size, null for SimIo's own default (§9). The default
+        /// Socket-ring size, null for the simulator's 4 KiB (§9). The default
         /// is narrower than a head buffer, so no delivery can fill one in a
         /// single read; a scenario that needs the shape production takes
         /// raises it. Independent of `partial_io`, which fragments what the
@@ -957,17 +958,15 @@ const Http1Bed = struct {
         errdefer bed.arena_state.deinit();
         const arena = bed.arena_state.allocator();
 
-        var adversary: SimIo.Adversary = .{ .partial_io = options.partial_io };
-        if (options.inbox_bytes) |bytes| {
-            adversary.inbox_bytes = bytes;
-        }
+        const faults: simulated.Faults = if (options.partial_io) simulated.short_transfers else .none;
         // One number on both sides (§5): the ring the sim registers is
         // the limit the server accounts against — Server.init asserts
         // the match, so a bed cannot drift them apart.
         const head_buffers = options.head_buffers orelse options.conn_slots;
-        try bed.sim_io.init(arena, .{
+        try bed.sim_io.initSim(arena, .{
             .seed = options.seed,
-            .adversary = adversary,
+            .faults = faults,
+            .socket_buffer_bytes = options.inbox_bytes orelse 4096,
             .buffer_group_count = head_buffers,
             .buffer_group_bytes = options.head_buffer_bytes,
         });
@@ -1135,12 +1134,19 @@ const Http1Bed = struct {
     }
 
     fn expectDrained(bed: *Http1Bed) !void {
+        // The server stops the loop the moment its drain ends; the origins'
+        // connections are still owed the end of stream its closes sent
+        // them, which each closes itself on. A still-listening origin keeps
+        // an accept armed that nothing will answer: that run ends in
+        // Deadlock, and is settled all the same. What is left open after
+        // has no op armed, so closing it is legal.
+        bed.sim_io.run() catch |err| if (err != error.Deadlock) return err;
         bed.origin.closeRemaining();
         bed.h2_origin.closeRemaining();
         bed.https_origin.closeRemaining();
         try std.testing.expect(bed.server.isIdle());
         try std.testing.expect(bed.server.reconcile());
-        try std.testing.expect(bed.sim_io.sockets.isFullyReleased());
+        try std.testing.expect(bed.sim_io.socketsReleased());
     }
 };
 
@@ -3302,7 +3308,7 @@ test "h2: a frame for an exchange its deadline condemned is dropped, not sent (#
         var bed: Http1Bed = undefined;
         try bed.setUp(std.testing.allocator, options);
         defer bed.tearDown();
-        bed.sim_io.blackholeAddress(Http1Bed.refusingEndpointAddress());
+        bed.sim_io.blackHole(&.{ .ip = Http1Bed.refusingEndpointAddress() });
         var watch: ExpireBehindHeld = .{ .bed = &bed };
         watch.arm();
 
@@ -3487,16 +3493,22 @@ fn expectH2OverTls(seed: u64, partial_io: bool) !void {
     try std.testing.expectEqualStrings("h2", client.alpnSelected().?);
     var frames: [8]H2Frame = undefined;
     const count = try h2Frames(client.app_received[0..client.app_received_len], &frames);
-    try std.testing.expectEqual(@as(usize, 5), count);
+    try std.testing.expect(count >= 5);
     try std.testing.expectEqual(@as(u8, 0x4), frames[0].frame_type); // SETTINGS.
     try std.testing.expectEqual(@as(u8, 0), frames[0].flags);
     try std.testing.expectEqual(@as(u8, 0x4), frames[1].frame_type); // Its ACK.
     try std.testing.expectEqual(@as(u8, 0x1), frames[1].flags);
     try std.testing.expectEqual(@as(u8, 0x1), frames[2].frame_type); // The origin's HEADERS,
-    try std.testing.expectEqual(@as(u8, 0x0), frames[3].frame_type); // its DATA,
-    try std.testing.expectEqual(@as(u8, 0x1), frames[3].flags & 0x1); // ending the stream.
-    try std.testing.expectEqual(@as(u8, 0x7), frames[4].frame_type); // GOAWAY,
-    try std.testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, frames[4].payload[4..8], .big)); // NO_ERROR.
+    // its DATA, as many frames as the body arrived in (a short read upstream
+    // splits it), only the last ending the stream,
+    const body = frames[3 .. count - 1];
+    for (body, 0..) |frame, index| {
+        try std.testing.expectEqual(@as(u8, 0x0), frame.frame_type);
+        const last = index == body.len - 1;
+        try std.testing.expectEqual(@as(u8, @intFromBool(last)), frame.flags & 0x1);
+    }
+    try std.testing.expectEqual(@as(u8, 0x7), frames[count - 1].frame_type); // GOAWAY,
+    try std.testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, frames[count - 1].payload[4..8], .big)); // NO_ERROR.
     try std.testing.expectEqual(@as(u64, 1), bed.server.counters.get("h2_connections"));
     try std.testing.expectEqual(@as(u64, 1), bed.server.counters.get("tls_handshakes_completed"));
     try std.testing.expectEqual(@as(u64, 0), bed.server.counters.get("tls_relay_failed"));
@@ -4378,7 +4390,7 @@ test "l7: a socket-file listener logs no client address (#303)" {
 
     try bed.exchange("GET /a HTTP/1.1\r\nHost: o\r\nConnection: close\r\n\r\n");
 
-    const line = bed.sim_io.sinkBytes();
+    const line = bed.sim_io.simProcess().sinkBytes();
     try std.testing.expect(std.mem.indexOf(u8, line, "\"client\":null") != null);
     // Still one valid JSON object, which is the whole contract the field
     // had to stay inside.
@@ -4438,7 +4450,7 @@ test "l7: a Unix endpoint is named as the config spells it (#303)" {
 
     try bed.exchange("GET /a HTTP/1.1\r\nHost: o\r\nConnection: close\r\n\r\n");
 
-    const line = bed.sim_io.sinkBytes();
+    const line = bed.sim_io.simProcess().sinkBytes();
     try std.testing.expect(std.mem.indexOf(
         u8,
         line,
@@ -4977,8 +4989,8 @@ test "l7: kernel pressure on a socket option is witnessed per op, on both socket
     });
     defer bed.tearDown();
 
-    bed.sim_io.injectSetOptionError();
-    bed.sim_io.injectSetOptionError();
+    bed.sim_io.failNextSetOption(.out_of_buffers);
+    bed.sim_io.failNextSetOption(.out_of_buffers);
     try bed.exchange("GET /x HTTP/1.1\r\nHost: o\r\nConnection: close\r\n\r\n");
 
     try std.testing.expectEqual(@as(u64, 2), bed.server.counters.get("kernel_pressure_set_option"));
@@ -5631,8 +5643,7 @@ test "l7: kernel pressure on the upstream dial is witnessed and answered 502" {
     // origin's verdict and had coverage above — this is our own
     // exhaustion, and no seed could reach its witness before the
     // connect-error injector existed (issue #106, kind B).
-    bed.sim_io.setPressureCause(.address_unavailable);
-    bed.sim_io.injectConnectError(Http1Bed.originAddress());
+    bed.sim_io.failNextDial(&.{ .ip = Http1Bed.originAddress() }, .address_unavailable);
 
     try bed.exchange("GET / HTTP/1.1\r\nHost: o\r\n\r\n");
 
@@ -6418,7 +6429,7 @@ test "l7: a retry whose deadline rebase is still draining still has a clock (#25
             .partial_io = true,
         });
         defer bed.tearDown();
-        bed.sim_io.blackholeAddress(Http1Bed.originAddress());
+        bed.sim_io.blackHole(&.{ .ip = Http1Bed.originAddress() });
 
         try bed.exchange("GET /r HTTP/1.1\r\nHost: o\r\n\r\n");
 
@@ -6442,7 +6453,7 @@ test "l7: a hung dial fires 504 at the connect budget, not the idle timeout" {
     // only the connect deadline can end the dial — the §8 request-
     // deadline verdict (RFC 9110 §15.6.5: no timely response from the
     // upstream), distinct from the refused dial's prompt 502.
-    bed.sim_io.blackholeAddress(Http1Bed.originAddress());
+    bed.sim_io.blackHole(&.{ .ip = Http1Bed.originAddress() });
 
     const start_ns = bed.sim_io.nowNs();
     try bed.exchange("GET /unreachable HTTP/1.1\r\nHost: o\r\n\r\n");
@@ -7416,8 +7427,8 @@ test "l7: the replay path allocates nothing after init" {
 /// The single line the §8 access log wrote during a scenario. Fails rather
 /// than returning null when there is not exactly one: a test asserting on
 /// "the" line must not silently read the first of several.
-fn onlyAccessLogLine(bed: *const Http1Bed) ![]const u8 {
-    const sink = bed.sim_io.sinkBytes();
+fn onlyAccessLogLine(bed: *Http1Bed) ![]const u8 {
+    const sink = bed.sim_io.simProcess().sinkBytes();
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, sink, "\n"));
     try std.testing.expectEqual(@as(u64, 1), bed.server.counters.get("access_log_lines"));
     try std.testing.expectEqual(@as(u64, 0), bed.server.counters.get("access_log_dropped"));
@@ -7427,9 +7438,9 @@ fn onlyAccessLogLine(bed: *const Http1Bed) ![]const u8 {
 /// The one access-log line containing `needle`, for scenarios that emit
 /// several. Fails when it is not exactly one, so a needle that matched
 /// every line — or none — is a test bug rather than a passing assertion.
-fn accessLogLineFor(bed: *const Http1Bed, needle: []const u8) ![]const u8 {
+fn accessLogLineFor(bed: *Http1Bed, needle: []const u8) ![]const u8 {
     var found: ?[]const u8 = null;
-    var lines = std.mem.splitScalar(u8, bed.sim_io.sinkBytes(), '\n');
+    var lines = std.mem.splitScalar(u8, bed.sim_io.simProcess().sinkBytes(), '\n');
     while (lines.next()) |line| {
         if (line.len == 0) continue;
         if (std.mem.indexOf(u8, line, needle) == null) continue;
@@ -7795,7 +7806,7 @@ test "l7: each request on a kept-alive connection gets its own line" {
     try bed.exchange("GET /first HTTP/1.1\r\nHost: a\r\n\r\n");
     try bed.expectDrained();
 
-    const sink = bed.sim_io.sinkBytes();
+    const sink = bed.sim_io.simProcess().sinkBytes();
     try std.testing.expectEqual(@as(u64, 2), bed.server.counters.get("access_log_lines"));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, sink, "\n"));
     var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, sink, "\n"), '\n');
@@ -8178,7 +8189,7 @@ test "l7: forwarded replace states the observed peer and discards a forged chain
     // SimIo hands each virtual client a distinct address from the
     // TEST-NET-2 block; the port is deliberately absent from the value.
     const seen = (try forwardedForSeenByOrigin(&bed)).?;
-    try std.testing.expectEqualStrings("198.51.100.1", seen);
+    try std.testing.expectEqualStrings("127.0.0.1", seen);
 }
 
 test "l7: forwarded append extends the inbound chain in order" {
@@ -8197,7 +8208,7 @@ test "l7: forwarded append extends the inbound chain in order" {
     try bed.expectDrained();
 
     const seen = (try forwardedForSeenByOrigin(&bed)).?;
-    try std.testing.expectEqualStrings("1.2.3.4, 9.9.9.9, 198.51.100.1", seen);
+    try std.testing.expectEqualStrings("1.2.3.4, 9.9.9.9, 127.0.0.1", seen);
 }
 
 test "l7: repeated inbound X-Forwarded-For headers join in order" {
@@ -8219,7 +8230,7 @@ test "l7: repeated inbound X-Forwarded-For headers join in order" {
     try bed.expectDrained();
 
     const seen = (try forwardedForSeenByOrigin(&bed)).?;
-    try std.testing.expectEqualStrings("1.1.1.1, 2.2.2.2, 198.51.100.1", seen);
+    try std.testing.expectEqualStrings("1.1.1.1, 2.2.2.2, 127.0.0.1", seen);
 }
 
 test "l7: an oversize inbound chain fails safe to the observed peer, and is counted" {
@@ -8249,7 +8260,7 @@ test "l7: an oversize inbound chain fails safe to the observed peer, and is coun
     try bed.expectDrained();
 
     const seen = (try forwardedForSeenByOrigin(&bed)).?;
-    try std.testing.expectEqualStrings("198.51.100.1", seen);
+    try std.testing.expectEqualStrings("127.0.0.1", seen);
     try std.testing.expectEqual(
         @as(u64, 1),
         bed.server.counters.get("forwarded_chain_dropped"),
@@ -8297,7 +8308,7 @@ test "l7: a client that sent no chain gets a line naming only itself" {
     // No stray separator: `append` with nothing to append must not emit
     // a leading comma the origin would read as an empty first hop.
     const seen = (try forwardedForSeenByOrigin(&bed)).?;
-    try std.testing.expectEqualStrings("198.51.100.1", seen);
+    try std.testing.expectEqualStrings("127.0.0.1", seen);
 }
 
 test "l7: a terminated listener proxies an HTTPS request end to end" {
@@ -8829,8 +8840,7 @@ test "l7: our own dial exhaustion is not retried onto another endpoint" {
     });
     defer bed.tearDown();
 
-    bed.sim_io.setPressureCause(.address_unavailable);
-    bed.sim_io.injectConnectError(Http1Bed.refusingEndpointAddress());
+    bed.sim_io.failNextDial(&.{ .ip = Http1Bed.refusingEndpointAddress() }, .address_unavailable);
 
     try bed.exchange("GET /r HTTP/1.1\r\nHost: o\r\n\r\n");
 
@@ -8865,7 +8875,7 @@ test "l7: a dial that times out does not retry, because it spent the budget" {
     });
     defer bed.tearDown();
 
-    bed.sim_io.blackholeAddress(Http1Bed.refusingEndpointAddress());
+    bed.sim_io.blackHole(&.{ .ip = Http1Bed.refusingEndpointAddress() });
 
     const start_ns = bed.sim_io.nowNs();
     try bed.exchange("GET /r HTTP/1.1\r\nHost: o\r\n\r\n");
@@ -10944,15 +10954,15 @@ test "h2: every stream on a tagged connection starts with the connection's tag (
     try std.testing.expectEqual(@as(usize, 2), answers.len);
     try std.testing.expectEqual(@as(u32, 2), request_policy.evaluated);
     try std.testing.expectEqual(@as(u64, 5), request_policy.seen_tag);
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, bed.sim_io.sinkBytes(), "\"tag\":5"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, bed.sim_io.simProcess().sinkBytes(), "\"tag\":5"));
     try bed.expectDrained();
     // Released: the connection completes once, its bytes its lines' (#425).
     try std.testing.expectEqual(@as(u32, 1), connection_policy.completions);
     const done = connection_policy.last.?;
     try std.testing.expectEqual(extension.ConnectionCompletion.Outcome.closed, done.outcome);
     try std.testing.expectEqual(@as(u64, 5), done.tag);
-    try std.testing.expectEqual(sumLineField(bed.sim_io.sinkBytes(), "\"bytes_in\":"), done.bytes_from_client);
-    try std.testing.expectEqual(sumLineField(bed.sim_io.sinkBytes(), "\"bytes_out\":"), done.bytes_to_client);
+    try std.testing.expectEqual(sumLineField(bed.sim_io.simProcess().sinkBytes(), "\"bytes_in\":"), done.bytes_from_client);
+    try std.testing.expectEqual(sumLineField(bed.sim_io.simProcess().sinkBytes(), "\"bytes_out\":"), done.bytes_to_client);
     try std.testing.expect(done.bytes_to_client >= 1);
 }
 
