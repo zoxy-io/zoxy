@@ -4094,6 +4094,18 @@ pub fn Proxy(comptime runtime: Runtime) type {
             // client stays — and a claim standing that long would freeze
             // the `Date` every later response is stamped from.
             server.releaseStaticSend(stream);
+            // The §8 deadline can expire while an interim is on its way: no
+            // response is committed yet, so the exchange is still
+            // answerable, and `beginExpiry` forces the upstream's ops. The
+            // interim is out now; the verdict settles once those drain
+            // (#232; found by zev's simulator, whose delays land a deadline
+            // inside a client write, #509).
+            if (write.then == .interim_sent and stream.l7.pending_verdict != .none) {
+                // What made the exchange answerable still holds.
+                assert(stream.phase == .exchanging);
+                assert(!stream.l7.response_started);
+                return settlePendingVerdict(server, stream);
+            }
             assertWriteContinuation(stream, write.then);
             switch (write.then) {
                 // The origin's `101` has reached the client, so the HTTP

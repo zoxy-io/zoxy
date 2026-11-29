@@ -536,6 +536,10 @@ const HttpOrigin = struct {
     }
 
     fn armAccept(origin: *HttpOrigin) void {
+        // Again, unless the origin stopped listening: an accept that won its
+        // race against the listener's cancel delivers a connection, and the
+        // listener is gone after it.
+        if (!origin.listening) return;
         origin.io.accept(origin.listener, &origin.accept_completion, HttpOrigin, origin, onAccept);
     }
 
@@ -758,6 +762,9 @@ const Http1Bed = struct {
         /// Hold the client's head back this long after it connects, so it
         /// lands at a chosen instant rather than at once.
         send_delay_ms: u32 = 0,
+        /// Delay every completion by up to this, which lets a deadline land
+        /// inside an op that would otherwise finish first (#509).
+        delay_ns_max: u64 = 0,
         /// The single route's prefix; "/" is the catch-all. A narrower
         /// prefix lets a test drive the no-route 404 path (§7).
         route_prefix: []const u8 = "/",
@@ -958,7 +965,8 @@ const Http1Bed = struct {
         errdefer bed.arena_state.deinit();
         const arena = bed.arena_state.allocator();
 
-        const faults: simulated.Faults = if (options.partial_io) simulated.short_transfers else .none;
+        var faults: simulated.Faults = if (options.partial_io) simulated.short_transfers else .none;
+        faults.delay_ns_max = options.delay_ns_max;
         // One number on both sides (§5): the ring the sim registers is
         // the limit the server accounts against — Server.init asserts
         // the match, so a bed cannot drift them apart.
@@ -9145,6 +9153,42 @@ test "l7: a 103 does not settle the exchange, so no answer is left unread" {
     try std.testing.expectEqual(@as(u64, 2), bed.server.counters.get("l7_interim_forwarded"));
     try std.testing.expectEqual(@as(u32, 2), bed.origin.requests_served);
     try bed.expectDrained();
+}
+
+test "l7: a deadline that expires while an interim is on its way to the client still answers (#509)" {
+    // The request's own deadline can fire while a `100 Continue` is being
+    // written to the client: nothing is committed as the response yet, so
+    // the exchange is still answerable and the verdict goes pending. The
+    // interim's write then completes with it pending, and must settle it
+    // rather than carry on as though no verdict were owed — an assertion
+    // that failed on zev's simulator, whose delays land a deadline inside
+    // a client write (the sweep's seed 5058). Across seeds, so some land
+    // the deadline before the interim, some inside its write, some after.
+    var interim_first: u32 = 0;
+    var seed: u64 = 1;
+    while (seed <= 64) : (seed += 1) {
+        var bed: Http1Bed = undefined;
+        try bed.setUp(std.testing.allocator, .{
+            .seed = seed,
+            .origin_response = "HTTP/1.1 100 Continue\r\n\r\n",
+            .request_timeout_ms = @intCast(2 + seed % 4),
+            .delay_ns_max = 4 * std.time.ns_per_ms,
+        });
+        defer bed.tearDown();
+
+        try bed.exchange("POST /upload HTTP/1.1\r\nHost: o\r\n" ++
+            "Expect: 100-continue\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody");
+
+        // Whenever the deadline landed, the client's last word is the 504,
+        // after the interim when that got out first.
+        const response = bed.client.response();
+        try std.testing.expect(std.mem.indexOf(u8, response, "HTTP/1.1 504 Gateway Timeout\r\n") != null);
+        try std.testing.expectEqual(@as(u64, 1), bed.server.counters.get("l7_gateway_timeout"));
+        if (std.mem.startsWith(u8, response, "HTTP/1.1 100 Continue\r\n\r\n")) interim_first += 1;
+        try bed.expectDrained();
+    }
+    // The race needs the interim out before the verdict: some seeds have it.
+    try std.testing.expect(interim_first >= 1);
 }
 
 test "l7: an origin that only ever sends interims is cut at the bound" {
