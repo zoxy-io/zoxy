@@ -201,7 +201,9 @@ live, stays auditable Zig.
   - `io/contract_test.zig` runs one suite against both: `SimIo` directly,
     `ZevIo` from `io/zev_contract_test.zig`, which also pins, or records a
     written verdict for, every errno-to-error arm only a real kernel
-    reaches, and what the adapter synthesizes over zev;
+    reaches, and what the adapter synthesizes over zev. The generic
+    scenarios also run on `ZevIo` over zev's simulator, the first step of
+    retiring `SimIo` (#509);
   - process utilities that are no loop's — fd limits, the log sink, the
     alarm watchdog, entropy, the wall clock — live in `io/process.zig`,
     which `ZevIo` re-exports.
@@ -2035,7 +2037,8 @@ src/
   access_log.zig        JSON lines: double-buffered sink, drop rung, named headers
   io/
     io.zig              the seam contract
-    ZevIo.zig           production backend: zev on io_uring (kqueue for dev)
+    zev_io.zig          ZevIoOver(backend): the seam over zev, over any of zev's backends
+    production.zig      the shipped instance: ZevIoOver(zev.Platform)
     process.zig         what only a process may do: fd limits, log sink, watchdog, entropy
     SimIo.zig           simulation backend: virtual sockets, clock, adversary
   mem/Pool.zig          Pool(T): startup allocation, intrusive free list, generations

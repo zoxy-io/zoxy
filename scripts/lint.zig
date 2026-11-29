@@ -388,7 +388,7 @@ test "caseCollide: paths that differ only in case are one file on macOS" {
 test "lintLine: raw syscalls flagged outside io, allowed inside" {
     try std.testing.expect(lintLine("const x = std.posix.socket();", "net/relay.zig") != null);
     try std.testing.expect(lintLine("const x = std.os.linux.close(fd);", "net/relay.zig") != null);
-    try std.testing.expect(lintLine("const x = std.posix.socket();", "io/ZevIo.zig") == null);
+    try std.testing.expect(lintLine("const x = std.posix.socket();", "io/zev_io.zig") == null);
     try std.testing.expect(lintLine("const clean = a + b;", "net/relay.zig") == null);
 }
 
@@ -396,20 +396,20 @@ test "lintLine: main.zig has no exemption — the process's syscalls live under 
     try std.testing.expect(lintLine("try std.posix.setrlimit(.NOFILE, limits);", "main.zig") != null);
     try std.testing.expect(lintLine("std.posix.sigaction(.TERM, &action, null);", "main.zig") != null);
     try std.testing.expect(lintLine("_ = std.os.linux.close(fd);", "main.zig") != null);
-    try std.testing.expect(lintLine("posix.sigaction(.TERM, &action, null);", "io/ZevIo.zig") == null);
+    try std.testing.expect(lintLine("posix.sigaction(.TERM, &action, null);", "io/zev_io.zig") == null);
 }
 
 test "lintLine: zev import and cImport boundaries" {
     try std.testing.expect(lintLine("const zev = @import(\"zev\");", "Server.zig") != null);
-    try std.testing.expect(lintLine("const zev = @import(\"zev\");", "io/ZevIo.zig") == null);
-    try std.testing.expect(lintLine("const c = @cImport({});", "io/ZevIo.zig") != null);
+    try std.testing.expect(lintLine("const zev = @import(\"zev\");", "io/zev_io.zig") == null);
+    try std.testing.expect(lintLine("const c = @cImport({});", "io/zev_io.zig") != null);
 }
 
 test "lintLine: hparse import is confined to the http parser wrapper" {
     try std.testing.expect(lintLine("const hparse = @import(\"hparse\");", "http/parser.zig") == null);
     try std.testing.expect(lintLine("const hparse = @import(\"hparse\");", "http/proxy.zig") != null);
     // Not even src/io/ may reach around the wrapper.
-    try std.testing.expect(lintLine("const hparse = @import(\"hparse\");", "io/ZevIo.zig") != null);
+    try std.testing.expect(lintLine("const hparse = @import(\"hparse\");", "io/zev_io.zig") != null);
 }
 
 test "lintLine: h3 import is confined to the QUIC and HTTP/3 directory (#449)" {
@@ -432,7 +432,7 @@ test "lintLine: zssl import is confined to the TLS engine wrapper" {
     // The data path talks to `src/tls/`, never to the crypto library —
     // not even the parts that are already past a trust boundary of their own.
     try std.testing.expect(lintLine("const zssl = @import(\"zssl\");", "http/parser.zig") != null);
-    try std.testing.expect(lintLine("const zssl = @import(\"zssl\");", "io/ZevIo.zig") != null);
+    try std.testing.expect(lintLine("const zssl = @import(\"zssl\");", "io/zev_io.zig") != null);
 }
 
 test "lintUnboundedLoops: a bare while (true) is a violation" {
@@ -544,7 +544,7 @@ test "lintUnboundedLoops: each unbounded loop in a file is counted" {
 test "pathIsUnder: exact files, directory prefixes, and near misses" {
     try std.testing.expect(pathIsUnder("http/parser.zig", "http/parser.zig"));
     try std.testing.expect(!pathIsUnder("http/parser_test.zig", "http/parser.zig"));
-    try std.testing.expect(pathIsUnder("io/ZevIo.zig", "io/"));
+    try std.testing.expect(pathIsUnder("io/zev_io.zig", "io/"));
     try std.testing.expect(pathIsUnder("io/sub/deep.zig", "io/"));
     // A sibling directory whose name merely starts the same is not under it.
     try std.testing.expect(!pathIsUnder("iommu/thing.zig", "io/"));

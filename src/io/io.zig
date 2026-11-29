@@ -1,9 +1,10 @@
 //! The Io seam (DESIGN.md §4): the data path never names zev or an fd —
 //! it is generic over a backend type that satisfies this contract
-//! (`assertIoInterface`). Two backends exist: `ZevIo` (production: zev,
-//! on io_uring, or kqueue for macOS development) and `SimIo`
+//! (`assertIoInterface`). Two backends implement it: `ZevIo`, generic over
+//! zev's backend (the shipped one over io_uring, or kqueue for macOS
+//! development; tests also run it over zev's simulator), and `SimIo`
 //! (deterministic simulation: virtual sockets, virtual clock, seeded
-//! adversarial scheduler — §9).
+//! adversarial scheduler — §9), which #509 retires.
 //!
 //! Contract shape, mirrored by both backends (callbacks are comptime fn
 //! parameters in last position and run to completion, §4):
@@ -101,7 +102,7 @@ const std = @import("std");
 const constants = @import("../constants.zig");
 
 pub const SimIo = @import("SimIo.zig");
-pub const ZevIo = @import("ZevIo.zig");
+pub const ZevIo = @import("production.zig").Io;
 
 /// Signals the loop reacts to, delivered through the seam so the
 /// simulator can inject drain as just another scheduled event (§4).
@@ -400,7 +401,8 @@ pub const Pressure = struct {
 pub const random_bytes_max: u32 = 256;
 
 pub const RunError = error{
-    /// SimIo only: pending work exists but nothing can ever become ready —
+    /// Simulators only (`SimIo`, and `ZevIo` over zev's): pending work
+    /// exists but nothing can ever become ready —
     /// a liveness bug in the scenario or the data path (§9 invariant).
     Deadlock,
     Unexpected,
