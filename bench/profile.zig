@@ -244,6 +244,10 @@ fn parseFlags(args: []const [:0]const u8) !Flags {
 fn spawnNginx(arena: std.mem.Allocator, io: Io, environ: std.process.Environ) !std.process.Child {
     const prefix = work_directory ++ "/nginx";
     try Io.Dir.cwd().createDirPath(io, prefix ++ "/logs");
+    // Every temp path is named under the prefix, as `bench/run.zig` names
+    // its own: nginx creates them at startup, and a compiled-in default
+    // (Arch's /var/lib/nginx) need not be writable.
+    try Io.Dir.cwd().createDirPath(io, prefix ++ "/temp");
     const conf_path = prefix ++ "/profile.conf";
     const conf = try std.fmt.allocPrint(arena,
         \\daemon off;
@@ -253,6 +257,11 @@ fn spawnNginx(arena: std.mem.Allocator, io: Io, environ: std.process.Environ) !s
         \\events {{ worker_connections 32768; }}
         \\http {{
         \\    access_log off;
+        \\    client_body_temp_path temp/client-body;
+        \\    proxy_temp_path temp/proxy;
+        \\    fastcgi_temp_path temp/fastcgi;
+        \\    uwsgi_temp_path temp/uwsgi;
+        \\    scgi_temp_path temp/scgi;
         \\    server {{
         \\        listen 127.0.0.1:{d};
         \\        location / {{ return 200 "zoxy-profile-origin\n"; }}
