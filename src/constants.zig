@@ -684,9 +684,9 @@ pub const accept_backlog: u31 = 1024;
 /// an immediate re-arm would spin the loop at full speed (§8).
 pub const accept_retry_delay_ms: u32 = 10;
 
-/// io_uring submission queue entries. libxev requires a power of two and
-/// caps entries at 8191, so 4096 is the maximum usable value; the kernel
-/// fixes the completion queue at twice this (§4).
+/// io_uring submission queue entries, a power of two as zev asserts. The
+/// completion queue is sized separately, to the closed-form budget
+/// (`completionQueueDepthFor`, §4).
 pub const ring_entries: u16 = 4096;
 
 /// Worst-case simultaneously armed ring ops for one *connection slot*:
@@ -1632,7 +1632,7 @@ pub const access_log_line_bytes_max: u32 = accessLogLineBytes(access_log_headers
 /// operator's watchdog policy, and the point of reserving the tick here
 /// is that turning the backstop on can never be the thing that refuses a
 /// config. Closed form so it can be
-/// evaluated on the *effective* pool sizes too (XevIo's per-deployment CQ),
+/// evaluated on the *effective* pool sizes too (ZevIo's per-deployment CQ),
 /// not only the ceilings; the admin and access-log reservations are fixed
 /// — always covered even when a config leaves them off — and so is the
 /// health prober's floor of one probe, which is why an unchecked config
@@ -1818,7 +1818,8 @@ pub const cq_fill_eighths_min: u32 = 1;
 /// The CQ depth a deployment needs: its worst-case in-flight ops fit
 /// within `cq_fill_eighths`/8 of the ring (invert `in_flight <= cq ×
 /// eighths/8`), rounded up to a power of two and clamped to the kernel
-/// range. XevIo requests this via IORING_SETUP_CQSIZE, so a small
+/// range. ZevIo hands it to zev as the ring's completion budget, which zev
+/// requests via IORING_SETUP_CQSIZE, so a small
 /// deployment gets a shallow ring and only a c10k one asks for the full
 /// 65536. The caller must have validated feasibility (`cqFillFits`): at
 /// the max fill an in-domain conn count always fits, and a tighter fill
@@ -1944,7 +1945,7 @@ pub fn fdsRequired(
 /// operator opts into more concurrency — up to the compiled ceilings —
 /// through the config `limits` block, and the fd budget (`fdsRequired`,
 /// `ensureFdBudget`) and requested CQ depth (`completionQueueDepthFor`,
-/// XevIo) then track the *effective* sizes, so a small deployment neither
+/// ZevIo) then track the *effective* sizes, so a small deployment neither
 /// reserves nor demands the ceiling's resources (§5, §8).
 ///
 /// `conn_slots_default` is tuned to that ~32 MiB target against the current
@@ -1983,8 +1984,9 @@ pub const upstream_slots_default: u32 = 1311;
 
 comptime {
     assert(std.math.isPowerOfTwo(ring_entries));
-    assert(ring_entries <= 4096);
-    // The CQ depth is now a real kernel argument (XevIo requests it via
+    // The kernel's cap on submission entries (IORING_MAX_ENTRIES).
+    assert(ring_entries <= 32768);
+    // The CQ depth is a real kernel argument (zev requests it via
     // IORING_SETUP_CQSIZE), so it must be a value the kernel accepts: a
     // power of two, at least the SQ depth, and within the kernel cap.
     assert(std.math.isPowerOfTwo(completion_queue_entries));

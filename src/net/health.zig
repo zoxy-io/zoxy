@@ -1259,8 +1259,8 @@ pub fn Checker(comptime runtime: Runtime) type {
                 const target = checker.takeNextTarget() orelse break;
                 probe.begin(target.cluster, target.cluster_index, target.endpoint_index);
                 // The §4 seam never delivers a completion inside the call
-                // that arms it — XevIo routes a would-be-synchronous one
-                // through a zero-delay timer precisely so it cannot. This
+                // that arms it — zev queues every delivery for the tick,
+                // and ZevIo posts the ones it synthesizes, so it cannot. This
                 // loop is where that guarantee earns its keep: a
                 // reentrant delivery would run `settle` and then this
                 // function again from inside this frame, and the next

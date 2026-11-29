@@ -33,22 +33,22 @@ direnv activates the shell). Read before writing code:
   every PR. Locally they need the binaries: the dev shell's h2spec, and
   h3spec from its release (`-- --h3spec <path>`).
 - CI's `backends` job compiles the builds `ci` never runs:
-  `zig build -Dtarget=aarch64-macos`, `-Dtarget=x86_64-macos` (kqueue)
-  and `zig build -Dio-backend=epoll`.
+  `zig build -Dtarget=aarch64-macos` and `-Dtarget=x86_64-macos`
+  (zev's kqueue backend).
 - `zig build bench` (Tier 1: zrk against an nginx origin) runs at merge,
   not per change — compare bands across runs, never single numbers.
 
 ## Policies
 
-- Dependencies are audited forks pinned by content hash in build.zig.zon
-  (libxev, hparse, h2, h3, zssl, and openssl, which builds the libcrypto
-  zssl binds). A pin moves only after re-audit. libxev, hparse, h2 and h3
-  are pure Zig; zssl is the one C surface — a Zig TLS 1.3 protocol layer over
+- Dependencies are zoxy-io repositories pinned by content hash in
+  build.zig.zon: audited forks (hparse, h2, h3, openssl, which builds the
+  libcrypto zssl binds) and zoxy's own zev and zssl. A pin moves only
+  after re-audit. zev, hparse, h2 and h3 are pure Zig; zssl is the one C surface — a Zig TLS 1.3 protocol layer over
   libcrypto primitives (DESIGN.md §4's scoped exception), and the C
   binding lives inside it, so `@cImport` stays lint-forbidden here. zrk
   and zio are pinned too: they build the bench and profile harnesses
   (which `ci` compiles), never the zoxy binary.
-- Boundaries (lint-enforced): raw syscalls and the `xev` import live only
+- Boundaries (lint-enforced): raw syscalls and the `zev` import live only
   under `src/io/`; `hparse` is imported only by `src/http/parser.zig`;
   `h2` only under `src/http/h2/`; `h3` only under `src/http/h3/`; `zssl`
   only under `src/tls/`.

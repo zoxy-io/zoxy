@@ -54,33 +54,6 @@ pub fn build(b: *std.Build) void {
     build_options.addOption([]const u8, "version", zoxy_version);
     build_options.addOption([]const u8, "build_id", resolveBuildId(b));
 
-    // Which libxev backend `XevIo` builds against, for reproducing
-    // readiness-model behaviour on a box that has io_uring (#203).
-    //
-    // Linux picks io_uring and macOS picks kqueue, and those are two
-    // different models: io_uring *completes* operations, kqueue reports
-    // *readiness* and the backend performs a synchronous syscall. Every
-    // assumption zoxy makes about when an op is delivered is therefore
-    // exercised on one model per platform — and the defects that live in
-    // the other one surface only on a shared macOS runner, twice in
-    // thirteen runs, with no way to reproduce them locally.
-    //
-    // epoll is the readiness model on Linux. It is not kqueue, so a green
-    // run here does not clear macOS; what it buys is that a *failure*
-    // here is reproducible in seconds instead of by pushing and waiting.
-    const io_backend = b.option(
-        IoBackend,
-        "io-backend",
-        "libxev backend: platform default, epoll to exercise the readiness model on Linux, or zev",
-    ) orelse .default;
-    // Its own options module rather than a field on `build_options`: that
-    // one is imported by `src/main.zig`, and a module reached from two
-    // import paths at once is an error ("file exists in modules ... and
-    // ...0"). This is the only thing the library module needs from the
-    // build, so it travels alone.
-    const io_options = b.addOptions();
-    io_options.addOption(IoBackend, "backend", io_backend);
-
     // Release builds link libcrypto statically; everything else links the
     // shared one its shell provides. See `static_link` for why the
     // distinction is not cosmetic, and for why the *choice of libcrypto*
@@ -91,20 +64,12 @@ pub fn build(b: *std.Build) void {
         "link the executable statically, libcrypto included (release artifacts)",
     ) orelse false;
 
-    // libxev is pinned by content hash to the zoxy-io fork's
-    // zoxy-zig-0.17 branch: upstream's Zig 0.17 port plus the six audited
-    // commits (DESIGN.md §4); see build.zig.zon. The pin moves only after
-    // re-audit.
-    const xev_dependency = b.dependency("libxev", .{
-        .target = target,
-        .optimize = optimize,
-    });
-    const xev_module = xev_dependency.module("xev");
-    // zev, for `-Dio-backend=zev` (src/io/ZevIo.zig) and only then: a lazy
-    // dependency, so no other build needs it. Imported only under src/io/,
-    // the same boundary as xev (scripts/lint.zig).
-    const zev_module = zevModule(b, io_backend, target, optimize);
-    const zev_fast_module = zevModule(b, io_backend, target, std.lang.Optimize.safe);
+    // zev, the event loop (DESIGN.md §4), pinned by content hash to a
+    // zoxy-io/zev commit; see build.zig.zon for what vouches for it. The
+    // pin moves only after re-audit. Imported only under src/io/
+    // (scripts/lint.zig).
+    const zev_module = b.dependency("zev", .{ .target = target, .optimize = optimize }).module("zev");
+    const zev_fast_module = b.dependency("zev", .{ .target = target, .optimize = std.lang.Optimize.safe }).module("zev");
 
     // hparse — the hardened head-parser fork — is pinned by content hash
     // to an audited zoxy-io/hparse commit (DESIGN.md §7); the pin moves
@@ -206,7 +171,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .imports = &.{
-            .{ .name = "xev", .module = xev_module },
+            .{ .name = "zev", .module = zev_module },
             .{ .name = "hparse", .module = hparse_module },
             .{ .name = "h2", .module = h2_module },
             .{ .name = "h3", .module = h3_module },
@@ -214,9 +179,6 @@ pub fn build(b: *std.Build) void {
         },
     });
     linkLibcrypto(zoxy_module, libcrypto);
-    if (zev_module) |module| zoxy_module.addImport("zev", module);
-    // `src/io/XevIo.zig` reads the backend choice from here.
-    zoxy_module.addOptions("io_options", io_options);
     // The stock binary's JSON front-end (#417): the config file's DTOs,
     // their translation into options, the schema emitter and validator.
     // Created rather than added, so a package depending on zoxy cannot
@@ -467,19 +429,14 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = .safe,
         .imports = &.{
-            .{ .name = "xev", .module = xev_module },
+            .{ .name = "zev", .module = zev_fast_module },
             .{ .name = "hparse", .module = hparse_fast_dependency.module("hparse") },
             .{ .name = "h2", .module = h2_fast_dependency.module("h2") },
             .{ .name = "h3", .module = h3_fast_dependency.module("h3") },
             .{ .name = "zssl", .module = zssl_fast_dependency.module("zssl") },
         },
     });
-    if (zev_fast_module) |module| zoxy_fast_module.addImport("zev", module);
     linkLibcrypto(zoxy_fast_module, libcrypto_fast);
-    // The ReleaseSafe twin of the library module needs the same backend
-    // choice: it is the same `src/root.zig`, so `XevIo` asks it the same
-    // question.
-    zoxy_fast_module.addOptions("io_options", io_options);
     const release_zoxy = b.addExecutable(.{
         .name = "zoxy-release",
         .root_module = b.createModule(.{
@@ -682,7 +639,7 @@ pub fn build(b: *std.Build) void {
     // Gotcha: kcov 43 cannot read the DWARF line tables the self-hosted
     // x86_64 Debug backend emits (0 lines found), so both binaries are built
     // through the LLVM backend (use_llvm = true). The build graph wires the
-    // module imports (xev, example_config) that a hand-rolled `zig test`
+    // module imports (zev, example_config) that a hand-rolled `zig test`
     // could not resolve.
     const cov_tests = b.addTest(.{
         .name = "coverage-tests",
@@ -1054,27 +1011,6 @@ fn linkLibcrypto(module: *std.Build.Module, lib: *std.Build.Step.Compile) void {
 /// Zig-built archive, so libcrypto is static on every build and
 /// `PKG_CONFIG_PATH` reaches nothing.
 var static_link: bool = false;
-
-/// The `-Dio-backend` choice. `default` is what the platform picks
-/// (io_uring on Linux, kqueue on macOS); `epoll` overrides it to the
-/// readiness model on Linux — see the option's own comment for why that
-/// is worth being able to ask for.
-/// `zev` runs the data path on zev (src/io/ZevIo.zig) instead of libxev:
-/// io_uring on Linux, kqueue on macOS — the A/B the report's first step
-/// measures.
-const IoBackend = enum { default, epoll, zev };
-
-/// zev's module when the build asked for that backend, fetched lazily.
-fn zevModule(
-    b: *std.Build,
-    io_backend: IoBackend,
-    target: std.Build.ResolvedTarget,
-    optimize: std.lang.Optimize,
-) ?*std.Build.Module {
-    if (io_backend != .zev) return null;
-    const dependency = b.lazyDependency("zev", .{ .target = target, .optimize = optimize }) orelse return null;
-    return dependency.module("zev");
-}
 
 /// The JSON front-end module over one build of the library (#417). One
 /// per library build, because the ReleaseSafe twin's front-end must reach

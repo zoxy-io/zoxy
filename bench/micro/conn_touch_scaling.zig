@@ -35,17 +35,17 @@ const zoxy = @import("zoxy");
 
 const assert = std.debug.assert;
 
-const ServerType = zoxy.Server(.{ .Io = zoxy.Io.XevIo });
+const ServerType = zoxy.Server(.{ .Io = zoxy.Io.ZevIo });
 const ConnType = ServerType.ConnType;
 const StreamType = ServerType.StreamType;
 
 /// `std.time` carries only constants since 0.16 — `Instant`/`Timer` moved out —
 /// and this bench has no `Io` runtime to borrow a clock from, so it reads
-/// CLOCK_MONOTONIC directly. Precise, not COARSE: XevIo's millisecond
-/// granule is fine for second-scale deadlines but would quantise a
+/// CLOCK_MONOTONIC directly. Precise, not COARSE: a millisecond granule
+/// is fine for second-scale deadlines but would quantise a
 /// nanosecond-per-op measurement into uselessness.
 ///
-/// Through `posix.system`, as `XevIo` reads its clock, so the return
+/// Through `posix.system`, as `io/process.zig` reads the wall clock, so the return
 /// convention matches the `posix.errno` that checks it: libc's on macOS,
 /// the kernel's on Linux (#184). Naming `std.os.linux` here also stopped
 /// compiling for macOS under 0.17, whose vDSO lookup has no Darwin spelling.

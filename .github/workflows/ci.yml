@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, libxev]
+    branches: [main]
   pull_request:
 
 # Cancel superseded runs on the same ref.
@@ -14,8 +14,8 @@ jobs:
   ci:
     name: test, lint & sim (${{ matrix.check_label }})
     # Both runners exercise io_uring, the production backend. The backends
-    # job below compiles kqueue and epoll; the release workflow
-    # smoke-tests kqueue on macOS.
+    # job below compiles kqueue; the release workflow smoke-tests it on
+    # macOS.
     strategy:
       fail-fast: false
       matrix:
@@ -105,26 +105,23 @@ jobs:
           # Its own extensions under the simulator, through zoxy.testing:
           # the zero-allocation gate and a replayed seed.
           zig build test --summary all
-          # The binary on real sockets (XevIo), drained by SIGTERM — in the
+          # The binary on real sockets (ZevIo), drained by SIGTERM — in the
           # default build, and in the ReleaseSafe one a dependent ships,
           # whose failure modes a Debug build cannot reproduce (#283).
           zig build smoke
           zig build smoke -Doptimize=ReleaseSafe
 
   backends:
-    name: other backends (kqueue, epoll)
+    name: other backends (kqueue)
     # The `ci` job builds and runs io_uring alone, so nothing on a PR used
-    # to compile the other two backends XevIo speaks. macOS ships on kqueue,
-    # and a kqueue-only break surfaced at the next release tag. epoll,
-    # build.zig's readiness model on Linux, stopped compiling on 2026-08-27
-    # and nothing noticed for three months.
+    # to compile zev's kqueue backend. macOS ships on kqueue, and a
+    # kqueue-only break once surfaced at the next release tag.
     #
-    # Both compile here, from Linux. Zig cross-compiles to Darwin, and
+    # It compiles here, from Linux. Zig cross-compiles to Darwin, and
     # libcrypto is built by Zig for the target, as release.yml's
     # x86_64-macos leg already relies on. Compile only: running kqueue
-    # takes a Mac, which release.yml's macOS legs are. epoll's run waits on
-    # libxev's epoll cancel, which acts only on an op not yet started and
-    # panics doing it.
+    # takes a Mac, which release.yml's macOS legs are. (The epoll build
+    # this job also compiled went with libxev: zev has no epoll backend.)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -136,9 +133,6 @@ jobs:
         run: |
           zig build -Dtarget=aarch64-macos --prefix out/aarch64-macos --summary all
           zig build -Dtarget=x86_64-macos --prefix out/x86_64-macos --summary all
-
-      - name: Build the epoll backend
-        run: zig build -Dio-backend=epoll --prefix out/epoll --summary all
 
   conformance:
     name: conformance (h2spec, h3spec)

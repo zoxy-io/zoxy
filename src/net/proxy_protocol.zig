@@ -49,7 +49,8 @@ pub const Header = struct {
     /// The announced client, or null to keep the observed peer (v1
     /// `UNKNOWN`, v2 `LOCAL`, valid non-TCP families). An IPv4-mapped
     /// IPv6 announcement unwraps to the IPv4 address it is, the same
-    /// normalization the accept path applies (`XevIo.addressOf`) — one
+    /// normalization the accept path applies (zev's `toIp`, behind
+    /// `ZevIo.peerAddress`) — one
     /// client must hash one way however its address was conveyed.
     client: ?std.Io.net.IpAddress,
     bytes_len: u32,

@@ -1,7 +1,7 @@
 //! zoxy-edge on real sockets (#417): the binary this package builds,
 //! started against live origins on loopback, asked what its simulator
 //! test asks (`src/edge_test.zig`), checked with `--check`, and drained
-//! by SIGTERM. The proxy runs on `XevIo` — io_uring on Linux — so this is
+//! by SIGTERM. The proxy runs on `ZevIo` — zev's io_uring on Linux — so this is
 //! the one place this package's extensions meet a real kernel.
 //!
 //! Its own origins, in this process: three, each answering every request
@@ -123,7 +123,7 @@ pub fn main(init: std.process.Init) !u8 {
     }
     std.debug.print("zoxy-edge smoke: routes, pickers, both policy phases, the tenant's challenge, " ++
         "header and tag, the response headers under a connection cap, a consult, a live endpoint update " ++
-        "and a probe of the build's own kind over XevIo, its own series scraped, clean drain\n", .{});
+        "and a probe of the build's own kind over ZevIo, its own series scraped, clean drain\n", .{});
     return 0;
 }
 

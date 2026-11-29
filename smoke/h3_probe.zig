@@ -14,8 +14,8 @@ const std = @import("std");
 const zoxy = @import("zoxy");
 
 const TestClient = zoxy.http.h3.TestClient;
-const XevIo = zoxy.XevIo;
-const Client = TestClient.TestClient(XevIo);
+const ZevIo = zoxy.ZevIo;
+const Client = TestClient.TestClient(ZevIo);
 
 const assert = std.debug.assert;
 
@@ -29,9 +29,9 @@ const deadline_ns: u64 = 5 * std.time.ns_per_s;
 /// The smoke origin's answer to every request (smoke/origin.zig).
 const origin_body = "zoxy-smoke-origin\n";
 
-var io: XevIo = undefined;
+var io: ZevIo = undefined;
 var client: Client = undefined;
-var deadline: XevIo.Completion = .{};
+var deadline: ZevIo.Completion = .{};
 var timed_out = false;
 
 /// The correlation header every request the gate sends carries, which the
@@ -61,7 +61,7 @@ pub fn main(init: std.process.Init) !u8 {
     const port = try std.fmt.parseInt(u16, args[2], 10);
     assert(port != 0);
     // No listener of its own, no head ring, no access log: a client.
-    try io.init(arena, zoxy.constants.ring_entries, 0, 0, zoxy.constants.head_buffer_bytes_min, XevIo.log_sink_stdout, null);
+    try io.init(arena, zoxy.constants.ring_entries, 0, 0, zoxy.constants.head_buffer_bytes_min, ZevIo.log_sink_stdout, null);
     var seed: [64]u8 = undefined;
     io.fillRandom(&seed);
     seed[32] |= 1; // A key share's private half may not be zero.

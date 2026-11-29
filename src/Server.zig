@@ -6477,8 +6477,9 @@ pub fn Server(comptime runtime: Runtime) type {
 
         /// Count Unexpected failures under kernel pressure (§8).
         /// Each call records the operation and the seam's classification.
-        /// On io_uring, the fork preserves the raw errno from a completion,
-        /// including network errors that fall through to Unexpected.
+        /// zev delivers the raw errno beside every result, on both of its
+        /// backends, including network errors that fall through to
+        /// Unexpected.
         pub fn witnessKernelPressure(
             server: *Self,
             comptime op: counters_module.Counters.KernelPressureOp,

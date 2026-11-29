@@ -87,7 +87,7 @@ pub const http = struct {
 pub const Io = @import("io/io.zig");
 /// The production backend (§4), for a tool that drives the seam on a real
 /// kernel outside the server: the live gate's HTTP/3 probe (#449).
-pub const XevIo = @import("io/XevIo.zig");
+pub const ZevIo = @import("io/ZevIo.zig");
 pub const Pool = @import("mem/Pool.zig").Pool;
 pub const RelayBuffer = @import("net/relay.zig").RelayBuffer;
 pub const UpstreamHeadBuffer = @import("net/upstream.zig").HeadBuffer;
@@ -275,7 +275,6 @@ test {
     _ = @import("net/pump_transform_test.zig");
     _ = @import("io/contract_test.zig");
     _ = @import("io/sim_io_test.zig");
-    _ = @import("io/xev_smoke_test.zig");
     _ = @import("server_test.zig");
     _ = @import("http_proxy_test.zig");
     _ = @import("admin_test.zig");

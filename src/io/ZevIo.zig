@@ -1,8 +1,8 @@
-//! The zev backend (DESIGN.md §4): the Io seam's contract, unchanged,
-//! over zev's loop — io_uring on Linux, kqueue on macOS. It is the
-//! report's first adoption step: nothing above `src/io/` changes, the
-//! contract suite and the live gate run against it, and it can be measured
-//! A/B against `XevIo` (`-Dio-backend=zev`).
+//! The production backend (DESIGN.md §4): the Io seam's contract over
+//! zev's loop — io_uring on Linux, kqueue for macOS development. It
+//! replaced the libxev fork's `XevIo` with the contract unchanged, after
+//! an A/B on the bench host found no regression (zoxy-io/zev#2; it rules
+//! out a large one, not a small one), so nothing above `src/io/` changed.
 //!
 //! Each `Completion` the data path embeds is a small zev owner: one op
 //! cell, one timer and one post. What the seam's shape still asks for that
@@ -18,7 +18,7 @@
 //!
 //! Process-level calls that have nothing to do with the loop — fd limits,
 //! the log sink, the alarm watchdog, entropy, the wall clock — come from
-//! `process.zig`, which both production backends share.
+//! `process.zig`.
 
 const builtin = @import("builtin");
 const std = @import("std");
@@ -129,7 +129,7 @@ const SignalCell = struct {
     io: *ZevIo,
 };
 
-/// The same parameters as `XevIo.init`, so `app.zig` constructs either.
+/// The parameters `app.zig` and the tests construct the backend with.
 pub fn init(
     io: *ZevIo,
     arena: std.mem.Allocator,
@@ -713,7 +713,7 @@ pub fn notifySignalFromHandler(io: *ZevIo, signal: Io.Signal) void {
 
 var signal_target: ?*ZevIo = null;
 
-/// The same dispositions `XevIo` installs, aimed at this backend.
+/// The process's signal dispositions, aimed at this backend.
 pub fn installProcessSignals(io: *ZevIo) void {
     assert(signal_target == null);
     signal_target = io;

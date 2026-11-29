@@ -561,7 +561,7 @@ const ListenerEntry = struct {
     accept_queue: [accept_queue_max]Socket,
     accept_queue_len: u16,
     /// Injected kernel-pressure accept failures still to deliver
-    /// (`injectAcceptError`) — the ENFILE-class path XevIo can hit but a
+    /// (`injectAcceptError`) — the ENFILE-class path ZevIo can hit but a
     /// virtual socket table never would.
     pending_accept_errors: u8,
     /// A socket whose accept "CQE" was already posted when the listener
@@ -1224,8 +1224,9 @@ pub fn signalWait(
 
 pub fn setNodelay(io: *SimIo, socket: Socket) Io.SetOptionError!void {
     // The seam's contract, held where production cannot hold it: Linux
-    // answers a socket file's TCP_NODELAY with EOPNOTSUPP, which XevIo
-    // can only report as an unclassified failure.
+    // answers a socket file's TCP_NODELAY with EOPNOTSUPP, which ZevIo
+    // can only report as an unclassified failure (its pressure cause
+    // `.other`).
     assert(!io.socketEntry(socket).unix);
     if (io.takeSetOptionError()) |err| return err;
     io.socketEntry(socket).nodelay = true;
@@ -1305,7 +1306,7 @@ pub fn abortedWith(io: *const SimIo) ?u8 {
 
 /// Whether a caller about to give up should also spend its whole counter
 /// set on stderr. True everywhere a human reads that output, which is why
-/// XevIo's is a constant; a gate that provokes the give-up on purpose
+/// ZevIo's is a constant; a gate that provokes the give-up on purpose
 /// turns it off, because 190 lines of forensics bury the two that say
 /// what was stuck. Same switch, same reason, as `dump_on_deadlock`.
 pub fn wantsOperatorDump(io: *const SimIo) bool {
@@ -1536,18 +1537,19 @@ pub fn injectSignal(io: *SimIo, signal: Io.Signal) void {
 // (`injectSetOptionError`). The audit behind that inventory (the ops
 // deliberately left without one, because the seam contract makes their
 // failure unobservable):
-// - close/closeNow: XevIo swallows close errors — the fd is gone either
-//   way and the callback carries no error — so there is nothing a
-//   scenario could observe.
-// - shutdown: returns void; XevIo asserts SUCCESS or the legal NOTCONN
-//   race. A failing shutdown is an invariant violation, not an error
+// - close/closeNow: ZevIo swallows close errors (zev asserts only
+//   against EBADF, a double close) — the fd is gone either way and the
+//   callback carries no error — so there is nothing a scenario could
+//   observe.
+// - shutdown: returns void; zev's io_uring backend asserts SUCCESS or the
+//   legal NOTCONN race. A failing shutdown is an invariant violation, not an error
 //   path.
 // - listenerAddress: a pure table lookup on both backends.
-// - timerStart: XevIo panics on a kernel timer failure (an unarmed
-//   deadline is not a recoverable condition, §4); the only deliverable
-//   error is Canceled, which timerCancel produces naturally.
+// - timerStart: cannot fail on ZevIo, whose timers are zev's userspace
+//   ones (arming is a store or a heap move, no kernel call); the only
+//   deliverable error is Canceled, which timerCancel produces naturally.
 // - listen: fails typed on both backends and is exercised directly
-//   (AddressInUse/AddressUnavailable here, the rest in contract_test.zig).
+//   (AddressInUse/AddressUnavailable here, the rest in zev_contract_test.zig).
 
 /// Targeted scenario control: the next accept delivery on this listener
 /// fails with error.Unexpected — the kernel-pressure (ENFILE-class) path
@@ -1582,7 +1584,7 @@ pub fn injectConnectErrorAt(io: *SimIo, address: *const Io.Address) void {
 /// scenario states the cause it is simulating and this reports it back.
 ///
 /// Valid only inside the callback for the failure it describes, exactly as
-/// on XevIo: every fault site records immediately before returning its
+/// on ZevIo: every fault site records immediately before returning its
 /// error, and anything reading it later sees the previous failure's answer
 /// rather than an absent one. A fault site that forgets to record is the
 /// specific bug this warning is about — the accept path shipped that way
@@ -2388,8 +2390,8 @@ fn finishRecv(io: *SimIo, socket: Socket, buffer: []u8) Io.RecvError!u32 {
 
 /// `finishRecv` with the buffer bound at delivery instead of at arm — the
 /// order of the checks is the contract: reset and EOF outrank selection,
-/// so a dying socket never consumes a buffer (the kernel behaves the same;
-/// the fork's test pins it).
+/// so a dying socket never consumes a buffer (the kernel behaves the same:
+/// `GroupContract` pins it on ZevIo, and zev decodes it so).
 fn finishRecvGroup(io: *SimIo, socket: Socket) Io.RecvGroupError!Io.GroupRecv {
     const entry = io.socketEntry(socket);
     if (entry.kernel_pressure) {
@@ -2447,8 +2449,8 @@ fn finishSend(io: *SimIo, socket: Socket, bytes: []const u8) Io.SendError!u32 {
         // A send that was already in flight when the teardown shut the
         // write side down (§5: shutdown flushes pending ops); the kernel
         // answers EPIPE. That is the peer being gone, not the kernel being
-        // short of anything — `error.Reset`, matching what XevIo maps
-        // `BrokenPipe` to.
+        // short of anything — `error.Reset`, matching what ZevIo delivers
+        // for zev's `broken_pipe` class.
         return error.Reset;
     }
     if (entry.peer == peer_none) {

@@ -112,7 +112,7 @@ Each part's section:
 
 ## 3. Topology — one thread, one loop, one ring
 
-**The decision.** One thread owns the single io_uring (through libxev),
+**The decision.** One thread owns the single io_uring (through zev),
 every pool, and all the work. That includes accepts, socket I/O, timers,
 TLS handshakes, health probes, admin scrapes and the access log. There
 are no other threads, and no queues between threads.
@@ -156,14 +156,13 @@ processes provide more capacity for full handshakes.
 
 ### Dependencies
 
-Each dependency is a zoxy-io repository: forks, plus zssl, which was
-written for zoxy. Each is pinned by content hash in `build.zig.zon` to an
+Each dependency is a zoxy-io repository: forks, plus zev and zssl, which
+were written for zoxy. Each is pinned by content hash in `build.zig.zon` to an
 audited commit, and a pin moves only after a re-audit.
 
 | dependency | what it is | where it may be imported |
 |---|---|---|
-| libxev | proactor event loop: io_uring, with kqueue and epoll for development | `src/io/` |
-| zev | zero-allocation event loop: io_uring, kqueue for development, and a simulator; `-Dio-backend=zev` only, a lazy dependency pinned by hash (the repository is private as of the pin) | `src/io/` |
+| zev | zero-allocation event loop: io_uring, kqueue for development, and a simulator; it replaced the audited libxev fork | `src/io/` |
 | hparse | HTTP/1.1 head syntax: SIMD, zero-copy, no allocation | `src/http/parser.zig` |
 | h2 | HTTP/2 frames, HPACK, RFC 9113 §8 field rules; holds no allocator | `src/http/h2/` |
 | h3 | QUIC (RFC 9000, 9001, 9002), QPACK's static table, HTTP/3 (RFC 9114); sans-I/O, holds no allocator, its packet protection a comptime backend | `src/http/h3/` |
@@ -189,27 +188,28 @@ live, stays auditable Zig.
 
 ### The Io seam
 
-- **One contract, three backends.** `Server(runtime)` and everything
+- **One contract, two backends.** `Server(runtime)` and everything
   under it are generic over an Io contract that `io.assertIoInterface`
   checks:
-  - `XevIo` is the production backend;
-  - `ZevIo` runs the same contract over zev (zoxy-io/zev) under
-    `-Dio-backend=zev`: the A/B toward replacing the libxev fork. The
-    contract suite's generic scenarios, its own scenarios for what it
-    synthesizes (`io/zev_contract_test.zig`) and the live gate run against
-    it. It refuses a kernel older than 6.1 (`KernelTooOld`) rather than
-    taking a plain ring. The fork stays the shipped backend until zoxy's
-    benchmark has compared the two on the bench host;
+  - `ZevIo` is the production backend: the contract over zev
+    (zoxy-io/zev), io_uring on Linux and kqueue for macOS development. It
+    replaced the libxev fork's `XevIo` with the contract unchanged, after
+    zoxy's benchmark found no regression against it on the bench host
+    (zoxy-io/zev#2) — a run that rules out a large regression, not a
+    small one;
   - `SimIo` is the simulator's (§9);
-  - `io/contract_test.zig` runs the same suite against `XevIo` and
-    `SimIo`, and its generic scenarios against `ZevIo` in a zev build;
+  - `io/contract_test.zig` runs one suite against both: `SimIo` directly,
+    `ZevIo` from `io/zev_contract_test.zig`, which also pins, or records a
+    written verdict for, every errno-to-error arm only a real kernel
+    reaches, and what the adapter synthesizes over zev;
   - process utilities that are no loop's — fd limits, the log sink, the
     alarm watchdog, entropy, the wall clock — live in `io/process.zig`,
-    which both production backends re-export.
+    which `ZevIo` re-exports.
 - **No fd or sockaddr reaches the data path.** It sees an opaque
   `Io.Socket` and an `Io.Address`, which is an IP address or a Unix
   socket path.
-  - Sockets stay blocking, which is libxev's io_uring choice.
+  - Sockets stay blocking, as zev's io_uring backend keeps them: the
+    kernel tries every network op non-blocking first and arms poll itself.
   - Socket controls are seam methods: `setNodelay`, `setLingerRst`, and
     `shutdown` of read, write or both.
   - So a direct syscall from the data path cannot be written. The lint
@@ -227,32 +227,38 @@ live, stays auditable Zig.
   tick.
 - **`TCP_NODELAY` on every TCP socket, with no knob.** Nagle plus
   delayed ACK stalls a reused connection by 40 ms.
-- **Dev backends.** On kqueue and epoll, libxev runs `close` and file
-  writes on its own thread pool. That is one more reason the
-  correctness claims are io_uring's.
+- **Dev backend.** zev's kqueue backend emulates completion with
+  readiness, and writes files with a blocking `write(2)`. It is for macOS
+  development; the correctness claims are io_uring's.
 
 ### The ring
 
 - **Sizes.** The submission queue has `ring_entries` (4096) entries.
-  The completion queue is sized separately, through the fork's
-  `IORING_SETUP_CQSIZE`, to `completionQueueDepthFor(effective config)`,
-  at most 65536 entries.
+  The completion queue is sized separately, to
+  `completionQueueDepthFor(effective config)`, at most 65536 entries:
+  `ZevIo` hands that depth to zev as its completion budget, and zev
+  requests it with `IORING_SETUP_CQSIZE`.
 - **CQ overflow is unreachable.** The in-flight op count is a closed
   form (§5) and must fit ⅞ of the CQ by default; `limits.cq_fill_eighths`
-  sets the fraction, 1–7. So libxev reporting an overcommitted CQ is a
+  sets the fraction, 1–7. zev also counts armed ops and cancels against
+  that budget and asserts it on every submit, so an overcommitted CQ is a
   broken invariant, and it panics.
-- **A full SQ** parks submissions in libxev's intrusive list. That list
-  is bounded by in-flight completions, which live in pool slots, so it
-  is not an unbounded queue.
-- **Setup flags.** `SINGLE_ISSUER | COOP_TASKRUN | DEFER_TASKRUN`. A
-  kernel older than 6.1 gets a plain ring rather than a refusal. An
-  `http` listener needs provided-buffer rings (Linux 5.19+), and startup
-  refuses without them.
+- **A full SQ** is flushed inline, by a submit-only `io_uring_enter`
+  that runs no callbacks. A flush the kernel refuses (anything but
+  `EINTR`), or a queue still full after it, is a broken invariant and
+  panics. There is no overflow queue.
+- **Setup flags.** `SINGLE_ISSUER | COOP_TASKRUN | DEFER_TASKRUN |
+  SUBMIT_ALL`, with `CQSIZE`. A kernel older than 6.1 refuses them, and
+  startup refuses that kernel (`KernelTooOld`) rather than taking a plain
+  ring: completions on one would arrive through signalled task work, a
+  ring no gate measures. Every feature and opcode is probed at startup,
+  never inferred from the version, and a seccomp profile or
+  `kernel.io_uring_disabled` is reported as such (`PermissionDenied`).
 
 ### Time
 
-- **`nowNs`** is the precise monotonic clock, read at most once per
-  tick through libxev's `update_now`.
+- **`nowNs`** is the precise monotonic clock, read once per tick after
+  the wait and frozen across the batch (zev's `Loop.now`).
   - Anything computed from it may be stale by one completion batch.
   - Deadline logic is correct under that bound, and the simulator makes
     the staleness adversarial.
@@ -262,8 +268,7 @@ live, stays auditable Zig.
   validity.
 - **One deadline timer per connection, holding an absolute time.**
   - *Later:* moving a deadline later only stores the value. A timer that
-    fires early re-arms for the remainder. libxev's `.rearm` is never
-    used for a timer, because it reuses the old absolute time.
+    fires early re-arms for the remainder.
   - *Earlier:* `rebaseTimer` cancels and re-arms. That happens for the
     dial budget, the request deadline, the head budget and an HTTP/2
     stream's deadline.
@@ -553,6 +558,14 @@ concurrency, which yields (57344 − 58) / 4 = 14321 conn slots before
 charging configured listeners, shared HTTP/2 streams or HTTP/2 origin
 connections. The upstream ceiling matches it, because every admitted L7
 connection can be mid-exchange at once.
+
+On zev the closed form is conservative. Timers are userspace, so a
+connection's deadline and its cancel, which `conn_ops_max` still charges
+from libxev's kernel timers, take no completion entry; `ZevIo` passes the
+whole budget to zev, which asserts its own count of armed ops and cancels
+against it. The terms stay until the seam's timers become zev's own,
+which is where the doubled connection ceiling the research report
+predicts would come from.
 
 **fds.** `fdsRequired` adds up:
 
@@ -1539,8 +1552,8 @@ Rules the table follows:
   - Partitions are reconciled too: kernel pressure by op and by cause;
     each labeled family against its total; the histogram's `_count`
     against the responses it measured.
-  - On io_uring, libxev supplies the raw errno for unexpected
-    completion errors. These count as kernel pressure even when the
+  - zev delivers the raw errno beside every result, so unexpected
+    completion errors keep it. These count as kernel pressure even when the
     errno reflects a network failure. `kernel_pressure_last_errno`
     exposes the most recent raw errno recorded by that counter path.
 - **Metrics.** The admin listener serves Prometheus text from one
@@ -1643,7 +1656,7 @@ gates run at merge.
 | a dependent's build | `zig build`, `test`, `smoke` in `examples/edge` | every change (CI's consumer job) | a build on the fetched package runs, its own extensions held to `zoxy.testing`'s gate (§13) |
 | HTTP/2 conformance | `zig build h2spec` | every change (CI's conformance job) | an independent RFC 9113 implementation agrees, except §12's deviations |
 | HTTP/3 conformance | `zig build h3spec` | every change (CI's conformance job) | an independent QUIC and HTTP/3 implementation agrees, except §12's deviations |
-| other backends | `zig build -Dtarget=aarch64-macos`, `-Dtarget=x86_64-macos`, `-Dio-backend=epoll` | every change (CI's backends job) | the kqueue and epoll builds compile; only release.yml's macOS legs run kqueue |
+| other backends | `zig build -Dtarget=aarch64-macos`, `-Dtarget=x86_64-macos` | every change (CI's backends job) | the kqueue builds compile; only release.yml's macOS legs run kqueue |
 | benchmark | `zig build bench` | at merge | bands compared across runs, plus hard RSS and drain gates |
 
 - **Simulation** (`sim/`). `SimIo` runs the real `Server` against
@@ -1983,7 +1996,7 @@ gates run at merge.
     [zoxy-io/benchmark](https://github.com/zoxy-io/benchmark)
 - **The lint** (`scripts/lint.zig`) enforces:
   - syscall surfaces only under `src/io/`, with no exception;
-  - the `xev`, `hparse`, `h2` and `zssl` import boundaries;
+  - the `zev`, `hparse`, `h2` and `zssl` import boundaries;
   - no `@cImport`;
   - bounded loops;
   - functions of at most 70 lines;
@@ -2022,7 +2035,8 @@ src/
   access_log.zig        JSON lines: double-buffered sink, drop rung, named headers
   io/
     io.zig              the seam contract
-    XevIo.zig           production backend: libxev on io_uring (kqueue, epoll for dev)
+    ZevIo.zig           production backend: zev on io_uring (kqueue for dev)
+    process.zig         what only a process may do: fd limits, log sink, watchdog, entropy
     SimIo.zig           simulation backend: virtual sockets, clock, adversary
   mem/Pool.zig          Pool(T): startup allocation, intrusive free list, generations
   net/
@@ -2087,8 +2101,9 @@ tools/schema.zig        the schema emitter's entry point
 
 ## 11. References
 
-- [libxev](https://github.com/mitchellh/libxev): the proactor event loop
-  (zoxy runs a fork).
+- [zev](https://github.com/zoxy-io/zev): the event loop, written for
+  zoxy; it replaced a fork of
+  [libxev](https://github.com/mitchellh/libxev).
 - [hparse](https://github.com/nikneym/hparse): the SIMD HTTP/1.1 head
   parser (zoxy runs a hardened fork).
 - [zoxy-io/h2](https://github.com/zoxy-io/h2),
