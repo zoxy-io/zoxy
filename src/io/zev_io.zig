@@ -20,7 +20,8 @@
 //!
 //! Process-level calls that have nothing to do with the loop — fd limits,
 //! the log sink, the alarm watchdog, entropy, the wall clock — come from
-//! `process.zig`.
+//! `process.zig` on a real backend, and from the simulated twin
+//! (`sim_process.zig`) over zev's simulator.
 
 const builtin = @import("builtin");
 const std = @import("std");
@@ -29,19 +30,23 @@ const zev = @import("zev");
 const constants = @import("../constants.zig");
 const Io = @import("io.zig");
 const process = @import("process.zig");
+const sim_process = @import("sim_process.zig");
 
 const assert = std.debug.assert;
 const posix = std.posix;
 
 /// The Io seam over one of zev's backends: `zev.Platform` in production
-/// (`production.zig`), or `zev.Simulator` under test (§9). The process
-/// calls — entropy, the wall clock, signals, the alarm, `abort`, the log
-/// sink's file and a unix path's file — are the real ones on either until
-/// the simulated process twin lands (#509, X2).
+/// (`production.zig`), or `zev.Simulator` under test (§9). The backend
+/// also picks the process: over the simulator, entropy, the wall clock,
+/// signals, the alarm, `abort`, the log sink and unix paths go to the
+/// simulated twin (`sim_process.zig`); otherwise to `process.zig`.
 pub fn ZevIoOver(comptime Backend: type) type {
     return struct {
         const ZevIo = @This();
         const Loop = zev.Loop(Backend);
+        /// Over zev's simulator the process is simulated too.
+        const simulated = Backend == zev.Simulator;
+        pub const SimProcess = sim_process.SimProcess(Loop);
 
         loop: Loop,
         arena: std.mem.Allocator,
@@ -58,6 +63,8 @@ pub fn ZevIoOver(comptime Backend: type) type {
         signal_mask: std.atomic.Value(u8),
         signal_callback: ?*const fn (?*anyopaque, Io.Signal) void,
         signal_userdata: ?*anyopaque,
+        /// The simulated process twin; nothing on a real backend.
+        sim: if (simulated) SimProcess else void,
 
         pub const backend_name = Loop.backend_name;
 
@@ -195,11 +202,13 @@ pub fn ZevIoOver(comptime Backend: type) type {
                 .signal_mask = std.atomic.Value(u8).init(0),
                 .signal_callback = null,
                 .signal_userdata = null,
+                .sim = if (simulated) undefined else {},
             };
             try io.loop.init(arena, .{
                 .ops_max = completion_entries - cancels,
                 .cancels_max = cancels,
-                .timers_max = completion_entries,
+                // The seam's timers, and over the simulator the twin's own.
+                .timers_max = completion_entries + if (simulated) sim_process.timers_max else 0,
                 .submission_entries = constants.ring_entries,
                 .buffer_count = @intCast(buffer_group_count),
                 .buffer_bytes = buffer_group_bytes,
@@ -208,18 +217,44 @@ pub fn ZevIoOver(comptime Backend: type) type {
             assert(Loop.completionEntries(completion_entries - cancels, cancels) == completion_entries);
             errdefer io.loop.deinit(arena);
             try io.loop.notifierInit(&io.notifier);
+            errdefer io.loop.notifierDeinit(&io.notifier);
+            if (comptime simulated) {
+                try io.sim.init(&io.loop, .{ .context = io, .deliver = deliverSimulatedSignal });
+            }
             assert(io.listeners.len >= 1);
+        }
+
+        /// The simulated twin's handle, for a scenario to drive and read.
+        pub fn simProcess(io: *ZevIo) *SimProcess {
+            comptime assert(simulated);
+            assert(io.sim.loop == &io.loop);
+            return &io.sim;
+        }
+
+        /// A scheduled signal comes due: delivered as a real handler would.
+        fn deliverSimulatedSignal(context: *anyopaque, signal: Io.Signal) void {
+            const io: *ZevIo = @ptrCast(@alignCast(context));
+            assert(io.sim.loop == &io.loop);
+            io.notifySignalFromHandler(signal);
         }
 
         /// After a drain: every listener still open is closed, and an armed signal
         /// wait is cancelled and its delivery taken, so nothing is left in flight.
         pub fn deinit(io: *ZevIo) void {
             assert(io.listeners_count <= io.listeners.len);
+            if (comptime simulated) {
+                // After an abort a real process is gone with its ops armed;
+                // a simulated one leaves them to its arena, which owns every
+                // byte the loop and the simulator hold.
+                if (io.sim.aborted_with != null) return;
+            }
             for (io.listeners[0..io.listeners_count]) |*entry| {
                 if (!entry.open) continue;
                 assert(entry.armed_accept == null);
                 io.finishListenClose(entry);
             }
+            // Before the drain below: an armed alarm would keep it busy until it fired.
+            if (comptime simulated) io.sim.deinit();
             if (io.signal_cell.wait.armed()) {
                 io.signal_callback = null;
                 io.loop.cancel(SignalCell, .wait, &io.signal_cell);
@@ -315,6 +350,7 @@ pub fn ZevIoOver(comptime Backend: type) type {
         fn listenUnix(io: *ZevIo, path: []const u8, mode: ?Io.FileMode) Io.ListenError!Listener {
             assert(path.len >= 1);
             if (path.len > Loop.unix_path_bytes_max) return error.Unexpected;
+            if (comptime simulated) return io.listenUnixSimulated(path, mode);
             var terminated: [Loop.unix_path_bytes_max + 1]u8 = @splat(0);
             @memcpy(terminated[0..path.len], path);
             const path_pointer: [*:0]const u8 = @ptrCast(&terminated);
@@ -336,6 +372,24 @@ pub fn ZevIoOver(comptime Backend: type) type {
                     return error.AccessDenied;
                 }
             }
+            return io.register(.{ .unix = path }, listener);
+        }
+
+        /// `listenUnix` against the twin's paths: the same stale-socket
+        /// clearing and refusal, and the mode recorded where a scenario
+        /// can read it.
+        fn listenUnixSimulated(io: *ZevIo, path: []const u8, mode: ?Io.FileMode) Io.ListenError!Listener {
+            comptime assert(simulated);
+            if (io.sim.pathKind(path)) |kind| {
+                if (kind != .socket) return error.PathNotSocket;
+                io.sim.removePath(path);
+            }
+            const listener = io.loop.listen(&.{ .unix = path }, .{
+                .backlog = constants.accept_backlog,
+                .reuse_port = false,
+            }) catch |err| return io.listenError(err);
+            io.sim.addSocketPath(path, if (mode) |requested| requested.bits else null);
+            assert(io.sim.pathKind(path).? == .socket);
             return io.register(.{ .unix = path }, listener);
         }
 
@@ -394,9 +448,13 @@ pub fn ZevIoOver(comptime Backend: type) type {
             entry.closing = false;
             // A socket file outlives the socket; a clean stop removes its own (#303).
             if (entry.address == .unix) {
-                var terminated: [Loop.unix_path_bytes_max + 1]u8 = @splat(0);
-                @memcpy(terminated[0..entry.address.unix.len], entry.address.unix);
-                _ = posix.system.unlink(@ptrCast(&terminated));
+                if (comptime simulated) {
+                    io.sim.removePath(entry.address.unix);
+                } else {
+                    var terminated: [Loop.unix_path_bytes_max + 1]u8 = @splat(0);
+                    @memcpy(terminated[0..entry.address.unix.len], entry.address.unix);
+                    _ = posix.system.unlink(@ptrCast(&terminated));
+                }
             }
         }
 
@@ -603,7 +661,7 @@ pub fn ZevIoOver(comptime Backend: type) type {
         ) void {
             assert(bytes.len >= 1);
             io.bind(completion, userdata);
-            const file: zev.File = @fromBackingInt(io.log_sink_fd);
+            const file: zev.File = if (comptime simulated) io.sim.sink_file else @fromBackingInt(io.log_sink_fd);
             io.loop.write(Completion, .op, completion, file, bytes, struct {
                 fn deliver(cell: *Completion, outcome: zev.Write) void {
                     cell.io.?.notePressure(outcome.errno);
@@ -617,6 +675,7 @@ pub fn ZevIoOver(comptime Backend: type) type {
         /// Swap the file sink's fd between writes, never under one (§8 rotation).
         pub fn logReopen(io: *ZevIo) Io.LogReopenError!void {
             const path = io.log_sink_path orelse unreachable;
+            if (comptime simulated) return io.sim.reopenSink();
             assert(io.log_sink_fd != log_sink_stdout);
             const new_fd = openLogSink(path) catch return error.Unexpected;
             assert(new_fd >= 0);
@@ -685,7 +744,7 @@ pub fn ZevIoOver(comptime Backend: type) type {
         }
 
         pub fn nowWallNs(io: *ZevIo) u64 {
-            _ = io;
+            if (comptime simulated) return io.sim.nowWallNs(io.loop.now());
             return process.nowWallNs();
         }
 
@@ -777,17 +836,17 @@ pub fn ZevIoOver(comptime Backend: type) type {
         /// `alarm(2)` and its handler are process state, not the loop's: the
         /// watchdog that must work when the loop does not (§8).
         pub fn alarmStart(io: *ZevIo, after_ns: u64, exit_code: u8, reason: Io.AlarmReason) void {
-            _ = io;
+            if (comptime simulated) return io.sim.alarmStart(after_ns, exit_code, reason);
             process.alarmStart(after_ns, exit_code, reason);
         }
 
         pub fn alarmCancel(io: *ZevIo) void {
-            _ = io;
+            if (comptime simulated) return io.sim.alarmCancel();
             process.alarmCancel();
         }
 
         pub fn fillRandom(io: *ZevIo, buffer: []u8) void {
-            _ = io;
+            if (comptime simulated) return io.sim.fillRandom(buffer);
             process.fillRandom(buffer);
         }
 
@@ -799,7 +858,7 @@ pub fn ZevIoOver(comptime Backend: type) type {
                 // ever make ready, a liveness bug the simulation fails its seed on.
                 error.Deadlock => {
                     // A real backend never reports one.
-                    if (comptime Backend != zev.Simulator) unreachable;
+                    if (comptime !simulated) unreachable;
                     return error.Deadlock;
                 },
                 error.SystemResources, error.Unexpected => return error.Unexpected,
@@ -811,13 +870,13 @@ pub fn ZevIoOver(comptime Backend: type) type {
         }
 
         pub fn wantsOperatorDump(io: *const ZevIo) bool {
-            _ = io;
+            if (comptime simulated) return io.sim.dump_on_abort;
             return true;
         }
 
         pub fn abort(io: *ZevIo, code: u8) void {
             assert(code != 0);
-            _ = io;
+            if (comptime simulated) return io.sim.abort(code);
             std.process.exit(code);
         }
 

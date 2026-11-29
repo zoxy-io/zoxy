@@ -943,9 +943,7 @@ const adversary: zev.Simulator.Faults = blk: {
 };
 
 fn runSimScenarios(seed: u64, faults: zev.Simulator.Faults) !void {
-    // Not `fillRandom` yet: under the simulator it still reads the real
-    // entropy source, so it would test nothing of the backend (#509, X2).
-    inline for (.{ "echo", "group", "read_shutdown", "datagram", "segment" }) |name| {
+    inline for (.{ "echo", "group", "random", "read_shutdown", "datagram", "segment" }) |name| {
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         var sim_io: SimZevIo = undefined;
@@ -966,6 +964,7 @@ fn runSimScenario(comptime name: []const u8, sim_io: *SimZevIo) !void {
         return scenario.verify();
     }
     if (comptime std.mem.eql(u8, name, "group")) return contract.runGroupContract(SimZevIo, sim_io);
+    if (comptime std.mem.eql(u8, name, "random")) return contract.runRandomContract(SimZevIo, sim_io);
     if (comptime std.mem.eql(u8, name, "read_shutdown")) return contract.runReadShutdownContract(SimZevIo, sim_io);
     if (comptime std.mem.eql(u8, name, "datagram")) {
         var scenario: contract.DatagramScenario(SimZevIo) = .{ .io = sim_io };
@@ -987,4 +986,239 @@ test "contract: the generic scenarios on ZevIo over zev's simulator, no faults" 
 
 test "contract: the generic scenarios on ZevIo over zev's simulator, under its adversary" {
     for (0..8) |seed| try runSimScenarios(seed, adversary);
+}
+
+// --- The simulated process twin (#509, X2) -------------------------------------
+//
+// Over zev's simulator, `ZevIo` asks the simulated twin for what it asks the
+// process for elsewhere. Each of those calls, against the virtual clock.
+
+const sim_process = @import("sim_process.zig");
+
+/// A timer, a signal wait and a log write over the simulated backend.
+const SimProbe = struct {
+    sim_io: *SimZevIo,
+    timer: SimZevIo.Completion = .{},
+    write: SimZevIo.Completion = .{},
+    fired_at_ns: ?u64 = null,
+    written: ?(Io.LogWriteError!u32) = null,
+    signals: [4]Io.Signal = undefined,
+    signals_len: u8 = 0,
+
+    fn onTimer(probe: *SimProbe, result: Io.TimerError!void) void {
+        result catch unreachable; // Nothing cancels it.
+        assert(probe.fired_at_ns == null);
+        probe.fired_at_ns = probe.sim_io.nowNs();
+    }
+
+    fn onSignal(probe: *SimProbe, signal: Io.Signal) void {
+        assert(probe.signals_len < probe.signals.len);
+        probe.signals[probe.signals_len] = signal;
+        probe.signals_len += 1;
+    }
+
+    fn onWrite(probe: *SimProbe, result: Io.LogWriteError!u32) void {
+        assert(probe.written == null);
+        probe.written = result;
+    }
+};
+
+fn drawKeys(seed: u64, out: []u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var sim_io: SimZevIo = undefined;
+    try initSimTestIo(&sim_io, arena_state.allocator(), seed, zev.Simulator.Faults.none);
+    defer sim_io.deinit();
+    sim_io.fillRandom(out);
+}
+
+test "zevio sim: a seed replays its key stream, and another seed draws another" {
+    var first: [32]u8 = undefined;
+    var again: [32]u8 = undefined;
+    var other: [32]u8 = undefined;
+    try drawKeys(1, &first);
+    try drawKeys(1, &again);
+    try drawKeys(2, &other);
+    try testing.expectEqualSlices(u8, &first, &again);
+    try testing.expect(!std.mem.eql(u8, &first, &other));
+}
+
+test "zevio sim: the wall clock follows the virtual one, and a step moves only the wall" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var sim_io: SimZevIo = undefined;
+    try initSimTestIo(&sim_io, arena_state.allocator(), 1, zev.Simulator.Faults.none);
+    defer sim_io.deinit();
+    try testing.expectEqual(sim_process.wall_epoch_ns, sim_io.nowWallNs());
+    var probe: SimProbe = .{ .sim_io = &sim_io };
+    sim_io.timerStart(&probe.timer, 5 * std.time.ns_per_s, SimProbe, &probe, SimProbe.onTimer);
+    try sim_io.run();
+    const monotonic = sim_io.nowNs();
+    const wall = sim_io.nowWallNs();
+    try testing.expect(wall >= sim_process.wall_epoch_ns + 5 * std.time.ns_per_s);
+    sim_io.simProcess().advanceWallClock(std.time.ns_per_hour);
+    try testing.expectEqual(wall + std.time.ns_per_hour, sim_io.nowWallNs());
+    try testing.expectEqual(monotonic, sim_io.nowNs());
+}
+
+test "zevio sim: the alarm watchdog ends a run that has not ended itself" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var sim_io: SimZevIo = undefined;
+    try initSimTestIo(&sim_io, arena_state.allocator(), 1, zev.Simulator.Faults.none);
+    defer sim_io.deinit();
+    const start = sim_io.nowNs();
+    sim_io.alarmStart(2 * std.time.ns_per_s, 7, .loop_stalled);
+    try sim_io.run();
+    const process = sim_io.simProcess();
+    try testing.expectEqual(@as(?u8, 7), process.aborted_with);
+    try testing.expect(process.alarm_fired);
+    try testing.expectEqual(Io.AlarmReason.loop_stalled, process.alarm_reason.?);
+    try testing.expect(sim_io.nowNs() >= start + 2 * std.time.ns_per_s);
+}
+
+test "zevio sim: a cancelled alarm never fires, and the run ends clean" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var sim_io: SimZevIo = undefined;
+    try initSimTestIo(&sim_io, arena_state.allocator(), 1, zev.Simulator.Faults.none);
+    defer sim_io.deinit();
+    sim_io.alarmStart(2 * std.time.ns_per_s, 7, .drain_stalled);
+    sim_io.alarmCancel();
+    try sim_io.run();
+    try testing.expectEqual(@as(?u8, null), sim_io.simProcess().aborted_with);
+    try testing.expect(!sim_io.simProcess().alarm_fired);
+}
+
+test "zevio sim: a scheduled signal reaches the signal wait at its virtual time" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var sim_io: SimZevIo = undefined;
+    try initSimTestIo(&sim_io, arena_state.allocator(), 1, zev.Simulator.Faults.none);
+    defer sim_io.deinit();
+    var probe: SimProbe = .{ .sim_io = &sim_io };
+    sim_io.signalWait(SimProbe, &probe, SimProbe.onSignal);
+    const at = sim_io.nowNs() + 3 * std.time.ns_per_s;
+    sim_io.simProcess().scheduleSignal(.terminate, at);
+    sim_io.simProcess().scheduleSignal(.reopen_log, at + std.time.ns_per_s);
+    var ticks: u32 = 0;
+    while (probe.signals_len < 2) : (ticks += 1) {
+        try testing.expect(ticks < ticks_max);
+        try sim_io.loop.tick(.wait);
+    }
+    try testing.expectEqual(Io.Signal.terminate, probe.signals[0]);
+    try testing.expectEqual(Io.Signal.reopen_log, probe.signals[1]);
+    try testing.expect(sim_io.nowNs() >= at + std.time.ns_per_s);
+}
+
+test "zevio sim: access-log writes land in the simulator's file, across a reopen" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var sim_io: SimZevIo = undefined;
+    // A file sink, as a config with a log path asks for; the simulator's file stands in.
+    try sim_io.initOn(arena_state.allocator(), 0, contract.listeners_reserved, contract.buffer_group_count, contract.buffer_group_bytes, 3, "/sim/access.log", sim_options);
+    defer sim_io.deinit();
+    var probe: SimProbe = .{ .sim_io = &sim_io };
+    sim_io.logWrite("one\n", &probe.write, SimProbe, &probe, SimProbe.onWrite);
+    try sim_io.run();
+    try testing.expectEqual(@as(u32, 4), try probe.written.?);
+    try sim_io.logReopen();
+    probe.written = null;
+    sim_io.logWrite("two\n", &probe.write, SimProbe, &probe, SimProbe.onWrite);
+    try sim_io.run();
+    try testing.expectEqualStrings("one\ntwo\n", sim_io.simProcess().sinkBytes());
+    try testing.expectEqual(@as(u32, 1), sim_io.simProcess().sink_reopen_count);
+}
+
+test "zevio sim unix: a listener's socket path, its mode, and a file that is not one" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var sim_io: SimZevIo = undefined;
+    try initSimTestIo(&sim_io, arena_state.allocator(), 1, zev.Simulator.Faults.none);
+    defer sim_io.deinit();
+    const process = sim_io.simProcess();
+    const path = "/sim/zoxy.sock";
+    const listener = try sim_io.listen(&.{ .unix = path }, .{ .bits = 0o660 });
+    try testing.expectEqual(sim_process.PathKind.socket, process.pathKind(path).?);
+    try testing.expectEqual(@as(?u16, 0o660), process.pathMode(path));
+    // A clean stop removes its own socket file.
+    sim_io.listenClose(listener);
+    try testing.expectEqual(@as(?sim_process.PathKind, null), process.pathKind(path));
+    // A path that names something that is not a socket is refused, not cleared.
+    process.placeFile(path);
+    try testing.expectError(error.PathNotSocket, sim_io.listen(&.{ .unix = path }, null));
+    try testing.expectEqual(sim_process.PathKind.file, process.pathKind(path).?);
+}
+
+test "zevio sim: a failed reopen keeps the old sink writing" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var sim_io: SimZevIo = undefined;
+    try sim_io.initOn(arena_state.allocator(), 0, contract.listeners_reserved, contract.buffer_group_count, contract.buffer_group_bytes, 3, "/sim/access.log", sim_options);
+    defer sim_io.deinit();
+    sim_io.simProcess().failNextReopen();
+    try testing.expectError(error.Unexpected, sim_io.logReopen());
+    try testing.expectEqual(@as(u32, 0), sim_io.simProcess().sink_reopen_count);
+    var probe: SimProbe = .{ .sim_io = &sim_io };
+    sim_io.logWrite("kept\n", &probe.write, SimProbe, &probe, SimProbe.onWrite);
+    try sim_io.run();
+    try testing.expectEqualStrings("kept\n", sim_io.simProcess().sinkBytes());
+    // The failure was one-shot: the next reopen succeeds.
+    try sim_io.logReopen();
+    try testing.expectEqual(@as(u32, 1), sim_io.simProcess().sink_reopen_count);
+}
+
+test "zevio sim: drawing key material does not move the simulator's own stream" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var drawn: SimZevIo = undefined;
+    var undrawn: SimZevIo = undefined;
+    try initSimTestIo(&drawn, arena_state.allocator(), 9, adversary);
+    defer drawn.deinit();
+    try initSimTestIo(&undrawn, arena_state.allocator(), 9, adversary);
+    defer undrawn.deinit();
+    var keys: [Io.random_bytes_max]u8 = undefined;
+    drawn.fillRandom(&keys);
+    try testing.expectEqualSlices(u64, &undrawn.loop.backend.prng.state, &drawn.loop.backend.prng.state);
+}
+
+test "zevio sim unix: a stale socket file, as a killed process leaves it, is cleared" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var sim_io: SimZevIo = undefined;
+    try initSimTestIo(&sim_io, arena_state.allocator(), 1, zev.Simulator.Faults.none);
+    defer sim_io.deinit();
+    const path = "/sim/stale.sock";
+    sim_io.simProcess().addSocketPath(path, null);
+    const listener = try sim_io.listen(&.{ .unix = path }, null);
+    try testing.expectEqual(sim_process.PathKind.socket, sim_io.simProcess().pathKind(path).?);
+    sim_io.listenClose(listener);
+}
+
+/// An accept left armed when the alarm ends the run: what a stalled
+/// server leaves when its watchdog fires.
+const ArmedAccept = struct {
+    completion: SimZevIo.Completion = .{},
+    delivered: bool = false,
+
+    fn onAccept(armed: *ArmedAccept, result: Io.AcceptError!SimZevIo.Socket) void {
+        _ = result catch {};
+        armed.delivered = true;
+    }
+};
+
+test "zevio sim: an abort with ops still armed tears down to its arena" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var sim_io: SimZevIo = undefined;
+    try initSimTestIo(&sim_io, arena_state.allocator(), 1, zev.Simulator.Faults.none);
+    const listener = try sim_io.listen(&.{ .ip = try std.Io.net.IpAddress.parseLiteral(loopback) }, null);
+    var armed: ArmedAccept = .{};
+    sim_io.accept(listener, &armed.completion, ArmedAccept, &armed, ArmedAccept.onAccept);
+    sim_io.alarmStart(std.time.ns_per_s, 9, .loop_stalled);
+    try sim_io.run();
+    try testing.expectEqual(@as(?u8, 9), sim_io.simProcess().aborted_with);
+    try testing.expect(!armed.delivered);
+    // With the accept still armed: a teardown that asserts would fail here.
+    sim_io.deinit();
 }
