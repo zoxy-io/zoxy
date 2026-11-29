@@ -199,7 +199,7 @@ pub fn Scraper(comptime IoType: type) type {
         pub fn closeIfOpen(scraper: *Self) void {
             if (!scraper.connected or scraper.closed) return;
             scraper.closed = true;
-            scraper.io.closeNow(scraper.socket);
+            scraper.io.closeAbandoning(scraper.socket);
         }
 
         fn end(scraper: *Self) void {

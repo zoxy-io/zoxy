@@ -791,6 +791,15 @@ pub fn TestClient(comptime IoType: type) type {
             if (client.on_end) |hook| hook(client.on_end_context);
         }
 
+        /// A harness's tidying once the loop has stopped: a socket still
+        /// open closes, whatever it has armed (`closeAbandoning`). No
+        /// scenario hook runs: the scenario is over.
+        pub fn closeIfOpen(client: *Self) void {
+            if (client.ended or !client.connected) return;
+            client.ended = true;
+            client.io.closeAbandoning(client.socket);
+        }
+
         /// Cancel a dial that can never complete (§9's black-holed
         /// connect), so the scenario can reap this client instead of
         /// waiting on a completion the simulator will never deliver. A

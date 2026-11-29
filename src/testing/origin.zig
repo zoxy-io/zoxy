@@ -373,7 +373,7 @@ pub fn Origin(comptime IoType: type) type {
         pub fn closeRemaining(origin: *Self) void {
             for (origin.conns[0..origin.conns_count]) |*conn| {
                 if (!conn.done) {
-                    origin.io.closeNow(conn.socket);
+                    origin.io.closeAbandoning(conn.socket);
                     conn.done = true;
                 }
             }

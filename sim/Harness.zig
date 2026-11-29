@@ -1,7 +1,7 @@
 //! One scenario of the simulation gate (§9): every seed derives a
 //! topology (client count, seed-derived tokens, adversary knobs, pool
 //! sizes that force the §8 rungs, misbehaving-origin scripts) and runs
-//! the *real* serving path over SimIo. Scenarios mix protocols: an L4
+//! the *real* serving path over zev's simulator (`SimIo`, ZevIo over it). Scenarios mix protocols: an L4
 //! echo population (sim/l4.zig) and an L7 HTTP population (sim/l7.zig)
 //! share one server, so the pools feel cross-protocol pressure. A
 //! quarter of seeds run *clean* — the adversary off and the origin
@@ -23,6 +23,11 @@ const l7 = @import("l7.zig");
 
 const Io = zoxy.Io;
 const SimIo = zoxy.Io.SimIo;
+const simulated = zoxy.Io.simulated;
+/// The shared stream pool's ceiling a scenario draws under: the bound
+/// SimIo held every scenario to, kept so the sweep's pools stay sized as
+/// they were measured.
+const stream_slots_max: u32 = 64;
 /// The sweep's runtime lists one picker (#417), which some seeds select
 /// for a cluster, so the extension dispatch and its fallback run under the
 /// adversary like every other part of the pick.
@@ -226,6 +231,10 @@ comptime {
 }
 
 io: SimIo,
+/// This seed's clients reach the proxy over IPv6 (its listeners bind [::1]).
+ip6_clients: bool,
+/// The cause every pressure failure this seed injects reports (§8).
+pressure_cause: Io.Pressure.Cause,
 server: ServerSim,
 endpoints_l4: [1]zoxy.Io.Address,
 /// The http cluster's endpoints: the origin at index 0 always, and on a
@@ -643,19 +652,19 @@ const policy_tag: u64 = 0x0433_7a6f_7879_0433;
 /// request reaches the listener's request policy carrying it.
 const connection_tag: u64 = 0x0425_7a6f_7879_0425;
 
-fn bindAddress() std.Io.net.IpAddress {
-    return std.Io.net.IpAddress.parseLiteral("127.0.0.1:8080") catch unreachable;
+fn bindAddress(ip6: bool) std.Io.net.IpAddress {
+    return std.Io.net.IpAddress.parseLiteral(if (ip6) "[::1]:8080" else "127.0.0.1:8080") catch unreachable;
 }
 
-fn httpBindAddress() std.Io.net.IpAddress {
-    return std.Io.net.IpAddress.parseLiteral("127.0.0.1:8081") catch unreachable;
+fn httpBindAddress(ip6: bool) std.Io.net.IpAddress {
+    return std.Io.net.IpAddress.parseLiteral(if (ip6) "[::1]:8081" else "127.0.0.1:8081") catch unreachable;
 }
 
 /// The §4 terminating listener (#125). Its own socket rather than TLS on
 /// one of the two above, so a seed that draws it changes what reaches
 /// *this* port and nothing about the plaintext coverage beside it.
-fn tlsBindAddress() std.Io.net.IpAddress {
-    return std.Io.net.IpAddress.parseLiteral("127.0.0.1:8443") catch unreachable;
+fn tlsBindAddress(ip6: bool) std.Io.net.IpAddress {
+    return std.Io.net.IpAddress.parseLiteral(if (ip6) "[::1]:8443" else "127.0.0.1:8443") catch unreachable;
 }
 
 fn originAddress() std.Io.net.IpAddress {
@@ -711,6 +720,13 @@ pub fn setUp(harness: *Harness, arena: std.mem.Allocator, seed: u64) !void {
     // #449: its own stream too, for the HTTP/3 draws and the datagram
     // adversary's, which no seed before it drew.
     harness.h3_prng = std.Random.DefaultPrng.init(seed ^ 0x0449_0449_0449_0449);
+    // A third of seeds have every stream client reach the proxy over IPv6:
+    // its listeners bind [::1], so the observed client is ::1, and the §7
+    // forwarded-for line, the access log and a #142 header the proxy
+    // writes from an observed client meet the other family. Its own
+    // stream, so the shared one is unmoved.
+    var family_prng = std.Random.DefaultPrng.init(seed ^ 0x0006_0006_0006_0006);
+    harness.ip6_clients = family_prng.random().uintLessThan(u8, 3) == 0;
     harness.policy_listener = .{
         .reject_prefix = l7.canon.policy_prefix,
         .tag = policy_tag,
@@ -768,13 +784,26 @@ pub fn setUp(harness: *Harness, arena: std.mem.Allocator, seed: u64) !void {
         clean_pool_capacity
     else
         2 * clients_max;
-    try harness.io.init(arena, .{
+    // Which cause the sim reports for every pressure failure it injects
+    // (§8), the random ones and the aimed. Production reads it off an
+    // errno, and so does the seam over zev's simulator, which fails each
+    // with an errno of this class — and drawing it per seed is what makes
+    // four of the five `kernel_pressure_*` cause counters reachable at
+    // all: under one fixed cause that one counter carried every injected
+    // failure of a 4096-seed sweep and the other four stayed at zero. A
+    // clean seed injects nothing, so it keeps the default rather than
+    // choosing a cause it will never report.
+    harness.pressure_cause = if (harness.clean) .out_of_buffers else random.enumValue(Io.Pressure.Cause);
+    var adversary = withDatagramFaults(
+        deriveAdversary(random, harness.clean),
+        harness.h3_prng.random(),
+        harness.clean,
+    );
+    adversary.faults.pressure_errno = SimIo.causeErrno(harness.pressure_cause);
+    try harness.io.initSim(arena, .{
         .seed = seed,
-        .adversary = withDatagramAdversary(
-            deriveAdversary(random, harness.clean),
-            harness.h3_prng.random(),
-            harness.clean,
-        ),
+        .faults = adversary.faults,
+        .log_write_stall_ns = adversary.log_write_stall_ns,
         .buffer_group_count = harness.head_buffers,
         // #206: a stranded seed reaches the §8 give-up on purpose, and
         // the operator forensics it prints there are two hundred lines
@@ -782,23 +811,6 @@ pub fn setUp(harness: *Harness, arena: std.mem.Allocator, seed: u64) !void {
         // and a gate whose output scrolls is a gate nobody reads.
         .dump_on_abort = false,
     });
-    // A third of seeds have every stream client dial from an IPv6 peer,
-    // so the §7 forwarded-for line, the access log and a #142 header the
-    // proxy writes from an observed client meet the other family. Its own
-    // stream, so the shared one is unmoved.
-    var family_prng = std.Random.DefaultPrng.init(seed ^ 0x0006_0006_0006_0006);
-    harness.io.client_ip6 = family_prng.random().uintLessThan(u8, 3) == 0;
-    // Which cause the sim reports for every failure it injects (§8).
-    // Production reads it off an errno; a virtual socket table has none,
-    // so the scenario states one — and drawing it per seed is what makes
-    // four of the five `kernel_pressure_*` cause counters reachable at
-    // all: under the fixed `out_of_buffers` default that one counter
-    // carried every injected failure of a 4096-seed sweep and the other
-    // four stayed at zero. A clean seed injects nothing, so it keeps the
-    // default rather than choosing a cause it will never report.
-    if (!harness.clean) {
-        harness.io.setPressureCause(random.enumValue(Io.Pressure.Cause));
-    }
     harness.drain_at_ns = deriveDrainAt(harness.clean, random);
     harness.drawSni(seed);
     harness.drawTlsCorruptions(seed);
@@ -962,7 +974,7 @@ fn injectOneShotFaults(harness: *Harness, random: std.Random) void {
     if (harness.clean) return;
     if (random.uintLessThan(u8, 4) == 0) {
         const faults = 1 + random.uintAtMost(u8, 1);
-        for (0..faults) |_| harness.io.injectSetOptionError();
+        for (0..faults) |_| harness.io.failNextSetOption(harness.pressure_cause);
     }
     // An accept that fails backs the listener off by
     // `accept_retry_delay_ms` and retries; the queued socket keeps its
@@ -970,7 +982,7 @@ fn injectOneShotFaults(harness: *Harness, random: std.Random) void {
     // milliseconds of its two seconds.
     if (random.uintLessThan(u8, 4) == 0) {
         const index = random.uintLessThan(usize, harness.server.listeners.len);
-        harness.io.injectAcceptError(harness.server.listeners[index].listener);
+        harness.io.failNextAccept(harness.server.listeners[index].listener, harness.pressure_cause);
     }
 }
 
@@ -1058,23 +1070,38 @@ fn onChurn(harness: *Harness, result: Io.TimerError!void) void {
     harness.server.replaceEndpoints(http_cluster_index, &set) catch unreachable;
 }
 
-fn deriveAdversary(random: std.Random, clean: bool) SimIo.Adversary {
-    if (clean) {
-        return .{ .partial_io = false };
-    }
+/// What a seed's adversary draws: the simulator's faults, and how slow the
+/// access-log sink is, which is the sink's to say rather than a fault's.
+const Adversary = struct {
+    faults: simulated.Faults,
+    log_write_stall_ns: u64,
+};
+
+fn deriveAdversary(random: std.Random, clean: bool) Adversary {
+    if (clean) return .{ .faults = .none, .log_write_stall_ns = 0 };
+    var faults = simulated.short_transfers;
+    // zev delays every completion by up to this, which reorders them across
+    // sockets: where SimIo's delay was a dial's alone, this is the schedule.
+    faults.delay_ns_max = random.uintAtMost(u64, 2_000_000);
+    faults.tick_ns_max = random.uintAtMost(u64, 200_000);
+    // Per dial, as SimIo's were.
+    faults.refuse_ppm = 10_000 * random.uintAtMost(u32, 20);
+    // A black-holed dial hangs until the connect deadline — the §8
+    // dial-timeout 504 path, exercised under schedule fuzz.
+    faults.black_hole_ppm = 10_000 * random.uintAtMost(u32, 10);
+    // SimIo drew these per batch, against one random socket; zev draws
+    // them per transfer attempt, which a scenario makes many more of, so a
+    // tenth of the percentage stands for the same rate.
+    faults.reset_ppm = 1_000 * random.uintAtMost(u32, 10);
+    faults.pressure_ppm = 1_000 * random.uintAtMost(u32, 8);
+    // Dial-time kernel pressure (§8): the witnessKernelPressure sites on
+    // both dial paths were unreachable under every seed until this fate
+    // existed (issue #106, kind B).
+    faults.dial_pressure_ppm = 10_000 * random.uintAtMost(u32, 5);
+    assert(faults.refuse_ppm + faults.black_hole_ppm + faults.dial_pressure_ppm <= 1_000_000);
+    assert(faults.reset_ppm + faults.pressure_ppm <= 1_000_000);
     return .{
-        .partial_io = true,
-        .connect_delay_ns_max = random.uintAtMost(u64, 5_000_000),
-        .connect_refuse_percent = random.uintAtMost(u8, 20),
-        // A blackholed dial hangs until the connect deadline — the §8
-        // dial-timeout 504 path, exercised under schedule fuzz.
-        .connect_blackhole_percent = random.uintAtMost(u8, 10),
-        .reset_percent = random.uintAtMost(u8, 10),
-        .kernel_pressure_percent = random.uintAtMost(u8, 8),
-        // Dial-time kernel pressure (§8): the witnessKernelPressure
-        // sites on both dial paths were unreachable under every seed
-        // until this fate existed (issue #106, kind B).
-        .connect_pressure_percent = random.uintAtMost(u8, 5),
+        .faults = faults,
         // A sink that has fallen behind (§8): the resume-a-short-write and
         // stalled-drain paths, under schedule fuzz. Most seeds keep it
         // instant; some stall it past a whole scenario.
@@ -1097,15 +1124,20 @@ fn deriveAdversary(random: std.Random, clean: bool) SimIo.Adversary {
 /// — which an AEAD must refuse, where the stream adversary never corrupts
 /// — and a source port rebound, as a NAT would. It touches only datagram
 /// sockets, so a seed with no QUIC binding meets none of it.
-fn withDatagramAdversary(adversary: SimIo.Adversary, random: std.Random, clean: bool) SimIo.Adversary {
+fn withDatagramFaults(adversary: Adversary, random: std.Random, clean: bool) Adversary {
     if (clean) return adversary;
     var drawn = adversary;
-    drawn.udp_drop_percent = random.uintAtMost(u8, 15);
-    drawn.udp_duplicate_percent = random.uintAtMost(u8, 10);
-    drawn.udp_corrupt_percent = random.uintAtMost(u8, 5);
-    drawn.udp_delay_ns_max = random.uintAtMost(u64, 3_000_000);
-    drawn.udp_rebind_percent = if (random.uintLessThan(u8, 8) == 0) random.uintAtMost(u8, 3) else 0;
-    assert(drawn.udp_drop_percent <= 100);
+    drawn.faults.drop_ppm = 10_000 * random.uintAtMost(u32, 15);
+    drawn.faults.duplicate_ppm = 10_000 * random.uintAtMost(u32, 10);
+    drawn.faults.corrupt_ppm = 10_000 * random.uintAtMost(u32, 5);
+    drawn.faults.datagram_delay_ns_max = random.uintAtMost(u64, 3_000_000);
+    // An eighth of seeds rebind, at 1-10% a send: zev draws it per send, and
+    // a QUIC client sends a handful in a scenario, so SimIo's 0-3% (once
+    // per socket) left a 4096-seed sweep without a single migration drop
+    // or refused token (#509).
+    drawn.faults.rebind_ppm = if (random.uintLessThan(u8, 8) == 0) 10_000 * (1 + random.uintAtMost(u32, 9)) else 0;
+    assert(drawn.faults.drop_ppm + drawn.faults.duplicate_ppm + drawn.faults.corrupt_ppm <= 1_000_000);
+    assert(drawn.faults.rebind_ppm <= 1_000_000);
     return drawn;
 }
 
@@ -1130,10 +1162,19 @@ fn deriveHttp3(harness: *Harness) void {
     if (harness.tls_client_verify == .required) harness.tls_client_verify = .optional;
     const starved = !harness.clean and random.uintLessThan(u8, 3) == 0;
     harness.quic_connections = if (starved) 1 else @as(u32, harness.h3_count) + 1;
+    // A starved seed's second client meets a Retry. On half of them the
+    // network rebinds often enough that the Initial answering it may come
+    // from a new port, which the token, bound to the old one, refuses
+    // (`h3_tokens_refused`): rare enough under the sweep's own rebind
+    // odds that 4096 seeds on zev's simulator never met it (#509).
+    if (starved and random.boolean()) {
+        const faults = &harness.io.loop.backend.options.faults;
+        faults.rebind_ppm = @max(faults.rebind_ppm, 500_000);
+    }
     // Its exchanges run on the shared streams HTTP/2's do.
     const streams: u32 = if (starved) 1 else @as(u32, harness.h3_count) * H3Client.streams_max;
     harness.stream_slots += streams;
-    assert(harness.stream_slots <= SimIo.stream_slots_max);
+    assert(harness.stream_slots <= stream_slots_max);
     assert(harness.quic_connections >= 1);
 }
 
@@ -1177,15 +1218,16 @@ fn httpRoutes(harness: *Harness) [5]zoxy.Options.Listener.Route {
 const decoy_host = "decoy.sim.test";
 const decoy_value = "never";
 
-/// #177's client prefixes for the http listeners, whose peer is always
-/// `SimIo`'s 198.51.100.1 or 2001:db8:1::1 — PROXY headers are the l4
+/// #177's client prefixes for the http listeners, whose peer is always the
+/// simulator's loopback dialer, 127.0.0.1 or ::1 — PROXY headers are the l4
 /// listener's alone. Any-of, so the first, which no client is in, is
 /// judged a miss before the next holds: a rule carrying these holds for
 /// every request those listeners see.
 const sweep_client_prefixes = [_]zoxy.Options.Listener.Cidr{
     .{ .address = .{ .ip4 = .{ .bytes = .{ 192, 0, 2, 0 }, .port = 0 } }, .prefix_len = 24 },
-    .{ .address = .{ .ip4 = .{ .bytes = .{ 198, 51, 100, 0 }, .port = 0 } }, .prefix_len = 24 },
-    .{ .address = .{ .ip6 = .{ .bytes = .{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, .port = 0 } }, .prefix_len = 32 },
+    .{ .address = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 0 }, .port = 0 } }, .prefix_len = 8 },
+    // ::/64, which holds ::1: a client prefix is at most a /64 (#177).
+    .{ .address = .{ .ip6 = .{ .bytes = @splat(0), .port = 0 } }, .prefix_len = 64 },
 };
 
 /// A substring of `script_host`, for a `contains` the scripts meet.
@@ -1370,7 +1412,7 @@ fn deriveTlsH2(harness: *Harness) void {
     if (harness.h2_connections < clients_max) return; // Starved.
     harness.h2_connections += tls_client_slots;
     harness.stream_slots += @as(u32, tls_client_slots) * H2Client.streams_max;
-    assert(harness.stream_slots <= SimIo.stream_slots_max);
+    assert(harness.stream_slots <= stream_slots_max);
 }
 
 /// Whether slot `index`'s ALPN offer is one the listener cannot meet
@@ -1448,7 +1490,7 @@ fn prepareTlsH2Client(harness: *Harness, index: u8) void {
     }
     // Salts past every h2c client's, so no two bodies on the origin match.
     const salt: u8 = clients_max + index;
-    client.prepare(&harness.io, tlsBindAddress(), plans[0..streams], salt, harness.clean, .exchange, .{});
+    client.prepare(&harness.io, tlsBindAddress(harness.ip6_clients), plans[0..streams], salt, harness.clean, .exchange, .{});
     client.interim_owed = harness.interimOwed();
     assert(client.flight().len <= zoxy.constants.tls_record_plaintext_bytes_max);
 }
@@ -1498,7 +1540,7 @@ fn deriveHttp2(harness: *Harness, random: std.Random) void {
         1 + random.uintLessThan(u32, 2)
     else
         @as(u32, clients_max) * H2Client.streams_max;
-    assert(harness.stream_slots <= SimIo.stream_slots_max);
+    assert(harness.stream_slots <= stream_slots_max);
     assert(harness.h2_connections >= 1);
 }
 
@@ -2506,7 +2548,7 @@ fn wireListeners(harness: *Harness, forwarded: ?zoxy.config.Config.Listener.Forw
     harness.wireFilters();
     harness.listener_options = .{
         .{
-            .bind = .{ .ip = bindAddress() },
+            .bind = .{ .ip = bindAddress(harness.ip6_clients) },
             .protocol = .{ .l4 = .{
                 .target = if (harness.l4_sni)
                     .{ .routes = harness.l4_sni_routes[0..harness.l4_sni_route_count] }
@@ -2517,7 +2559,7 @@ fn wireListeners(harness: *Harness, forwarded: ?zoxy.config.Config.Listener.Forw
             .connection_policies = &harness.connection_policy_selections,
         },
         .{
-            .bind = .{ .ip = httpBindAddress() },
+            .bind = .{ .ip = httpBindAddress(harness.ip6_clients) },
             .connection_policies = &harness.connection_policy_selections,
             .protocol = .{ .http = .{
                 .target = .{ .routes = &harness.routes_http },
@@ -2563,7 +2605,7 @@ fn terminatingListener(harness: *Harness) zoxy.Options.Listener {
         .alpn = if (harness.tls_h2_only) &.{.h2} else if (harness.tls_h2) &.{ .http_1_1, .h2 } else null,
     } else null;
     return .{
-        .bind = .{ .ip = tlsBindAddress() },
+        .bind = .{ .ip = tlsBindAddress(harness.ip6_clients) },
         .tls = tls,
         // Ahead of the handshake: a refusal here would cost none.
         .connection_policies = &harness.connection_policy_selections,
@@ -2588,7 +2630,7 @@ fn terminatingListener(harness: *Harness) zoxy.Options.Listener {
                     .max_body_bytes = 0,
                     .keepalive_requests = zoxy.defaults.keepalive_requests,
                     // #449: HTTP/3 on the same port, over UDP.
-                    .quic = if (harness.quic_http) .{ .bind = .{ .ip = tlsBindAddress() } } else null,
+                    .quic = if (harness.quic_http) .{ .bind = .{ .ip = tlsBindAddress(harness.ip6_clients) } } else null,
                 },
             },
             // An l4 terminator relays to the l4 cluster, which the http
@@ -3659,9 +3701,10 @@ fn startServerAndOrigins(harness: *Harness, arena: std.mem.Allocator, random: st
         .mode_selector = pickHttpOriginMode,
         .context = harness,
         .forwarded_hops = &l7.scripts.forwarded_hops,
-        // As `bareAddress` writes the peer `SimIo` gives every stream
-        // client: the brackets and the port come off an IPv6 one.
-        .observed_client = if (harness.io.client_ip6) "2001:db8:1::1" else "198.51.100.1",
+        // As `bareAddress` writes the peer every stream client dials from,
+        // the simulator's loopback: the brackets and the port come off an
+        // IPv6 one.
+        .observed_client = if (harness.ip6_clients) "::1" else "127.0.0.1",
         .client_cert_sha256 = zoxy.tls.testdata.client_cert_sha256,
     };
     harness.h2_origin = .{
@@ -3783,7 +3826,7 @@ fn prepareH2Client(harness: *Harness, random: std.Random) void {
         plan.ask = .grpc_call;
         plan.trailers = false;
     }
-    client.prepare(&harness.io, httpBindAddress(), plans[0..streams], salt, harness.clean, mode, harness.drawH2Tuning(mode));
+    client.prepare(&harness.io, httpBindAddress(harness.ip6_clients), plans[0..streams], salt, harness.clean, mode, harness.drawH2Tuning(mode));
     client.interim_owed = harness.interimOwed();
     client.on_ended = clientEndedHook;
     client.context = harness;
@@ -3905,7 +3948,7 @@ fn populateClients(harness: *Harness, random: std.Random) void {
             const forced_upgrade = harness.upgrades_http and harness.l7_count < 2;
             client.prepare(
                 &harness.io,
-                httpBindAddress(),
+                httpBindAddress(harness.ip6_clients),
                 if (forced_upgrade)
                     .upgrade_request
                 else
@@ -3938,7 +3981,7 @@ fn populateClients(harness: *Harness, random: std.Random) void {
                 harness.deriveProxyHeader(random, l4_index, &prefix_buffer);
             client.prepare(
                 &harness.io,
-                bindAddress(),
+                bindAddress(harness.ip6_clients),
                 token[0..token_len],
                 prefix,
                 silent,
@@ -3967,7 +4010,7 @@ fn prepareH3Clients(harness: *Harness) void {
         // A key share's private half may not be zero; one octet set is
         // enough to make sure of it.
         seed[32] |= 1;
-        client.prepare(&harness.io, tlsBindAddress(), plans[0..streams], @intCast(index), harness.clean, seed, harness.h3_names[index]);
+        client.prepare(&harness.io, tlsBindAddress(harness.ip6_clients), plans[0..streams], @intCast(index), harness.clean, seed, harness.h3_names[index]);
         client.interim_owed = harness.interimOwed();
         client.breakRules(harness.drawH3Violation());
         // A third offer ChaCha20-Poly1305 alone, a third AES-256-GCM.
@@ -4168,7 +4211,7 @@ pub fn startClients(harness: *Harness) void {
         client.begin();
     }
     if (harness.version_probing) {
-        harness.version_probe.start(&harness.io, tlsBindAddress()) catch |err| {
+        harness.version_probe.start(&harness.io, tlsBindAddress(harness.ip6_clients)) catch |err| {
             std.debug.panic("version probe bind: {s}", .{@errorName(err)});
         };
     }
@@ -4220,7 +4263,7 @@ fn startTlsClient(
     if (harness.slotSpeaksH2(index)) return harness.startTlsH2Client(index, seeds, resume_with);
     const entry = l7.scripts.spec(harness.tls_scripts[index]);
     const pairs = harness.tls_protocol == .http and entry.routed_canonical;
-    client.start(&harness.io, Harness.tlsBindAddress(), .{
+    client.start(&harness.io, Harness.tlsBindAddress(harness.ip6_clients), .{
         .host_name = harness.tls_names[index],
         .scheme_offer = harness.tls_scheme_offers[index],
         .client_credentials = harness.clientIdentity(index),
@@ -4289,7 +4332,7 @@ fn startTlsH2Client(
     harness.prepareTlsH2Client(index);
     const exchange = &harness.tls_h2_clients[index];
     const client = &harness.tls_clients_storage[index];
-    client.start(&harness.io, Harness.tlsBindAddress(), .{
+    client.start(&harness.io, Harness.tlsBindAddress(harness.ip6_clients), .{
         .host_name = harness.tls_names[index],
         .scheme_offer = harness.tls_scheme_offers[index],
         .client_credentials = harness.clientIdentity(index),
@@ -4410,15 +4453,14 @@ fn maybeStrandOps(harness: *Harness) void {
     if (harness.drop_kind != null) return;
     if (!harness.giveUpCanExist()) return;
     const kind = harness.drawStrandKind() orelse return;
-    const dropped = harness.io.dropPendingOps(kind);
+    const dropped = harness.io.strandPending(kind);
     // The kind came out of the armed set, so a strand that took nothing is
     // a contradiction rather than the legal outcome it used to be: either
     // the pick read a table the drop then disagreed with, or an op left
     // the table between the two calls — and nothing runs in between.
     assert(dropped >= 1);
-    // A stranded op stays *pending*, so the table it was counted out of is
-    // still the bound; more than that would mean one was counted twice.
-    assert(dropped <= harness.io.pending_count);
+    // Every op of the kind went: none is left to strand twice.
+    assert(!harness.io.hasPending(kind));
     // What the seed *did*, which is the fact `verify` reads — recorded
     // after the drop rather than before it, because the excuse it grants
     // ("this run may end at the give-up") is earned by stranding.
@@ -4487,7 +4529,7 @@ fn armTeardownStrand(harness: *Harness) void {
     // Both kinds at once, not one drawn of the two: `beginTeardown` arms
     // whichever the connection's state calls for, and a latch naming the
     // other spends the whole scenario waiting for an op that never comes.
-    harness.io.armDropNext(&teardown_strand_kinds);
+    harness.io.strandNext(.initMany(&teardown_strand_kinds));
 }
 
 /// Whether this seed's drain has a give-up to provoke at all. A zero
@@ -4561,7 +4603,7 @@ fn drawStrandKind(harness: *Harness) ?SimIo.OpKind {
     var armed: [strandable.len]SimIo.OpKind = undefined;
     var armed_count: usize = 0;
     for (strandable) |kind| {
-        if (!harness.io.hasPendingOp(kind)) continue;
+        if (!harness.io.hasPending(kind)) continue;
         armed[armed_count] = kind;
         armed_count += 1;
     }
@@ -4570,7 +4612,7 @@ fn drawStrandKind(harness: *Harness) ?SimIo.OpKind {
     const kind = armed[harness.scenario_prng.random().uintLessThan(usize, armed_count)];
     // The pick is the whole point: a kind returned here is one the strand
     // that follows can actually take.
-    assert(harness.io.hasPendingOp(kind));
+    assert(harness.io.hasPending(kind));
     return kind;
 }
 
@@ -4587,9 +4629,7 @@ fn drawStrandKind(harness: *Harness) ?SimIo.OpKind {
 ///
 /// Split from `verify` when the two oracles below took it to the 70-line
 /// limit — the same remedy `setUp` and `deriveTopology` took before it.
-/// `pending_ops_live` is passed in rather than asked here because it has
-/// to be read before `verify` closes the harness's own sockets.
-fn verifyGaveUp(harness: *const Harness, code: u8, pending_ops_live: bool) !void {
+fn verifyGaveUp(harness: *const Harness, code: u8) !void {
     const watchdog = code == ServerSim.drain_watchdog_exit_code;
     if (code != ServerSim.drain_stuck_exit_code and !watchdog) {
         return error.UnexpectedAbort;
@@ -4603,10 +4643,12 @@ fn verifyGaveUp(harness: *const Harness, code: u8, pending_ops_live: bool) !void
     // The give-up is allowed to leave work unfinished. It is not allowed
     // to have freed a slot an op still points at: that is the §5
     // corruption the generation counter exists to catch, and this is the
-    // one path where it could hide, since a dropped op never reaches the
+    // one path where it could hide, since a stranded op never reaches the
     // stale-handle assert every delivered op passes through. #206 asked
-    // for this oracle by name.
-    if (!pending_ops_live) return error.SlotReleasedUnderPendingOp;
+    // for this oracle by name. zev's simulator holds it at the close
+    // itself (#509): a stranded op still counts against its socket, and
+    // closing a socket with an op armed on it is an assertion, so a seed
+    // whose give-up freed one has already panicked, with its seed.
     if (watchdog) return harness.verifyWatchdogGaveUp();
     if (!harness.strandCanExplainStuck()) return error.StrandCannotExplainStuck;
 }
@@ -4628,7 +4670,7 @@ fn verifyGaveUp(harness: *const Harness, code: u8, pending_ops_live: bool) !void
 /// A watchdog fire on any other kind means the informative layer stayed
 /// silent when it could have spoken.
 fn verifyWatchdogGaveUp(harness: *const Harness) !void {
-    if (!harness.io.alarmFired()) return error.WatchdogCodeWithoutWatchdog;
+    if (!harness.io.sim.alarm_fired) return error.WatchdogCodeWithoutWatchdog;
     if (harness.strandedKind() != .timer) return error.WatchdogBeatTheReporter;
 }
 
@@ -4639,7 +4681,7 @@ fn verifyWatchdogGaveUp(harness: *const Harness) !void {
 /// backend, because what it took was decided by a submit that happened
 /// long after the hook ran.
 fn strandedKind(harness: *const Harness) ?SimIo.OpKind {
-    const latched = harness.io.droppedNextOp();
+    const latched = harness.io.strandedNext();
     // The modes are alternatives, never both: one draw picks one hook, so
     // a seed with two strands would mean a hook ran outside its mode.
     assert(harness.drop_kind == null or latched == null);
@@ -4676,7 +4718,7 @@ fn strandCanExplainStuck(harness: *const Harness) bool {
     const kind = harness.strandedKind().?;
     // Only `verifyGaveUp` calls this, and only after both of its own
     // gates: the run ended at an abort, and this seed stranded something.
-    assert(harness.io.abortedWith() != null);
+    assert(harness.io.sim.aborted_with != null);
     const conns_stuck = !harness.server.conns.isFullyReleased();
     const admin_stuck = !harness.server.admin.isQuiescent();
     const log_stuck = !harness.server.access_log.isQuiescent();
@@ -4686,8 +4728,8 @@ fn strandCanExplainStuck(harness: *const Harness) bool {
     // The HTTP/2 origin connections (#275); QUIC's endpoints are reported
     // with them, though no strand kind here can hold one.
     const origins_stuck = !harness.server.h2_origins.isFullyReleased();
-    // A listener whose cancelled accept never delivered: the drain waits
-    // for it, so a stranded one holds the drain open.
+    // A listener whose cancelled accept never delivered (#509): the drain
+    // waits for it, so a stranded one holds the drain open.
     const listeners_stuck = !harness.server.listenersDone();
     // `onDrainStuck` aborts only when a plane is unfinished, so a give-up
     // with every plane done is the backstop firing at nothing.
@@ -4790,7 +4832,7 @@ fn maybeJumpClock(harness: *Harness) void {
     if (!harness.clock_jump_wanted) return;
     if (harness.clock_jumped) return;
     harness.clock_jumped = true;
-    harness.io.advanceWallClock(clock_jump_ns);
+    harness.io.simProcess().advanceWallClock(clock_jump_ns);
 }
 
 /// Belt and suspenders: fires even if some client never ends (a
@@ -4863,17 +4905,9 @@ pub fn tearDown(harness: *Harness) void {
 }
 
 pub fn verify(harness: *Harness) !void {
-    // #206: asked *before* the cleanup below, and the order is the whole
-    // point. A strand takes harness-side ops too — the doubles and the
-    // clients arm recvs of their own — and the tidying closes their
-    // sockets, so asking afterwards reads the harness putting its own
-    // things away as the server having freed a slot under a live
-    // reference. Measured on seed 591: live before the cleanup, stale
-    // after, with nothing wrong in between. What the oracle is about is
-    // the state the run ended in, not the state the tidying leaves.
-    const pending_ops_live = harness.io.pendingOpsReferenceLiveSockets();
     // The loop may stop before harness-side terminal completions
-    // deliver; close what remains so the socket-leak check is exact.
+    // deliver; close what remains, abandoning whatever the harness's own
+    // peers still have armed, so the socket-leak check is exact.
     for (harness.clients[0..harness.l4_count]) |*client| {
         client.closeIfOpen();
     }
@@ -4887,13 +4921,14 @@ pub fn verify(harness: *Harness) !void {
         client.closeIfOpen();
     }
     for (harness.admin_scrapers) |*scraper| scraper.closeIfOpen();
+    for (harness.tls_clients_storage[0..harness.tls_clients_live]) |*client| client.closeIfOpen();
     harness.origin.closeRemaining();
     harness.origin_http.closeRemaining();
     if (harness.http_protocol != .http1) harness.h2_origin.closeRemaining();
     if (harness.http_tls) harness.https_origin.closeRemaining();
 
-    if (harness.io.abortedWith()) |code| {
-        return harness.verifyGaveUp(code, pending_ops_live);
+    if (harness.io.sim.aborted_with) |code| {
+        return harness.verifyGaveUp(code);
     }
     if (!harness.server.isIdle()) return error.PoolLeak;
     if (!harness.server.reconcile()) return error.CountersDiverged;
@@ -4914,7 +4949,13 @@ pub fn verify(harness: *Harness) !void {
     // And every connection it let on completed, exactly once, by release.
     const connection_policy = &harness.connection_policy;
     if (connection_policy.completions != connection_policy.proceeded()) return error.ConnectionPolicyNotCompleted;
-    if (!harness.io.sockets.isFullyReleased()) return error.SocketLeak;
+    // The server is idle, so every dial or accept still owed is a harness
+    // peer's: the server stops the loop the moment its drain ends, which
+    // can be before the clients hear back from dials they made, or the
+    // origins from accepts. Those sockets exist, and no peer holds them.
+    assert(harness.server.listenersDone());
+    _ = harness.io.abandonQueuedSockets();
+    if (!harness.io.socketsReleased()) return error.SocketLeak;
     // §7: no malformed byte may ever reach an origin.
     if (harness.origin_http.violations != 0) return error.OriginSawMalformedBytes;
     // #373: a marked body reaches its origin exactly as its client sent it.
@@ -4963,7 +5004,7 @@ pub fn verify(harness: *Harness) !void {
     }
     try harness.verifyH3ProtocolErrors();
     if (harness.version_probing) {
-        const intact = harness.io.adversary.udp_corrupt_percent == 0;
+        const intact = harness.io.loop.backend.options.faults.corrupt_ppm == 0;
         try harness.version_probe.verify(harness.clean, intact);
     }
     for (harness.admin_scrapers) |*scraper| try scraper.verify(&harness.server.counters);
@@ -5014,7 +5055,7 @@ fn verifyDnsSet(harness: *const Harness) !void {
     const cluster = &harness.server.config.clusters[l4_cluster_index];
     assert(std.mem.eql(u8, cluster.name, l4_cluster_name));
     const slots = cluster.slots orelse return error.DnsClusterWithoutSlots;
-    const intact = harness.io.adversary.udp_corrupt_percent == 0;
+    const intact = harness.io.loop.backend.options.faults.corrupt_ppm == 0;
     var live: u32 = 0;
     for (slots.states, slots.addresses) |state, *address| {
         if (state != .live) continue;
@@ -5391,8 +5432,9 @@ fn verifyUpstreamIdentities(harness: *const Harness) !void {
 /// than the scripts here send.
 fn verifyAccessLog(harness: *Harness) !void {
     const counters = &harness.server.counters;
-    const sink = harness.io.sinkBytes();
-    if (harness.io.sink_overflow_bytes != 0) return error.AccessLogSinkOverflowed;
+    // A full sink fails its next write (ENOSPC), which the check below
+    // counts as a failed write.
+    const sink = harness.io.simProcess().sinkBytes();
     // The sink never fails in the sweep, so every accepted line must have
     // reached it; a failure here would silently weaken every check below.
     if (counters.get("access_log_write_failed") != 0) return error.AccessLogWriteFailed;

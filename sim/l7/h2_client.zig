@@ -782,7 +782,7 @@ pub fn Client(comptime IoType: type) type {
         pub fn closeIfOpen(client: *Self) void {
             if (!client.connected or client.closed) return;
             client.closed = true;
-            client.io.closeNow(client.socket);
+            client.io.closeAbandoning(client.socket);
         }
 
         fn end(client: *Self) void {

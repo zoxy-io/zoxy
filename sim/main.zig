@@ -254,14 +254,19 @@ const uncovered = [_]Uncovered{
     .{
         .name = "upstream_tls_failed",
         .why = .must_stay_zero,
-        // A rate: twice in seeds 1..65536 and never in the gate's range.
-        // One per 10k sits at three times that and orders of magnitude
-        // under a regression, which would fail most HTTPS seeds' dials.
-        .allowance = .{ .at_most_one_per = 10_000 },
+        // A rate, measured again on zev's simulator (#509): 27 in seeds
+        // 1..65536, three in the gate's range, where SimIo's schedule gave
+        // two in 65536. zev resets and pressures a transfer at its odds,
+        // the handshake's among them, where SimIo picked one socket a
+        // batch. One per 800 is three times the observed rate, so the
+        // gate's range has room (six against the three it sees), and still
+        // orders of magnitude under a regression, which would fail most
+        // HTTPS seeds' dials: one in four seeds dials one.
+        .allowance = .{ .at_most_one_per = 800 },
         .reason = "the sweep's HTTPS origin (#296) serves the chain its cluster trusts, bar on " ++
             "a misnamed seed, whose refusals are owed and excused whole (`excusedCount`), and " ++
             "the TCP adversary never corrupts a byte, so the one failure left is a hangup " ++
-            "mid-handshake, which its resets reach about once per 30k seeds",
+            "mid-handshake, which its resets and pressure reach about once per 2,400 seeds",
     },
     .{
         .name = "health_probe_deadline_raced",
@@ -308,12 +313,17 @@ const uncovered = [_]Uncovered{
         // way. Both are exactly what the counter says on the tin: a peer
         // that hung up mid-handshake never became a session.
         //
-        // One per 750 seeds leaves better than twice the observed rate
-        // as headroom while staying orders of magnitude under any real
-        // regression — a handshake path that broke would fail a large
-        // fraction of the quarter of seeds that terminate, not one in
-        // seventeen hundred.
-        .allowance = .{ .at_most_one_per = 750 },
+        // On zev's simulator (#509) the same causes run at 196 in seeds
+        // 1..65536, one per 334, where SimIo's ran at one per 1,700: zev
+        // resets and pressures every transfer at its odds, a client's
+        // handshake sends among them, and delays every completion, so
+        // more scenarios meet the 2 s cap with a handshake in the air.
+        //
+        // One per 160 seeds leaves twice the observed rate as headroom
+        // while staying orders of magnitude under any real regression — a
+        // handshake path that broke would fail most of the quarter of
+        // seeds that terminate, one in four, not one in 160.
+        .allowance = .{ .at_most_one_per = 160 },
         .reason = "the adversary reorders, splits and delays but never " ++
             "corrupts, and a dial it refuses or black-holes never reaches a " ++
             "handshake at all — so what remains is a peer that leaves " ++
@@ -861,7 +871,7 @@ const Census = struct {
         // A seed whose drain gave up is judged by its backstop alone, never
         // by its clients' oracles, so nothing they heard is counted here:
         // every count below is of what an oracle has already judged.
-        if (harness.io.abortedWith() != null) return;
+        if (harness.io.sim.aborted_with != null) return;
         const before = census.trailers_heard;
         for (harness.l7_clients[0..harness.l7_count]) |*client| {
             census.trailers_heard[@backingInt(Population.http1)] += client.trailersHeard();
@@ -1470,5 +1480,5 @@ fn runSeed(arena_state: *std.heap.ArenaAllocator, seed: u64, census: ?*Census) !
     // After `verify`, so a seed that failed its own oracles never counts
     // toward coverage: a rung is only reached by a run that held.
     if (census) |totals| totals.add(&harness);
-    return harness.io.trace_hash;
+    return harness.io.traceHash();
 }

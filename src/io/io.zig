@@ -101,7 +101,11 @@ const std = @import("std");
 
 const constants = @import("../constants.zig");
 
-pub const SimIo = @import("SimIo.zig");
+/// The seam over zev's simulator: what the tests and the sim harness run.
+pub const SimIo = @import("simulated.zig").Io;
+/// Its faults, errnos and the like, for code outside `src/io/`, which may
+/// not import zev.
+pub const simulated = @import("simulated.zig");
 pub const ZevIo = @import("production.zig").Io;
 
 /// Signals the loop reacts to, delivered through the seam so the

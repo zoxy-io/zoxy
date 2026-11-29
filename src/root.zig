@@ -204,8 +204,9 @@ pub const testing = struct {
     /// The §9 zero-allocation gate, over a build's own scenario on a
     /// `Bed`.
     pub const expectNoAllocationAfterStartup = @import("testing/bed.zig").expectNoAllocationAfterStartup;
-    /// The simulator a `Bed` runs on, for a test that drives it further.
-    pub const SimIo = @import("io/SimIo.zig");
+    /// The simulator a `Bed` runs on, for a test that drives it further:
+    /// `ZevIo` over zev's simulator.
+    pub const SimIo = @import("io/simulated.zig").Io;
 };
 
 test {
