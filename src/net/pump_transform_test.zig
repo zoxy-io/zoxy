@@ -44,7 +44,8 @@ const pump = @import("pump.zig");
 const router = @import("../http/router.zig");
 const server_module = @import("../Server.zig");
 const Io = @import("../io/io.zig");
-const SimIo = @import("../io/SimIo.zig");
+const simulated = @import("../io/simulated.zig");
+const SimIo = simulated.Io;
 
 const assert = std.debug.assert;
 const repeat = @import("../testing/bytes.zig").repeat;
@@ -607,7 +608,7 @@ const Harness = struct {
     origin: Origin = .{},
 
     const Options = struct {
-        sim: SimIo.Options,
+        sim: SimIo.SimOptions,
         /// Raw client bytes instead of the framed payload.
         client_raw: []const u8 = &.{},
         /// Origin answers with this, unprompted, instead of echoing.
@@ -633,7 +634,7 @@ const Harness = struct {
         // (Server.init asserts the two agree).
         var sim_options = options.sim;
         sim_options.buffer_group_count = 0;
-        try bed.io.init(arena, sim_options);
+        try bed.io.initSim(arena, sim_options);
         bed.endpoints = .{.{ .ip = originAddress() }};
         bed.clusters = .{.{ .name = "origin", .endpoints = &bed.endpoints }};
         bed.routes = .{.{ .prefix = "/", .cluster_index = 0 }};
@@ -764,7 +765,7 @@ const Harness = struct {
 test "transform: framed client bytes relay byte-exact in both directions" {
     for (1..16) |seed| {
         var bed: Harness = undefined;
-        try bed.setUp(std.testing.allocator, .{ .sim = .{ .seed = seed } });
+        try bed.setUp(std.testing.allocator, .{ .sim = .{ .seed = seed, .faults = simulated.short_transfers } });
         defer bed.tearDown();
 
         try bed.io.run();
@@ -797,7 +798,7 @@ test "transform: an end marker alone ends the direction, not the deadline" {
     for (1..8) |seed| {
         var bed: Harness = undefined;
         try bed.setUp(std.testing.allocator, .{
-            .sim = .{ .seed = seed },
+            .sim = .{ .seed = seed, .faults = simulated.short_transfers },
             .client_raw = &marker,
         });
         defer bed.tearDown();
@@ -839,7 +840,7 @@ test "transform: an end marker coalesced with a frame loses neither" {
             // the second carries that frame's last bytes *and* the marker.
             // So a completed frame and the marker share a read — which is
             // the case at issue — on the second one, not the first.
-            .sim = .{ .seed = seed, .adversary = .{ .partial_io = false } },
+            .sim = .{ .seed = seed },
             .client_raw = wire[0 .. framed + header_bytes],
         });
         defer bed.tearDown();
@@ -866,7 +867,7 @@ test "transform: a frame the peer framed illegally sheds the connection" {
     @memset(illegal[header_bytes..], 'x');
 
     var bed: Harness = undefined;
-    try bed.setUp(std.testing.allocator, .{ .sim = .{ .seed = 7 }, .client_raw = &illegal });
+    try bed.setUp(std.testing.allocator, .{ .sim = .{ .seed = 7, .faults = simulated.short_transfers }, .client_raw = &illegal });
     defer bed.tearDown();
 
     try bed.io.run();
@@ -884,7 +885,7 @@ test "transform: a chunk too large to stage sheds the connection" {
 
     var bed: Harness = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 11, .adversary = .{ .partial_io = false } },
+        .sim = .{ .seed = 11 },
         .origin_canned = oversize,
     });
     defer bed.tearDown();

@@ -19,7 +19,8 @@ const sni_router = @import("net/sni_router.zig");
 const client_hello = @import("net/client_hello.zig");
 const Io = @import("io/io.zig");
 const Server = @import("Server.zig").Server;
-const SimIo = @import("io/SimIo.zig");
+const simulated = @import("io/simulated.zig");
+const SimIo = simulated.Io;
 const origin_mod = @import("testing/origin.zig");
 const TlsEngine = @import("tls/Engine.zig");
 const upstream_module = @import("net/upstream.zig");
@@ -137,6 +138,7 @@ pub const Client = struct {
     send_completion: SimIo.Completion = .{},
     receive_buffer: [64]u8 = undefined,
     socket: SimIo.Socket = undefined,
+    local: ?std.Io.net.IpAddress = null,
     exchange: bool = false,
     /// Begin the server drain from inside this client's own connect
     /// delivery — at that instant its socket is queued and the accept is
@@ -167,6 +169,9 @@ pub const Client = struct {
             client.scenario.clientEnded();
             return;
         };
+        // Where the proxy sees this client from: the simulator's loopback
+        // dialer, on the port this dial took.
+        client.local = client.scenario.io.localAddress(client.socket);
         client.armRecv();
         if (client.drain_on_connect) {
             client.scenario.server.beginDrain();
@@ -301,7 +306,7 @@ pub const TestBed = struct {
 
     pub const SetUpOptions = struct {
         server: ServerSim.InitOptions = .{ .conn_slots = 4, .relay_buffers = 2 },
-        sim: SimIo.Options,
+        sim: SimIo.SimOptions,
         origin_listens: bool = true,
         idle_timeout_ms: u32 = 1000,
         max_lifetime_ms: u32 = 0,
@@ -437,7 +442,7 @@ pub const TestBed = struct {
             // The format is fixed and every port in range renders valid,
             // unlike the allocation above, which can genuinely fail.
             endpoint.* = .{ .ip = std.Io.net.IpAddress.parseLiteral(literal) catch unreachable };
-            bed.sim_io.blackholeDestination(endpoint);
+            bed.sim_io.blackHole(endpoint);
         }
     }
 
@@ -516,7 +521,7 @@ pub const TestBed = struct {
         // asserts both, because the health prober's buffer follows the head
         // size whether or not a ring was registered.
         sim_options.buffer_group_bytes = options.server.head_buffer_bytes;
-        try bed.sim_io.init(arena, sim_options);
+        try bed.sim_io.initSim(arena, sim_options);
         try bed.initEndpoints(arena, options.blackholed_endpoints, options.unix_origin);
         bed.installCluster(&options);
         bed.routes = .{.{ .prefix = "/", .cluster_index = 0 }};
@@ -604,7 +609,14 @@ pub const TestBed = struct {
     pub fn expectDrained(bed: *TestBed) !void {
         try std.testing.expect(bed.server.isIdle());
         try std.testing.expect(bed.server.reconcile());
-        try std.testing.expect(bed.sim_io.sockets.isFullyReleased());
+        // The server stops the loop the moment its drain ends; what the
+        // scenario's own peers are still owed (an origin's end of stream,
+        // under delay) is theirs to settle before the socket count. An
+        // origin still listening keeps an accept armed that nothing will
+        // answer: that run ends in Deadlock, and is settled all the same.
+        bed.sim_io.run() catch |err| if (err != error.Deadlock) return err;
+        try std.testing.expect(bed.server.isIdle());
+        try std.testing.expect(bed.sim_io.socketsReleased());
     }
 };
 
@@ -615,7 +627,7 @@ test "relay: proxied echo is byte-exact under the adversary across seeds" {
         try bed.setUp(std.testing.allocator, .{
             .sim = .{
                 .seed = seed,
-                .adversary = .{ .partial_io = true, .connect_delay_ns_max = 2_000_000 },
+                .faults = simulated.shortAndDelayed(2_000_000),
             },
         });
         defer bed.tearDown();
@@ -641,7 +653,7 @@ test "relay: proxied echo is byte-exact under the adversary across seeds" {
 test "relay: idle timeout reaps a silent connection" {
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 31 },
+        .sim = .{ .seed = 31, .faults = simulated.short_transfers },
         .idle_timeout_ms = 50,
         // Under the idle budget, as every config must be (§5); the dial
         // completes instantly here, so what it is set to is immaterial
@@ -668,7 +680,7 @@ test "relay: the max-lifetime cap reaps a connection before its idle timeout" {
     const lifetime_ms: u32 = 40;
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 41, .adversary = .{ .partial_io = false } },
+        .sim = .{ .seed = 41 },
         .idle_timeout_ms = idle_ms,
         .max_lifetime_ms = lifetime_ms,
     });
@@ -692,7 +704,7 @@ test "relay: the max-lifetime cap reaps a connection before its idle timeout" {
 
 test "relay: an origin reset mid-exchange tears the connection down" {
     var bed: TestBed = undefined;
-    try bed.setUp(std.testing.allocator, .{ .sim = .{ .seed = 33, .adversary = .{ .partial_io = false } } });
+    try bed.setUp(std.testing.allocator, .{ .sim = .{ .seed = 33 } });
     defer bed.tearDown();
 
     bed.scenario.origin.mode = .reset_on_first_chunk;
@@ -707,20 +719,29 @@ test "relay: an origin reset mid-exchange tears the connection down" {
     try bed.expectDrained();
 }
 
+/// Aims ENOBUFS at the proxy's side of the upstream connection the origin
+/// just accepted: the relay's next data op on it fails.
+fn aimPressureAtRelay(context: ?*anyopaque) void {
+    const bed: *TestBed = @ptrCast(@alignCast(context.?));
+    const origin = &bed.scenario.origin;
+    assert(origin.conns_count >= 1);
+    const accepted = origin.conns[origin.conns_count - 1].socket;
+    bed.sim_io.failNextTransfer(bed.sim_io.peerSocket(accepted).?, .out_of_buffers);
+}
+
 test "relay: a kernel-pressure data-op failure is witnessed and tears down" {
     // ENOBUFS/ENOMEM on a relay recv/send surfaces as error.Unexpected;
     // the relay counts it (§8 "any completion" rung) and tears the
-    // connection down. The injection is certain every batch, so at least
-    // one relay data op takes the hit before the exchange completes.
+    // connection down. The fault is aimed at the proxy's upstream socket
+    // as the origin accepts it, so the relay's next data op on it fails.
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{
-            .seed = 2,
-            .adversary = .{ .partial_io = true, .kernel_pressure_percent = 100 },
-        },
+        .sim = .{ .seed = 2, .faults = simulated.short_transfers },
     });
     defer bed.tearDown();
 
+    bed.scenario.origin.on_accept = aimPressureAtRelay;
+    bed.scenario.origin.context = &bed;
     bed.startClients(1, true);
     try bed.sim_io.run();
 
@@ -764,11 +785,10 @@ test "server: the pressure cause travels from the seam to its own counter" {
     // table has to be unrolled rather than iterated.
     inline for (cases, 0..) |case, index| {
         var bed: TestBed = undefined;
-        try bed.setUp(std.testing.allocator, .{ .sim = .{ .seed = 60 + index } });
+        try bed.setUp(std.testing.allocator, .{ .sim = .{ .seed = 60 + index, .faults = simulated.short_transfers } });
         defer bed.tearDown();
 
-        bed.sim_io.setPressureCause(case.cause);
-        bed.sim_io.injectSetOptionError();
+        bed.sim_io.failNextSetOption(case.cause);
         bed.startClients(1, true);
         try bed.sim_io.run();
 
@@ -790,10 +810,10 @@ test "server: kernel-pressure on a socket option is witnessed and the connection
     // Setting TCP_NODELAY is best-effort (§6): failing it costs latency,
     // not correctness, so the connection must still serve.
     var bed: TestBed = undefined;
-    try bed.setUp(std.testing.allocator, .{ .sim = .{ .seed = 52 } });
+    try bed.setUp(std.testing.allocator, .{ .sim = .{ .seed = 52, .faults = simulated.short_transfers } });
     defer bed.tearDown();
 
-    bed.sim_io.injectSetOptionError();
+    bed.sim_io.failNextSetOption(.out_of_buffers);
     bed.startClients(1, true);
     try bed.sim_io.run();
 
@@ -812,7 +832,7 @@ test "server: kernel-pressure on a socket option is witnessed and the connection
 
 test "server: kernel-pressure accept failure backs off and recovers" {
     var bed: TestBed = undefined;
-    try bed.setUp(std.testing.allocator, .{ .sim = .{ .seed = 51 } });
+    try bed.setUp(std.testing.allocator, .{ .sim = .{ .seed = 51, .faults = simulated.short_transfers } });
     defer bed.tearDown();
 
     // The next accept completes with an ENFILE-class error. The gate must
@@ -822,8 +842,7 @@ test "server: kernel-pressure accept failure backs off and recovers" {
     // stated and asserted here rather than left to whatever the previous
     // completion happened to leave behind — the accept fault site shipped
     // without recording one, and nothing downstream could have noticed.
-    bed.sim_io.setPressureCause(.fd_limit);
-    bed.sim_io.injectAcceptError(bed.server.listeners[0].listener);
+    bed.sim_io.failNextAccept(bed.server.listeners[0].listener, .fd_limit);
     bed.startClients(1, true);
     try bed.sim_io.run();
 
@@ -854,13 +873,12 @@ test "server: kernel-pressure on the upstream dial is witnessed and the conn tor
     // witness on the connect op was unreachable under every seed
     // (issue #106, kind B).
     var bed: TestBed = undefined;
-    try bed.setUp(std.testing.allocator, .{ .sim = .{ .seed = 53 } });
+    try bed.setUp(std.testing.allocator, .{ .sim = .{ .seed = 53, .faults = simulated.short_transfers } });
     defer bed.tearDown();
 
     // EADDRNOTAVAIL is the dial's own exhaustion shape: ephemeral ports.
     // Pins the proxy→origin dial only; the client's connect stays live.
-    bed.sim_io.setPressureCause(.address_unavailable);
-    bed.sim_io.injectConnectError(TestBed.originAddress());
+    bed.sim_io.failNextDial(&.{ .ip = TestBed.originAddress() }, .address_unavailable);
     bed.startClients(1, true);
     try bed.sim_io.run();
 
@@ -890,7 +908,7 @@ test "watchdog: a loop that stops delivering is ended by the alarm it stopped re
     // said so. The alarm is not an op — production is `alarm(2)`, raised
     // by the kernel whatever the process is doing, and the simulator
     // models it as a deadline the run loop compares its clock against
-    // (`SimIo.alarmStart`).
+    // (`ZevIo.alarmStart`, over the simulated twin).
     //
     // Stranding the timer plane is how a stall is provoked here, and it
     // is the same shape as the real one: `dropPendingOps(.timer)` takes
@@ -900,7 +918,7 @@ test "watchdog: a loop that stops delivering is ended by the alarm it stopped re
     // about the alarm rather than about anything the loop did.
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 41 },
+        .sim = .{ .seed = 41, .faults = simulated.short_transfers },
         // Long enough that neither can be what ends the run: the alarm at
         // 2 s is the first deadline in play, and it is the only one that
         // can fire through a stranded timer plane anyway.
@@ -911,17 +929,17 @@ test "watchdog: a loop that stops delivering is ended by the alarm it stopped re
 
     bed.startClients(1, false);
     // `start` armed the tick; taking it is taking the refresh.
-    try std.testing.expect(bed.sim_io.dropPendingOps(.timer) >= 1);
+    try std.testing.expect(bed.sim_io.strandPending(.timer) >= 1);
     try bed.sim_io.run();
 
-    try std.testing.expect(bed.sim_io.alarmFired());
+    try std.testing.expect(bed.sim_io.simProcess().alarm_fired);
     // The serving code, not the drain's: an operator reading a status
     // with no output has only this to tell the two silences apart.
     try std.testing.expectEqual(
         @as(?u8, ServerSim.loop_watchdog_exit_code),
-        bed.sim_io.abortedWith(),
+        bed.sim_io.simProcess().aborted_with,
     );
-    try std.testing.expectEqual(io_module.AlarmReason.loop_stalled, bed.sim_io.alarmReason());
+    try std.testing.expectEqual(@as(?io_module.AlarmReason, .loop_stalled), bed.sim_io.simProcess().alarm_reason);
 }
 
 test "watchdog: an uncapped drain is not killed by the watchdog that was serving" {
@@ -939,7 +957,7 @@ test "watchdog: an uncapped drain is not killed by the watchdog that was serving
     // say so.
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 41 },
+        .sim = .{ .seed = 41, .faults = simulated.short_transfers },
         // The straggler leaves on the idle deadline, which is what ends
         // an uncapped drain — and it is deliberately past the watchdog's
         // bound, so the two cannot both be right.
@@ -951,11 +969,11 @@ test "watchdog: an uncapped drain is not killed by the watchdog that was serving
     defer bed.tearDown();
 
     bed.startClients(1, false);
-    bed.sim_io.scheduleSignal(.terminate, bed.sim_io.nowNs() + 5_000_000);
+    bed.sim_io.simProcess().scheduleSignal(.terminate, bed.sim_io.nowNs() + 5_000_000);
     try bed.sim_io.run();
 
-    try std.testing.expect(!bed.sim_io.alarmFired());
-    try std.testing.expectEqual(@as(?u8, null), bed.sim_io.abortedWith());
+    try std.testing.expect(!bed.sim_io.simProcess().alarm_fired);
+    try std.testing.expectEqual(@as(?u8, null), bed.sim_io.simProcess().aborted_with);
     try std.testing.expectEqual(@as(u64, 1), bed.server.counters.get("completed"));
     try bed.expectDrained();
 }
@@ -974,7 +992,7 @@ test "drain: a zero deadline waits for the straggler instead of reaping it" {
     // the client closing that ends it.
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 41 },
+        .sim = .{ .seed = 41, .faults = simulated.short_transfers },
         // Short enough that the connection ends the run rather than
         // hanging the test, and far longer than the drain deadline the
         // sibling test relies on: the point is that *this* is what ends
@@ -986,7 +1004,7 @@ test "drain: a zero deadline waits for the straggler instead of reaping it" {
     defer bed.tearDown();
 
     bed.startClients(1, false);
-    bed.sim_io.scheduleSignal(.terminate, bed.sim_io.nowNs() + 5_000_000);
+    bed.sim_io.simProcess().scheduleSignal(.terminate, bed.sim_io.nowNs() + 5_000_000);
     try bed.sim_io.run();
 
     // Nothing was reaped by a deadline that does not exist.
@@ -999,13 +1017,13 @@ test "drain: a zero deadline waits for the straggler instead of reaping it" {
 
 test "drain: terminate signal stops accepting and reaps stragglers at the drain deadline" {
     var bed: TestBed = undefined;
-    try bed.setUp(std.testing.allocator, .{ .sim = .{ .seed = 41 }, .idle_timeout_ms = 60_000 });
+    try bed.setUp(std.testing.allocator, .{ .sim = .{ .seed = 41, .faults = simulated.short_transfers }, .idle_timeout_ms = 60_000 });
     defer bed.tearDown();
 
     // A silent client would idle for a minute; the drain must not wait
     // for it — the server-owned drain timer reaps it instead.
     bed.startClients(1, false);
-    bed.sim_io.scheduleSignal(.terminate, bed.sim_io.nowNs() + 5_000_000);
+    bed.sim_io.simProcess().scheduleSignal(.terminate, bed.sim_io.nowNs() + 5_000_000);
     try bed.sim_io.run();
 
     try std.testing.expectEqual(@as(u8, 1), bed.scenario.outcomeCount(.eof));
@@ -1024,7 +1042,7 @@ test "drain: an accept that raced the drain is shed quietly and witnessed" {
     // instant its socket sits queued behind the armed accept.
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 61 },
+        .sim = .{ .seed = 61, .faults = simulated.short_transfers },
         .idle_timeout_ms = 60_000,
     });
     defer bed.tearDown();
@@ -1053,12 +1071,12 @@ test "server: conn-slot exhaustion sheds with RST; deadline reaps the holder" {
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
         .server = .{ .conn_slots = 1, .relay_buffers = 1 },
-        .sim = .{ .seed = 21 },
+        .sim = .{ .seed = 21, .faults = simulated.short_transfers },
     });
     defer bed.tearDown();
 
     // Pin the proxy→origin dial only; the clients' own connects stay live.
-    bed.sim_io.blackholeAddress(TestBed.originAddress());
+    bed.sim_io.blackHole(&.{ .ip = TestBed.originAddress() });
     bed.startClients(2, false);
     try bed.sim_io.run();
 
@@ -1079,11 +1097,11 @@ test "server: relay-buffer exhaustion sheds with a quiet close" {
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
         .server = .{ .conn_slots = 2, .relay_buffers = 1 },
-        .sim = .{ .seed = 22 },
+        .sim = .{ .seed = 22, .faults = simulated.short_transfers },
     });
     defer bed.tearDown();
 
-    bed.sim_io.blackholeAddress(TestBed.originAddress());
+    bed.sim_io.blackHole(&.{ .ip = TestBed.originAddress() });
     bed.startClients(2, false);
     try bed.sim_io.run();
 
@@ -1106,11 +1124,11 @@ test "server: relay-buffer pressure engages before the wall and drains clean" {
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
         .server = .{ .conn_slots = 4, .relay_buffers = 4 },
-        .sim = .{ .seed = 71 },
+        .sim = .{ .seed = 71, .faults = simulated.short_transfers },
     });
     defer bed.tearDown();
 
-    bed.sim_io.blackholeAddress(TestBed.originAddress());
+    bed.sim_io.blackHole(&.{ .ip = TestBed.originAddress() });
     bed.startClients(4, false);
     try bed.sim_io.run();
 
@@ -1131,11 +1149,11 @@ test "server: conn-slot pressure engages before the wall and drains clean" {
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
         .server = .{ .conn_slots = 4, .relay_buffers = 4 },
-        .sim = .{ .seed = 73 },
+        .sim = .{ .seed = 73, .faults = simulated.short_transfers },
     });
     defer bed.tearDown();
 
-    bed.sim_io.blackholeAddress(TestBed.originAddress());
+    bed.sim_io.blackHole(&.{ .ip = TestBed.originAddress() });
     bed.startClients(4, false);
     try bed.sim_io.run();
 
@@ -1155,7 +1173,7 @@ test "server: idle timeout shortens under pressure, is full otherwise" {
     // upstream pressure — each floored at 1 ms.
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 72 },
+        .sim = .{ .seed = 72, .faults = simulated.short_transfers },
         .idle_timeout_ms = 1000,
     });
     defer bed.tearDown();
@@ -1191,7 +1209,7 @@ test "server: refused upstream tears the connection down and is counted" {
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
         .server = .{ .conn_slots = 2, .relay_buffers = 1 },
-        .sim = .{ .seed = 23 },
+        .sim = .{ .seed = 23, .faults = simulated.short_transfers },
         .origin_listens = false, // no origin: every dial is refused
     });
     defer bed.tearDown();
@@ -1217,7 +1235,7 @@ test "l4: a refused dial passively ejects the endpoint it was for" {
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
         .server = .{ .conn_slots = 2, .relay_buffers = 1 },
-        .sim = .{ .seed = 234 },
+        .sim = .{ .seed = 234, .faults = simulated.short_transfers },
         .origin_listens = false, // every dial is refused
         .passive_ejection = .{ .fall = 1, .recovery_ms = 60_000 },
     });
@@ -1245,17 +1263,18 @@ test "teardown: a drain racing its own upstream dial peaks at four armed ops" {
     // dial then completes against its own cancel. Closes are synchronous
     // after the full drain (continueTeardown, not ring ops at all), so
     // the peak stays at conn_ops_max = 4 — when closes were ring ops
-    // merely submitted eagerly, these exact seeds co-armed five ops
-    // ({deadline, both cancels, both closes}), found by sweeping 1..400
-    // against that code and pinned here so the race, not just some
+    // merely submitted eagerly, seeds that reach the race co-armed five
+    // ops ({deadline, both cancels, both closes}). These reach it on zev's
+    // simulator (#509: swept 1..600, 496 of them do, where SimIo's
+    // scheduler gave a handful in 400), pinned so the race, not just some
     // teardown, is what every run witnesses.
-    const race_seeds = [_]u64{ 40, 109, 116, 163, 211, 334 };
+    const race_seeds = [_]u64{ 1, 3, 4, 5, 6, 7 };
     for (race_seeds) |seed| {
         var bed: TestBed = undefined;
         try bed.setUp(std.testing.allocator, .{
             .sim = .{
                 .seed = seed,
-                .adversary = .{ .partial_io = true, .connect_delay_ns_max = 5_000_000 },
+                .faults = simulated.shortAndDelayed(5_000_000),
             },
             // Connect and idle stay far out so the drain deadline — not a
             // request deadline — is what tears the dialing conn down. Both
@@ -1268,7 +1287,7 @@ test "teardown: a drain racing its own upstream dial peaks at four armed ops" {
         defer bed.tearDown();
 
         bed.startClients(1, false);
-        bed.sim_io.scheduleSignal(.terminate, bed.sim_io.nowNs() + 2_000_000);
+        bed.sim_io.simProcess().scheduleSignal(.terminate, bed.sim_io.nowNs() + 2_000_000);
         try bed.sim_io.run();
 
         try std.testing.expectEqual(@as(u64, 1), bed.server.counters.get("admitted"));
@@ -1292,7 +1311,7 @@ test "relay: a completed L4 connection writes one line counting both directions"
     // and how many bytes crossed each way.
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 3, .adversary = .{ .partial_io = true } },
+        .sim = .{ .seed = 3, .faults = simulated.short_transfers },
         .access_log = true,
     });
     defer bed.tearDown();
@@ -1301,7 +1320,7 @@ test "relay: a completed L4 connection writes one line counting both directions"
     try bed.sim_io.run();
     try bed.expectDrained();
 
-    const sink = bed.sim_io.sinkBytes();
+    const sink = bed.sim_io.simProcess().sinkBytes();
     try std.testing.expectEqual(@as(u64, 1), bed.server.counters.get("access_log_lines"));
     try std.testing.expectEqual(@as(u64, 0), bed.server.counters.get("access_log_dropped"));
     const line = std.mem.trimEnd(u8, sink, "\n");
@@ -1337,7 +1356,7 @@ test "relay: a connection reaped by the idle deadline is logged as aborted" {
     // precisely so every path that forgets to say otherwise says this.
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 4 },
+        .sim = .{ .seed = 4, .faults = simulated.short_transfers },
         .idle_timeout_ms = 20,
         .connect_timeout_ms = 10,
         .access_log = true,
@@ -1352,16 +1371,16 @@ test "relay: a connection reaped by the idle deadline is logged as aborted" {
 
     try std.testing.expectEqual(@as(u64, 1), bed.server.counters.get("deadline_expired"));
     try std.testing.expectEqual(@as(u64, 1), bed.server.counters.get("access_log_lines"));
-    const line = std.mem.trimEnd(u8, bed.sim_io.sinkBytes(), "\n");
+    const line = std.mem.trimEnd(u8, bed.sim_io.simProcess().sinkBytes(), "\n");
     try std.testing.expect(std.mem.indexOf(u8, line, "\"kind\":\"l4\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, line, "\"outcome\":\"aborted\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, line, "\"bytes_in\":0,") != null);
     try std.testing.expect(std.mem.indexOf(u8, line, "\"bytes_out\":0,") != null);
 }
 
-// The announced client deliberately differs from `SimIo`'s observed peer
-// (198.51.100.1:5xxxx) in *both* address and port, so the log oracle
-// below cannot pass by accident.
+// The announced client deliberately differs from the simulator's observed
+// peer (127.0.0.1, on an ephemeral port from 40000) in *both* address and
+// port, so the log oracle below cannot pass by accident.
 const proxy_v1_line = "PROXY TCP4 203.0.113.7 10.0.0.1 4711 443\r\n";
 
 /// A minimal ClientHello naming `name`, built the way `client_hello.zig`
@@ -1455,7 +1474,7 @@ test "sni routing: a named hello routes, and the backend receives it unchanged" 
     while (seed <= 8) : (seed += 1) {
         var bed: TestBed = undefined;
         try bed.setUp(std.testing.allocator, .{
-            .sim = .{ .seed = seed, .adversary = .{ .partial_io = true } },
+            .sim = .{ .seed = seed, .faults = simulated.short_transfers },
             .sni_routes = &sni_named_only,
             .access_log = true,
         });
@@ -1500,7 +1519,7 @@ test "sni routing: the PROXY header is the envelope, the hello is what it wraps"
     while (seed <= 8) : (seed += 1) {
         var bed: TestBed = undefined;
         try bed.setUp(std.testing.allocator, .{
-            .sim = .{ .seed = seed, .adversary = .{ .partial_io = true } },
+            .sim = .{ .seed = seed, .faults = simulated.short_transfers },
             .proxy_protocol = .require,
             .sni_routes = &sni_named_only,
             .access_log = true,
@@ -1539,7 +1558,7 @@ test "sni routing: the PROXY header is the envelope, the hello is what it wraps"
         );
         // And the announced client survived the second phase: a peek
         // that rebuilt the connection's state would have lost it.
-        const line = std.mem.trimEnd(u8, bed.sim_io.sinkBytes(), "\n");
+        const line = std.mem.trimEnd(u8, bed.sim_io.simProcess().sinkBytes(), "\n");
         try std.testing.expect(std.mem.indexOf(u8, line, "\"client\":\"203.0.113.7:4711\"") != null);
     }
 }
@@ -1550,7 +1569,7 @@ test "sni routing: a hello naming nothing takes the any-name route" {
     // because "nobody asked" and "asked for this" are different facts.
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 3 },
+        .sim = .{ .seed = 3, .faults = simulated.short_transfers },
         .sni_routes = &sni_with_catch_all,
     });
     defer bed.tearDown();
@@ -1577,7 +1596,7 @@ test "sni routing: a name no route claims is closed, not guessed" {
     // named (§6). Nothing reaches the origin.
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 5 },
+        .sim = .{ .seed = 5, .faults = simulated.short_transfers },
         .sni_routes = &sni_named_only,
     });
     defer bed.tearDown();
@@ -1604,7 +1623,7 @@ test "sni routing: opening bytes that are not a hello are refused" {
     // receiving traffic it was not built for.
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 7 },
+        .sim = .{ .seed = 7, .faults = simulated.short_transfers },
         .sni_routes = &sni_with_catch_all,
     });
     defer bed.tearDown();
@@ -1633,7 +1652,7 @@ test "sni routing: the longest hello the peek takes still leaves a sent header r
     // expects back.
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 11, .adversary = .{ .partial_io = true } },
+        .sim = .{ .seed = 11, .faults = simulated.short_transfers },
         .sni_routes = &sni_named_only,
         .proxy_protocol_send = .v2,
     });
@@ -1672,7 +1691,7 @@ test "sni routing: a hello past the peek is refused, not staged against a header
     for ([_]u32{ constants.client_hello_bytes_max, constants.sni_peek_bytes_max + 1 }) |record_len| {
         var bed: TestBed = undefined;
         try bed.setUp(std.testing.allocator, .{
-            .sim = .{ .seed = 13, .adversary = .{ .partial_io = true } },
+            .sim = .{ .seed = 13, .faults = simulated.short_transfers },
             .sni_routes = &sni_named_only,
             .proxy_protocol_send = .v2,
         });
@@ -1709,7 +1728,7 @@ test "proxy protocol: the header is consumed, the payload relays, the client is 
         try bed.setUp(std.testing.allocator, .{
             .sim = .{
                 .seed = seed,
-                .adversary = .{ .partial_io = true, .connect_delay_ns_max = 2_000_000 },
+                .faults = simulated.shortAndDelayed(2_000_000),
             },
             .proxy_protocol = .require,
             .access_log = true,
@@ -1732,7 +1751,7 @@ test "proxy protocol: the header is consumed, the payload relays, the client is 
         try std.testing.expectEqual(@as(u64, 1), bed.server.counters.get("l4_proxy_header_accepted"));
         try std.testing.expectEqual(@as(u64, 0), bed.server.counters.get("l4_proxy_header_invalid"));
 
-        const line = std.mem.trimEnd(u8, bed.sim_io.sinkBytes(), "\n");
+        const line = std.mem.trimEnd(u8, bed.sim_io.simProcess().sinkBytes(), "\n");
         try std.testing.expect(std.mem.indexOf(u8, line, "\"client\":\"203.0.113.7:4711\"") != null);
         // `bytes_in` counts the payload alone: the header is metadata the
         // origin never sees, whichever recv it arrived in.
@@ -1751,7 +1770,7 @@ test "proxy protocol: an UNKNOWN header is accepted and keeps the observed peer"
     // the log must state the peer the kernel saw.
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 11 },
+        .sim = .{ .seed = 11, .faults = simulated.short_transfers },
         .proxy_protocol = .require,
         .access_log = true,
     });
@@ -1771,8 +1790,10 @@ test "proxy protocol: an UNKNOWN header is accepted and keeps the observed peer"
         client.receive_buffer[0..client.received_len],
     );
     try std.testing.expectEqual(@as(u64, 1), bed.server.counters.get("l4_proxy_header_accepted"));
-    const line = std.mem.trimEnd(u8, bed.sim_io.sinkBytes(), "\n");
-    try std.testing.expect(std.mem.indexOf(u8, line, "\"client\":\"198.51.100.1:50000\"") != null);
+    const line = std.mem.trimEnd(u8, bed.sim_io.simProcess().sinkBytes(), "\n");
+    var expected_buffer: [64]u8 = undefined;
+    const expected = try std.fmt.bufPrint(&expected_buffer, "\"client\":\"{f}\"", .{client.local.?});
+    try std.testing.expect(std.mem.indexOf(u8, line, expected) != null);
 }
 
 test "proxy protocol: a peer that does not open with the header is refused" {
@@ -1781,7 +1802,7 @@ test "proxy protocol: a peer that does not open with the header is refused" {
     // byte. Nothing reaches the origin; the counter names the verdict.
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 7 },
+        .sim = .{ .seed = 7, .faults = simulated.short_transfers },
         .proxy_protocol = .require,
     });
     defer bed.tearDown();
@@ -1806,7 +1827,7 @@ test "proxy protocol: a silent peer is reaped on the connect budget" {
     // that says nothing is reaped on the dial-scale deadline.
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 5 },
+        .sim = .{ .seed = 5, .faults = simulated.short_transfers },
         .connect_timeout_ms = 10,
         .idle_timeout_ms = 20,
         .proxy_protocol = .require,
@@ -1831,7 +1852,7 @@ test "l4: a socket-path endpoint relays, and is asked no TCP option (#303)" {
     // every connection.
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 17, .adversary = .{ .partial_io = true } },
+        .sim = .{ .seed = 17, .faults = simulated.short_transfers },
         .unix_origin = true,
     });
     defer bed.tearDown();
@@ -1863,7 +1884,7 @@ test "proxy protocol send: the origin hears who connected, and only the payload 
             try bed.setUp(std.testing.allocator, .{
                 .sim = .{
                     .seed = seed,
-                    .adversary = .{ .partial_io = true, .connect_delay_ns_max = 2_000_000 },
+                    .faults = simulated.shortAndDelayed(2_000_000),
                 },
                 .proxy_protocol_send = version,
             });
@@ -1882,12 +1903,10 @@ test "proxy protocol send: the origin hears who connected, and only the payload 
             try std.testing.expectEqual(@as(u64, 1), bed.server.counters.get("l4_proxy_header_sent"));
             try std.testing.expectEqual(@as(u32, 1), bed.scenario.origin.proxy_header_conns);
             try std.testing.expectEqual(@as(u32, 0), bed.scenario.origin.proxy_header_violations);
-            // The announced client is the peer zoxy observed: SimIo's
-            // synthetic dialer address.
-            const observed: std.Io.net.IpAddress =
-                .{ .ip4 = .{ .bytes = .{ 198, 51, 100, 1 }, .port = 50_000 } };
+            // The announced client is the peer zoxy observed: the client's
+            // own address, as the simulator's loopback dialer has it.
             const announced = bed.scenario.origin.conns[0].announced.?;
-            try std.testing.expect(observed.eql(&announced));
+            try std.testing.expect(client.local.?.eql(&announced));
         }
     }
 }
@@ -1899,7 +1918,7 @@ test "proxy protocol: the received identity is the sent identity — the chain h
     // PROXY protocol chain, believing inward and announcing outward.
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 9, .adversary = .{ .partial_io = true } },
+        .sim = .{ .seed = 9, .faults = simulated.short_transfers },
         .proxy_protocol = .require,
         .proxy_protocol_send = .v2,
     });
@@ -1955,7 +1974,7 @@ test "health: black-holed endpoints are ejected in one probe budget, not one eac
     // what makes the concurrency counter below an exact number.
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 132 },
+        .sim = .{ .seed = 132, .faults = simulated.short_transfers },
         .check = .{ .timeout_ms = 50, .fall = 1 },
         .health_interval_ms = 100,
         .blackholed_endpoints = 3,
@@ -1964,7 +1983,7 @@ test "health: black-holed endpoints are ejected in one probe budget, not one eac
 
     // Timed from the first sweep, which #395 starts at a random
     // offset into the first interval.
-    bed.sim_io.scheduleSignal(.terminate, bed.server.health.first_sweep_at_ns + 90 * std.time.ns_per_ms);
+    bed.sim_io.simProcess().scheduleSignal(.terminate, bed.server.health.first_sweep_at_ns + 90 * std.time.ns_per_ms);
     try bed.sim_io.run();
 
     try std.testing.expectEqual(@as(u32, 4), bed.server.health.checked_count);
@@ -1993,7 +2012,7 @@ test "health: black-holed endpoints are ejected in one probe budget, not one eac
 fn firstSweepOffsetNs(seed: u64, interval_ms: u32) !u64 {
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = seed },
+        .sim = .{ .seed = seed, .faults = simulated.short_transfers },
         .check = .{ .timeout_ms = 50 },
         .health_interval_ms = interval_ms,
     });
@@ -2003,7 +2022,7 @@ fn firstSweepOffsetNs(seed: u64, interval_ms: u32) !u64 {
     assert(first_sweep_ns >= now_ns);
     const offset_ns = first_sweep_ns - now_ns;
     if (offset_ns >= 1) {
-        bed.sim_io.scheduleSignal(.terminate, now_ns);
+        bed.sim_io.simProcess().scheduleSignal(.terminate, now_ns);
         try bed.sim_io.run();
         // Drained while resting toward the first sweep: nothing was
         // probed, and nothing was left armed.
@@ -2059,7 +2078,7 @@ test "health: a drain reaches quiescence with every probe still in flight" {
     // because with one probe there is no sibling to skip.
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 133 },
+        .sim = .{ .seed = 133, .faults = simulated.short_transfers },
         .check = .{ .timeout_ms = 50, .fall = 1 },
         .health_interval_ms = 20,
         .blackholed_endpoints = 3,
@@ -2068,7 +2087,7 @@ test "health: a drain reaches quiescence with every probe still in flight" {
 
     // Timed from the first sweep, which #395 starts at a random
     // offset into the first interval.
-    bed.sim_io.scheduleSignal(.terminate, bed.server.health.first_sweep_at_ns + 25 * std.time.ns_per_ms);
+    bed.sim_io.simProcess().scheduleSignal(.terminate, bed.server.health.first_sweep_at_ns + 25 * std.time.ns_per_ms);
     try bed.sim_io.run();
 
     // The precondition: four probes, so the ladder had siblings to reach.
@@ -2088,7 +2107,7 @@ test "health: a drain reaches quiescence with every probe still in flight" {
 test "health: probes against a listening origin keep the endpoint healthy" {
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 71 },
+        .sim = .{ .seed = 71, .faults = simulated.short_transfers },
         .check = .{ .timeout_ms = 50 },
         .health_interval_ms = 50,
     });
@@ -2099,7 +2118,7 @@ test "health: probes against a listening origin keep the endpoint healthy" {
     // quiescent and the pools untouched.
     // Timed from the first sweep, which #395 starts at a random
     // offset into the first interval.
-    bed.sim_io.scheduleSignal(.terminate, bed.server.health.first_sweep_at_ns + 120 * std.time.ns_per_ms);
+    bed.sim_io.simProcess().scheduleSignal(.terminate, bed.server.health.first_sweep_at_ns + 120 * std.time.ns_per_ms);
     try bed.sim_io.run();
 
     // The immediate first sweep plus at least one interval-paced one,
@@ -2116,7 +2135,7 @@ test "health: probes against a listening origin keep the endpoint healthy" {
 test "health: consecutive refusals eject the endpoint" {
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 72 },
+        .sim = .{ .seed = 72, .faults = simulated.short_transfers },
         .origin_listens = false,
         .check = .{ .timeout_ms = 50 },
         .health_interval_ms = 20,
@@ -2128,7 +2147,7 @@ test "health: consecutive refusals eject the endpoint" {
     // keep counting probes but never re-eject.
     // Timed from the first sweep, which #395 starts at a random
     // offset into the first interval.
-    bed.sim_io.scheduleSignal(.terminate, bed.server.health.first_sweep_at_ns + 200 * std.time.ns_per_ms);
+    bed.sim_io.simProcess().scheduleSignal(.terminate, bed.server.health.first_sweep_at_ns + 200 * std.time.ns_per_ms);
     try bed.sim_io.run();
 
     try std.testing.expect(bed.server.counters.get("health_probes_failed") >= 3);
@@ -2146,7 +2165,7 @@ test "health: consecutive refusals eject the endpoint" {
 test "health: rise restores an ejected endpoint after passing probes" {
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 73 },
+        .sim = .{ .seed = 73, .faults = simulated.short_transfers },
         .check = .{ .timeout_ms = 50 },
         .health_interval_ms = 20,
     });
@@ -2156,12 +2175,12 @@ test "health: rise restores an ejected endpoint after passing probes" {
     // ejecting the endpoint and witnessing §8 kernel pressure on the
     // probe path — then the listening origin answers, and the second
     // consecutive pass (constants.health_probe_rise) restores it.
-    bed.sim_io.injectConnectError(TestBed.originAddress());
-    bed.sim_io.injectConnectError(TestBed.originAddress());
-    bed.sim_io.injectConnectError(TestBed.originAddress());
+    bed.sim_io.failNextDial(&.{ .ip = TestBed.originAddress() }, .out_of_buffers);
+    bed.sim_io.failNextDial(&.{ .ip = TestBed.originAddress() }, .out_of_buffers);
+    bed.sim_io.failNextDial(&.{ .ip = TestBed.originAddress() }, .out_of_buffers);
     // Timed from the first sweep, which #395 starts at a random
     // offset into the first interval.
-    bed.sim_io.scheduleSignal(.terminate, bed.server.health.first_sweep_at_ns + 160 * std.time.ns_per_ms);
+    bed.sim_io.simProcess().scheduleSignal(.terminate, bed.server.health.first_sweep_at_ns + 160 * std.time.ns_per_ms);
     try bed.sim_io.run();
 
     try std.testing.expectEqual(@as(u64, 3), bed.server.counters.get("health_probes_failed"));
@@ -2175,7 +2194,7 @@ test "health: rise restores an ejected endpoint after passing probes" {
 
 test "relay: an L4 connection charges its endpoint, and gives it back" {
     var bed: TestBed = undefined;
-    try bed.setUp(std.testing.allocator, .{ .sim = .{ .seed = 12 } });
+    try bed.setUp(std.testing.allocator, .{ .sim = .{ .seed = 12, .faults = simulated.short_transfers } });
     defer bed.tearDown();
 
     // Sampled inside the origin's accept, which can only happen while the
@@ -2203,7 +2222,7 @@ test "relay: an L4 connection charges its endpoint, and gives it back" {
 test "relay: a refused dial releases the endpoint charge it took" {
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 13 },
+        .sim = .{ .seed = 13, .faults = simulated.short_transfers },
         // Nothing listens: the dial is charged at `armConnect` and then
         // refused, so the release rides a teardown that never relayed a
         // byte — the path where an unbalanced charge would hide.
@@ -2222,7 +2241,7 @@ test "relay: a refused dial releases the endpoint charge it took" {
 test "relay: an L4 connection past the endpoint cap is closed, not dialed" {
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 21 },
+        .sim = .{ .seed = 21, .faults = simulated.short_transfers },
         // One in flight per endpoint against this bed's single endpoint.
         .max_inflight = 1,
         // Silent clients hold their charge until the idle deadline, so
@@ -2251,7 +2270,7 @@ test "relay: an L4 connection past the endpoint cap is closed, not dialed" {
 test "tls: the engine pool hands out what the config provisioned, and no more" {
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 31 },
+        .sim = .{ .seed = 31, .faults = simulated.short_transfers },
         .server = .{ .conn_slots = 4, .relay_buffers = 2, .tls_engines = 2 },
         .tls = true,
     });
@@ -2297,7 +2316,7 @@ test "tls: two engines from one seed produce one handshake, replayed" {
     for (&runs) |*captured| {
         var bed: TestBed = undefined;
         try bed.setUp(std.testing.allocator, .{
-            .sim = .{ .seed = 77 },
+            .sim = .{ .seed = 77, .faults = simulated.short_transfers },
             .server = .{ .conn_slots = 4, .relay_buffers = 2, .tls_engines = 1 },
             .tls = true,
         });
@@ -2316,7 +2335,7 @@ test "tls: two engines from one seed produce one handshake, replayed" {
 test "tls: a plaintext deployment reserves no engines at all" {
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 32 },
+        .sim = .{ .seed = 32, .faults = simulated.short_transfers },
         .server = .{ .conn_slots = 4, .relay_buffers = 2 },
     });
     defer bed.tearDown();
@@ -2338,7 +2357,7 @@ test "tls: what the pool holds is what the budget priced" {
 
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 33 },
+        .sim = .{ .seed = 33, .faults = simulated.short_transfers },
         .server = .{
             .conn_slots = 4,
             .relay_buffers = 2,
@@ -2376,7 +2395,7 @@ test "tls: an operator's head size widens the plaintext buffer, and is priced" {
     const wide_head = TlsEngine.plaintext_bytes_min * 2;
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 34 },
+        .sim = .{ .seed = 34, .faults = simulated.short_transfers },
         .server = .{
             .conn_slots = 4,
             .relay_buffers = 2,
@@ -2410,7 +2429,7 @@ test "tls: an L4 listener offers no ALPN, so an h2-only client is relayed, not r
     // would be the relay claiming to know what flows through it.
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 43 },
+        .sim = .{ .seed = 43, .faults = simulated.short_transfers },
         .server = .{ .conn_slots = 4, .relay_buffers = 2, .tls_engines = 2 },
         .tls = true,
     });
@@ -2444,7 +2463,7 @@ test "tls: a record that does not decrypt is answered bad_record_mac, and nothin
     // and the teardown that flushed it still drains every pool.
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 44 },
+        .sim = .{ .seed = 44, .faults = simulated.short_transfers },
         .server = .{ .conn_slots = 4, .relay_buffers = 2, .tls_engines = 2 },
         .tls = true,
     });
@@ -2477,7 +2496,7 @@ test "tls: a Finished that does not decrypt is refused with bad_record_mac (RFC 
     // request the client sent straight after its Finished.
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 45 },
+        .sim = .{ .seed = 45, .faults = simulated.short_transfers },
         .server = .{ .conn_slots = 4, .relay_buffers = 2, .tls_engines = 2 },
         .tls = true,
     });
@@ -2509,7 +2528,7 @@ test "tls: an L4 listener terminates, and relays the plaintext both ways" {
     // encrypted. Every byte crosses the transform twice.
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 41 },
+        .sim = .{ .seed = 41, .faults = simulated.short_transfers },
         .server = .{ .conn_slots = 4, .relay_buffers = 2, .tls_engines = 2 },
         .tls = true,
     });
@@ -2549,7 +2568,7 @@ test "tls: bytes that are not a handshake are counted, not mistaken for pressure
     // because nothing here is under strain.
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 42 },
+        .sim = .{ .seed = 42, .faults = simulated.short_transfers },
         .server = .{ .conn_slots = 4, .relay_buffers = 2, .tls_engines = 2 },
         .tls = true,
     });
@@ -2584,7 +2603,7 @@ test "tls: a client without a certificate is refused where the listener requires
     const anchors = try zoxy_trust.parseAnchors(anchors_arena.allocator(), @embedFile("tls/testdata/client-ca.pem"));
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 304 },
+        .sim = .{ .seed = 304, .faults = simulated.short_transfers },
         .server = .{ .conn_slots = 4, .relay_buffers = 2, .tls_engines = 2 },
         .tls = true,
         .tls_client_ca = .{ .anchors = anchors, .verify = .required },
@@ -2617,7 +2636,7 @@ test "tls: a client without a certificate is refused where the listener requires
 test "tls: engine exhaustion sheds at admission, before the gate identity" {
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 43 },
+        .sim = .{ .seed = 43, .faults = simulated.short_transfers },
         // One engine, two clients: the second meets the §8 wall.
         .server = .{ .conn_slots = 4, .relay_buffers = 2, .tls_engines = 1 },
         .tls = true,
@@ -2658,7 +2677,7 @@ test "l4: a cluster's extension picker chooses the dial, and a slot past its set
         var picker: ScriptedPicker = .{ .choice = .first };
         var bed: TestBed = undefined;
         try bed.setUp(std.testing.allocator, .{
-            .sim = .{ .seed = 417 },
+            .sim = .{ .seed = 417, .faults = simulated.short_transfers },
             .blackholed_endpoints = 1,
             .picker = &picker,
         });
@@ -2683,7 +2702,7 @@ test "l4: a cluster's extension picker chooses the dial, and a slot past its set
         // against the cluster that selected the picker.
         var picker: ScriptedPicker = .{ .choice = .past_end };
         var bed: TestBed = undefined;
-        try bed.setUp(std.testing.allocator, .{ .sim = .{ .seed = 418 }, .picker = &picker });
+        try bed.setUp(std.testing.allocator, .{ .sim = .{ .seed = 418, .faults = simulated.short_transfers }, .picker = &picker });
         defer bed.tearDown();
 
         bed.startClients(1, true);
@@ -2701,7 +2720,7 @@ test "l4: a relayed connection's pick completes closed with its bytes, a refused
     {
         var picker: ScriptedPicker = .{ .choice = .first };
         var bed: TestBed = undefined;
-        try bed.setUp(std.testing.allocator, .{ .sim = .{ .seed = 4234 }, .picker = &picker });
+        try bed.setUp(std.testing.allocator, .{ .sim = .{ .seed = 4234, .faults = simulated.short_transfers }, .picker = &picker });
         defer bed.tearDown();
 
         bed.startClients(1, true);
@@ -2723,7 +2742,7 @@ test "l4: a relayed connection's pick completes closed with its bytes, a refused
         var picker: ScriptedPicker = .{ .choice = .first };
         var bed: TestBed = undefined;
         try bed.setUp(std.testing.allocator, .{
-            .sim = .{ .seed = 4235 },
+            .sim = .{ .seed = 4235, .faults = simulated.short_transfers },
             .origin_listens = false,
             .picker = &picker,
         });
@@ -2744,7 +2763,7 @@ test "l4: a relayed connection's pick completes closed with its bytes, a refused
         var picker: ScriptedPicker = .{ .choice = .last };
         var bed: TestBed = undefined;
         try bed.setUp(std.testing.allocator, .{
-            .sim = .{ .seed = 4236 },
+            .sim = .{ .seed = 4236, .faults = simulated.short_transfers },
             .blackholed_endpoints = 1,
             .picker = &picker,
         });
@@ -2771,7 +2790,7 @@ test "l4: a connection policy refuses before the dial, with a FIN or an RST as i
         var policy: ScriptedConnectionPolicy = .{ .verdict = case.verdict };
         var bed: TestBed = undefined;
         try bed.setUp(std.testing.allocator, .{
-            .sim = .{ .seed = 425 + index },
+            .sim = .{ .seed = 425 + index, .faults = simulated.short_transfers },
             .connection_policy = &policy,
             .access_log = true,
         });
@@ -2788,7 +2807,7 @@ test "l4: a connection policy refuses before the dial, with a FIN or an RST as i
         try std.testing.expectEqual(case.resets, bed.server.counters.get("conn_policy_reset"));
         // Refused before the dial: the origin never heard of it.
         try std.testing.expectEqual(@as(u8, 0), bed.scenario.origin.conns_count);
-        const line = std.mem.trimEnd(u8, bed.sim_io.sinkBytes(), "\n");
+        const line = std.mem.trimEnd(u8, bed.sim_io.simProcess().sinkBytes(), "\n");
         try std.testing.expect(std.mem.indexOf(u8, line, "\"kind\":\"l4\",\"outcome\":\"rejected\"") != null);
         try std.testing.expect(bed.server.reconcile());
         try bed.expectDrained();
@@ -2799,7 +2818,7 @@ test "l4: a connection policy reads the client a PROXY header names, and its pro
     var policy: ScriptedConnectionPolicy = .{};
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 4251 },
+        .sim = .{ .seed = 4251, .faults = simulated.short_transfers },
         .proxy_protocol = .require,
         .connection_policy = &policy,
     });
@@ -2835,7 +2854,7 @@ test "sni routing: a route's connection policy reads the name and refuses before
     };
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 4254 },
+        .sim = .{ .seed = 4254, .faults = simulated.short_transfers },
         .sni_routes = &routes,
         .access_log = true,
     });
@@ -2874,8 +2893,8 @@ test "sni routing: a route's connection policy reads the name and refuses before
     try std.testing.expectEqual(@as(u64, 1), bed.server.counters.get("conn_policy_reset"));
     try std.testing.expectEqual(@as(u8, 1), bed.scenario.origin.conns_count);
     // The refused hello never counted as sent: its line says so.
-    try std.testing.expect(std.mem.indexOf(u8, bed.sim_io.sinkBytes(), "\"outcome\":\"rejected\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, bed.sim_io.sinkBytes(), "\"bytes_in\":0,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bed.sim_io.simProcess().sinkBytes(), "\"outcome\":\"rejected\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bed.sim_io.simProcess().sinkBytes(), "\"bytes_in\":0,") != null);
     try std.testing.expect(bed.server.reconcile());
     try bed.expectDrained();
 }
@@ -2885,7 +2904,7 @@ test "l4: a connection policy's tag rides the connection to its pick and its lin
     var picker: ScriptedPicker = .{ .choice = .first, .expect_tag = 7 };
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 4255 },
+        .sim = .{ .seed = 4255, .faults = simulated.short_transfers },
         .connection_policy = &policy,
         .picker = &picker,
         .access_log = true,
@@ -2900,7 +2919,7 @@ test "l4: a connection policy's tag rides the connection to its pick and its lin
     try std.testing.expectEqual(@as(u64, 7), picker.tag);
     // The pick's completion carries it too (#423).
     try std.testing.expectEqual(@as(u64, 7), picker.last.?.tag);
-    const line = std.mem.trimEnd(u8, bed.sim_io.sinkBytes(), "\n");
+    const line = std.mem.trimEnd(u8, bed.sim_io.simProcess().sinkBytes(), "\n");
     try std.testing.expect(std.mem.indexOf(u8, line, "\"tag\":7") != null);
     try bed.expectDrained();
 }
@@ -2912,7 +2931,7 @@ test "sni routing: a route's connection policy reads the listener's tag and may 
     const routes = [_]sni_router.Route{.{ .cluster_index = 0, .connection_policies = &on_route }};
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 4256 },
+        .sim = .{ .seed = 4256, .faults = simulated.short_transfers },
         .sni_routes = &routes,
         .connection_policy = &listener_policy,
         .access_log = true,
@@ -2930,7 +2949,7 @@ test "sni routing: a route's connection policy reads the listener's tag and may 
 
     try std.testing.expectEqual(Client.Outcome.eof, client.outcome);
     try std.testing.expectEqual(@as(u64, 7), route_policy.seen_tag);
-    const line = std.mem.trimEnd(u8, bed.sim_io.sinkBytes(), "\n");
+    const line = std.mem.trimEnd(u8, bed.sim_io.simProcess().sinkBytes(), "\n");
     try std.testing.expect(std.mem.indexOf(u8, line, "\"tag\":9") != null);
     try bed.expectDrained();
 }
@@ -2939,7 +2958,7 @@ test "l4: a connection policy hears its connection end once, with the relay's by
     var policy: ScriptedConnectionPolicy = .{ .tag = 3 };
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 4258 },
+        .sim = .{ .seed = 4258, .faults = simulated.short_transfers },
         .connection_policy = &policy,
     });
     defer bed.tearDown();
@@ -2966,7 +2985,7 @@ test "sni routing: a listener policy hears of the refusal its route's policy mad
     const routes = [_]sni_router.Route{.{ .cluster_index = 0, .connection_policies = &on_route }};
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 4259 },
+        .sim = .{ .seed = 4259, .faults = simulated.short_transfers },
         .sni_routes = &routes,
         .connection_policy = &listener_policy,
     });
@@ -2999,7 +3018,7 @@ test "sni routing: connection policies count into their own sites' series (#425)
     const routes = [_]sni_router.Route{.{ .server_name = "api.example.com", .cluster_index = 0, .connection_policies = &on_route }};
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 4260 },
+        .sim = .{ .seed = 4260, .faults = simulated.short_transfers },
         .sni_routes = &routes,
         .connection_policy = &listener_policy,
     });
@@ -3031,7 +3050,7 @@ test "sni routing: connection policies count into their own sites' series (#425)
 /// (#436), and run it past the first sweep and an interval-paced one.
 fn runProbed(bed: *TestBed, probe: *ScriptedProbe, seed: u64) !void {
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = seed },
+        .sim = .{ .seed = seed, .faults = simulated.short_transfers },
         .check = .{
             .kind = .extension,
             .probe = extension.select(runtime.extensions.probes, probe),
@@ -3040,7 +3059,7 @@ fn runProbed(bed: *TestBed, probe: *ScriptedProbe, seed: u64) !void {
         },
         .health_interval_ms = 50,
     });
-    bed.sim_io.scheduleSignal(.terminate, bed.server.health.first_sweep_at_ns + 120 * std.time.ns_per_ms);
+    bed.sim_io.simProcess().scheduleSignal(.terminate, bed.server.health.first_sweep_at_ns + 120 * std.time.ns_per_ms);
     bed.sim_io.run() catch |err| {
         bed.tearDown();
         return err;
@@ -3138,7 +3157,7 @@ test "endpoints: an update drains an endpoint that leaves, and traffic follows t
     // without the update p2c would send some into the hole.
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 4281 },
+        .sim = .{ .seed = 4281, .faults = simulated.short_transfers },
         .blackholed_endpoints = 1,
         .endpoint_slots = 3,
     });
@@ -3165,7 +3184,7 @@ test "endpoints: an update drains an endpoint that leaves, and traffic follows t
 test "endpoints: an arrival takes a free slot, out until its first probe on a checked cluster (#428)" {
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 4282 },
+        .sim = .{ .seed = 4282, .faults = simulated.short_transfers },
         .check = .{ .timeout_ms = 50 },
         .endpoint_slots = 3,
     });
@@ -3182,7 +3201,7 @@ test "endpoints: an arrival takes a free slot, out until its first probe on a ch
 
     // A sweep later, nothing listens at the arrival's address: it stays
     // out, and the origin stays in.
-    bed.sim_io.scheduleSignal(.terminate, bed.server.health.first_sweep_at_ns + 120 * std.time.ns_per_ms);
+    bed.sim_io.simProcess().scheduleSignal(.terminate, bed.server.health.first_sweep_at_ns + 120 * std.time.ns_per_ms);
     try bed.sim_io.run();
     try std.testing.expect(!bed.server.health.healthy[key]);
     try std.testing.expect(bed.server.health.healthy[bed.server.upstreams.keys.key(0, 0)]);
@@ -3192,7 +3211,7 @@ test "endpoints: an arrival takes a free slot, out until its first probe on a ch
 test "endpoints: weights change in place, and an update that does not fit changes nothing (#428)" {
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 4283 },
+        .sim = .{ .seed = 4283, .faults = simulated.short_transfers },
         .blackholed_endpoints = 1,
         .endpoint_slots = 2,
     });
@@ -3226,7 +3245,7 @@ test "endpoints: an arrival that passes its first probe is restored, the counts 
     // it rejoins its draining slot, out until its first probe passes.
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 4284 },
+        .sim = .{ .seed = 4284, .faults = simulated.short_transfers },
         .check = .{ .timeout_ms = 50, .rise = 1 },
         .health_interval_ms = 50,
         .endpoint_slots = 3,
@@ -3239,7 +3258,7 @@ test "endpoints: an arrival that passes its first probe is restored, the counts 
     try std.testing.expect(!bed.server.health.healthy[origin]);
     try std.testing.expectEqual(@as(u64, 2), bed.server.counters.get("health_endpoint_down_arrival"));
 
-    bed.sim_io.scheduleSignal(.terminate, bed.server.health.first_sweep_at_ns + 120 * std.time.ns_per_ms);
+    bed.sim_io.simProcess().scheduleSignal(.terminate, bed.server.health.first_sweep_at_ns + 120 * std.time.ns_per_ms);
     try bed.sim_io.run();
     try std.testing.expect(bed.server.health.healthy[origin]);
     try std.testing.expect(bed.server.counters.get("health_endpoint_up") >= 1);
@@ -3250,7 +3269,7 @@ test "endpoints: an arrival that passes its first probe is restored, the counts 
 test "endpoints: a drained slot nothing holds is freed for the next arrival, a held one never (#428)" {
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 4285 },
+        .sim = .{ .seed = 4285, .faults = simulated.short_transfers },
         .blackholed_endpoints = 1,
         .endpoint_slots = 2,
     });
@@ -3283,7 +3302,7 @@ test "endpoints: a build's picker hears each update with the slots as they stand
     var picker: ScriptedPicker = .{ .choice = .first };
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
-        .sim = .{ .seed = 4286 },
+        .sim = .{ .seed = 4286, .faults = simulated.short_transfers },
         .endpoint_slots = 3,
         .picker = &picker,
     });

@@ -12,7 +12,8 @@ const config_module = @import("../../config.zig");
 const extension = @import("../../extension.zig");
 const Options = @import("../../Options.zig");
 const Server = @import("../../Server.zig").Server;
-const SimIo = @import("../../io/SimIo.zig");
+const simulated = @import("../../io/simulated.zig");
+const SimIo = simulated.Io;
 const Io = @import("../../io/io.zig");
 const Credentials = @import("../../tls/Credentials.zig");
 const defaults = @import("../../defaults.zig");
@@ -22,6 +23,13 @@ const assert = std.debug.assert;
 
 const cert_pem = @embedFile("../../tls/testdata/cert.pem");
 const key_pem = @embedFile("../../tls/testdata/key.pem");
+
+/// Every datagram arrives twice, and no transfer is cut short.
+const every_datagram_twice: simulated.Faults = blk: {
+    var faults = simulated.Faults.none;
+    faults.duplicate_ppm = 1_000_000;
+    break :blk faults;
+};
 
 const runtime: extension.Runtime = .{ .Io = SimIo, .extensions = .{} };
 const ServerType = Server(runtime);
@@ -178,17 +186,17 @@ const Bed = struct {
     both_done: u8,
 
     fn create(seed: u64) !*Bed {
-        return createUnder(seed, .{});
+        return createUnder(seed, simulated.short_transfers);
     }
 
-    /// Under the datagram adversary `adversary` states.
-    fn createUnder(seed: u64, adversary: SimIo.Adversary) !*Bed {
-        return createWith(seed, adversary, &options);
+    /// Under the faults `faults` states.
+    fn createUnder(seed: u64, faults: simulated.Faults) !*Bed {
+        return createWith(seed, faults, &options);
     }
 
     /// Under the options `stated` gives, for a test that needs a timeout
     /// or a limit other than the bed's own.
-    fn createWith(seed: u64, adversary: SimIo.Adversary, stated: *const Options) !*Bed {
+    fn createWith(seed: u64, faults: simulated.Faults, stated: *const Options) !*Bed {
         const bed = try std.testing.allocator.create(Bed);
         errdefer std.testing.allocator.destroy(bed);
         bed.arena_state = .init(std.testing.allocator);
@@ -196,9 +204,9 @@ const Bed = struct {
         const arena = bed.arena_state.allocator();
         bed.config = try config_module.resolve(arena, stated);
         const limits = bed.config.limits;
-        try bed.sim_io.init(arena, .{
+        try bed.sim_io.initSim(arena, .{
             .seed = seed,
-            .adversary = adversary,
+            .faults = faults,
             .buffer_group_count = limits.head_buffers,
             .buffer_group_bytes = limits.head_buffer_bytes,
         });
@@ -411,7 +419,7 @@ test "h3 server: a Retried client's Initial, delivered twice, starts one connect
     // After a Retry the client's Initials carry the ID the Retry named until
     // it hears this side's; a copy of one must find the connection the
     // first copy started, not admit a second the client will never finish.
-    const bed = try Bed.createUnder(7, .{ .partial_io = false, .udp_duplicate_percent = 100 });
+    const bed = try Bed.createUnder(7, every_datagram_twice);
     defer bed.destroy();
     try bed.runBoth(&.{.{ .path = "/one" }}, &.{.{ .path = "/two" }});
     try std.testing.expectEqual(@as(u16, 200), bed.second.answers[0].status);
@@ -433,7 +441,7 @@ test "h3 server: a connection the request cap ends closes only once the client h
     // seed. zrk saw a clean close with that request in flight: one read
     // error per capped connection, exactly 1,000 on the benchmark's c1k-h3.
     for (1..9) |seed| {
-        const bed = try Bed.createWith(seed, .{ .partial_io = false }, &capped_options);
+        const bed = try Bed.createWith(seed, .none, &capped_options);
         defer bed.destroy();
         try bed.run(&.{ .{ .path = "/one" }, .{ .path = "/two" } });
         try std.testing.expectEqual(@as(u64, 1), bed.server.counters.get("l7_keepalive_requests_capped"));
@@ -499,7 +507,7 @@ test "h3 server: a capped connection whose client has gone frees its slot in a f
     // whole slot throughout. Now its probes go unanswered and it closes a
     // few PTOs in.
     for (1..9) |seed| {
-        const bed = try Bed.createWith(seed, .{ .partial_io = false }, &capped_options);
+        const bed = try Bed.createWith(seed, .none, &capped_options);
         defer bed.destroy();
         const gone = try std.testing.allocator.create(GoneClient);
         defer std.testing.allocator.destroy(gone);
@@ -522,7 +530,7 @@ test "h3 server: a client the pool has no room for is refused, not left to time 
     // (#454); now it hears CONNECTION_REFUSED and ends at once.
     var stated = options;
     stated.limits.quic_connections = 1;
-    const bed = try Bed.createWith(5, .{}, &stated);
+    const bed = try Bed.createWith(5, simulated.short_transfers, &stated);
     defer bed.destroy();
     try bed.runBoth(&.{.{ .path = "/one" }}, &.{.{ .path = "/two" }});
     // Whichever Initial the server took first holds the slot.
@@ -548,7 +556,7 @@ test "h3 server: a closing connection gives its slot back at once, so the client
     var stated = options;
     stated.limits.quic_connections = 1;
     for (1..9) |seed| {
-        const bed = try Bed.createWith(seed, .{}, &stated);
+        const bed = try Bed.createWith(seed, simulated.short_transfers, &stated);
         defer bed.destroy();
         try bed.runPair(&.{.{ .path = "/one" }}, &.{.{ .path = "/two" }});
         try std.testing.expect(bed.client.answers[0].finished);
@@ -568,7 +576,7 @@ test "h3 server: a packet in a closed connection's period is answered with its c
     // was given back. Its record answers it with the close, as the
     // connection would have (RFC 9000 §10.2.1), not a stateless reset.
     for (1..9) |seed| {
-        const bed = try Bed.createUnder(seed, .{ .partial_io = false, .udp_duplicate_percent = 100 });
+        const bed = try Bed.createUnder(seed, every_datagram_twice);
         defer bed.destroy();
         try bed.run(&.{.{ .raw_section = &.{ 0x00, 0x00, 0x80 } }});
         try std.testing.expectEqual(@as(u64, 1), bed.server.counters.get("h3_qpack_failures"));
@@ -671,7 +679,7 @@ test "h3 server: a handshake drained once its client fell silent still ends, wit
     stated.timeouts.connect_ms = 50;
     stated.timeouts.idle_ms = 200;
     stated.timeouts.head_ms = defaults.headMs(stated.timeouts.connect_ms, stated.timeouts.idle_ms);
-    const bed = try Bed.createWith(9, .{}, &stated);
+    const bed = try Bed.createWith(9, simulated.short_transfers, &stated);
     defer bed.destroy();
     const probe = try std.testing.allocator.create(SilentClient);
     defer std.testing.allocator.destroy(probe);

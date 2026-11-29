@@ -322,13 +322,12 @@ pub fn Origin(comptime IoType: type) type {
             origin.armAccept();
         }
 
-        /// Start on a socket path instead (#303). A simulator affordance
-        /// — `SimIo.listenUnix` — because what a UDS *endpoint* needs
-        /// from §9 is something on the other end of the dial, and the
-        /// proxy's own `bind` is still IP-only.
+        /// Start on a socket path instead (#303): what a UDS *endpoint*
+        /// needs from §9 is something on the other end of the dial, and
+        /// the proxy's own `bind` is still IP-only.
         pub fn startUnix(origin: *Self, io: *IoType, path: []const u8) !void {
             origin.io = io;
-            origin.listener = try io.listenUnix(path);
+            origin.listener = try io.listen(&.{ .unix = path }, null);
             origin.listening = true;
             origin.armAccept();
         }
@@ -357,7 +356,9 @@ pub fn Origin(comptime IoType: type) type {
             if (origin.on_accept) |hook| {
                 hook(origin.context);
             }
-            origin.armAccept();
+            // An accept that won its race against `stopListening`'s cancel
+            // delivers a connection, and the listener is gone after it.
+            if (origin.listening) origin.armAccept();
         }
 
         pub fn stopListening(origin: *Self) void {
