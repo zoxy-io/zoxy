@@ -2260,7 +2260,18 @@ pub fn Server(comptime runtime: Runtime) type {
             access_log: bool,
             health: bool,
             origins: bool,
+            listeners: bool,
         };
+
+        /// Every listener's accept has delivered since `beginDrain`
+        /// cancelled it: the plane `maybeStopAfterDrain` waits on first.
+        pub fn listenersDone(server: *const Self) bool {
+            assert(server.listeners_count <= server.listeners.len);
+            for (server.listeners[0..server.listeners_count]) |*state| {
+                if (state.accepting) return false;
+            }
+            return true;
+        }
 
         /// The drain could not finish. Say what it is waiting on and stop.
         ///
@@ -2298,7 +2309,10 @@ pub fn Server(comptime runtime: Runtime) type {
             // then reads STUCK, which is the report that matters.
             const quic_done = !conns_done or !server.h3_slots.isFullyReleased() or server.quicEndpointsClosed();
             const origins_done = server.h2_origins.isFullyReleased() and quic_done;
-            if (conns_done and admin_done and log_done and health_done and origins_done) return;
+            // A listener's accept the drain cancelled and the kernel never
+            // delivered (#509).
+            const listeners_done = server.listenersDone();
+            if (conns_done and admin_done and log_done and health_done and origins_done and listeners_done) return;
             // The forensics are for an operator reading the last thing
             // this process will ever say. A gate that provokes this path
             // on purpose wants none of them: stderr from a passing step
@@ -2314,6 +2328,7 @@ pub fn Server(comptime runtime: Runtime) type {
                     .access_log = log_done,
                     .health = health_done,
                     .origins = origins_done,
+                    .listeners = listeners_done,
                 });
             }
             // Through the seam, not `std.process.exit`: a raw exit here
@@ -2331,10 +2346,10 @@ pub fn Server(comptime runtime: Runtime) type {
         /// and because a gate provoking this path wants the give-up
         /// without the forensics (`wantsOperatorDump`).
         fn reportStuckDrain(server: *const Self, done: DrainPlanes) void {
-            assert(!(done.conns and done.admin and done.access_log and done.health and done.origins));
+            assert(!(done.conns and done.admin and done.access_log and done.health and done.origins and done.listeners));
             std.debug.print(
                 "zoxy: drain did not finish {d}s after its deadline (#203). " ++
-                    "conns={s} admin={s} access_log={s} health={s} origins={s}\n",
+                    "conns={s} admin={s} access_log={s} health={s} origins={s} listeners={s}\n",
                 .{
                     drain_stuck_grace_ns / std.time.ns_per_s,
                     if (done.conns) "done" else "STUCK",
@@ -2342,6 +2357,7 @@ pub fn Server(comptime runtime: Runtime) type {
                     if (done.access_log) "done" else "STUCK",
                     if (done.health) "done" else "STUCK",
                     if (done.origins) "done" else "STUCK",
+                    if (done.listeners) "done" else "STUCK",
                 },
             );
             for (server.conns.slots, 0..) |*conn, index| {
@@ -2451,6 +2467,12 @@ pub fn Server(comptime runtime: Runtime) type {
         pub fn maybeStopAfterDrain(server: *Self) void {
             if (!server.draining) return;
             if (!server.conns.isFullyReleased()) return;
+            // Nor while a listener's accept is still owed: `beginDrain`'s
+            // cancel races it, and one that wins delivers a connection the
+            // drain sheds (`onAccept`). Stopping first would leave that
+            // socket open and its listener unclosed (#509, found by zev's
+            // simulator, whose cancels land a delay after they are asked).
+            if (!server.listenersDone()) return;
             // The QUIC endpoints outlive their listeners' sockets, since the
             // connections on them need them to finish (#449): each closes
             // once the last of those is gone, and the loop stops once its
@@ -2648,6 +2670,8 @@ pub fn Server(comptime runtime: Runtime) type {
             const client_socket = result catch |err| {
                 if (err == error.Canceled) {
                     assert(server.draining);
+                    // The drain may have been waiting on this accept alone.
+                    server.maybeStopAfterDrain();
                     return;
                 }
                 // Kernel pressure (ENFILE-class): the failed connection
@@ -2665,6 +2689,8 @@ pub fn Server(comptime runtime: Runtime) type {
                         state,
                         onAcceptRetry,
                     );
+                } else {
+                    server.maybeStopAfterDrain();
                 }
                 return;
             };
@@ -2674,6 +2700,7 @@ pub fn Server(comptime runtime: Runtime) type {
                 // drain begins; it is shed, not served.
                 server.witnessShed("shed_draining");
                 shed.closeQuietly(IoType, server.io, client_socket);
+                server.maybeStopAfterDrain();
                 return;
             }
             server.armAccept(state);

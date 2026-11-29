@@ -4686,9 +4686,12 @@ fn strandCanExplainStuck(harness: *const Harness) bool {
     // The HTTP/2 origin connections (#275); QUIC's endpoints are reported
     // with them, though no strand kind here can hold one.
     const origins_stuck = !harness.server.h2_origins.isFullyReleased();
+    // A listener whose cancelled accept never delivered: the drain waits
+    // for it, so a stranded one holds the drain open.
+    const listeners_stuck = !harness.server.listenersDone();
     // `onDrainStuck` aborts only when a plane is unfinished, so a give-up
     // with every plane done is the backstop firing at nothing.
-    assert(conns_stuck or admin_stuck or log_stuck or health_stuck or origins_stuck);
+    assert(conns_stuck or admin_stuck or log_stuck or health_stuck or origins_stuck or listeners_stuck);
     return switch (kind) {
         // The head ring is the connection path's alone (§5).
         .recv_group => conns_stuck,
@@ -4700,8 +4703,9 @@ fn strandCanExplainStuck(harness: *const Harness) bool {
         // An HTTP/2 origin connection reads, writes and dials too.
         .recv, .send => conns_stuck or admin_stuck or health_stuck or origins_stuck,
         .connect => conns_stuck or health_stuck or origins_stuck,
-        // A listener's accept feeds admission and the admin plane.
-        .accept => conns_stuck or admin_stuck,
+        // A listener's accept feeds admission and the admin plane, and the
+        // drain waits for each listener's own.
+        .accept => conns_stuck or admin_stuck or listeners_stuck,
         // Timers, and the cancels that chase them, belong to a conn's
         // deadline, the prober's pacing or the admin plane's scrape. The
         // access log arms none, which is why it is absent from both.
