@@ -44,16 +44,22 @@
         // seam as `src/io/zev_io.zig` — io_uring on Linux, kqueue for macOS
         // development. It replaced the audited libxev fork, whose pin and
         // audit notes this entry's history holds. Pinned by content hash at
-        // zev's main 3102a73 (the library commit 241e26d plus two
-        // documentation commits). What vouches for it: zev's own gates at
-        // that commit (its CLAUDE.md: the conformance suite on io_uring and
-        // the simulator, seeded simulation, the exact cost table), zoxy's
-        // contract suite and live gate on it, and zoxy's A/B against the
-        // fork (zoxy-io/zev#2: no regression, a large one ruled out). It
-        // moves only after re-audit, as every pin here does.
+        // zev's main 4234b91. Re-audited for #509 from the last pin, 3102a73:
+        // the commits between change zev's simulator, its tests, its sim tool
+        // and its docs, and no production path (loop.zig, the io_uring and
+        // kqueue backends, types and contract are untouched; the cost table
+        // is unchanged). What vouches for it: zev's own gates at that commit
+        // (its CLAUDE.md: the conformance suite on io_uring and the
+        // simulator, 4096 seeded simulation runs, the exact cost table), its
+        // benchmark guard against 3102a73 on the bench host (Linux 7.2.15,
+        // pinned: no regression; the cancel storm's workload changed between
+        // the two on purpose and is not compared), zoxy's contract suite and
+        // live gate on it, and zoxy's earlier A/B against the libxev fork
+        // (zoxy-io/zev#2). It moves only after re-audit, as every pin here
+        // does.
         .zev = .{
-            .url = "git+https://github.com/zoxy-io/zev#3102a730d3913f3a05fbd40ee37d39ecdd7bec6f",
-            .hash = "zev-0.1.0-HmZpd0HvAwD3oitjGTTcn6KN_C-XxsPt50S2t-dwQt0P",
+            .url = "git+https://github.com/zoxy-io/zev#4234b91c4d6bf24c2912a200a30e6d11586e769f",
+            .hash = "zev-0.1.0-HmZpd7w3BQAFLuz6ENeAlJkKTM9hG21IA7rieBWiCBkG",
         },
         // Load generator, §9 Tier 0/1 only — never linked into the proxy
         // (no `src/` file imports it), so a bump moves what the benchmark
