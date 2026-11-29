@@ -811,6 +811,14 @@ pub fn setUp(harness: *Harness, arena: std.mem.Allocator, seed: u64) !void {
         // and a gate whose output scrolls is a gate nobody reads.
         .dump_on_abort = false,
     });
+    // The sweep's access log goes to stdout, a pipe, which may take a write
+    // in part: on adversarial seeds half the sink's writes are cut short, so
+    // the resume path (§8, `AccessLog.onWritten`) is swept, as it was when
+    // the old SimIo cut every transfer. It adds no draw from the scenario's
+    // stream; each cut is drawn by the simulator, from the stream its
+    // network faults draw from, so a logging seed's schedule is its own and
+    // the double run holds it to replaying.
+    if (!harness.clean) harness.io.simProcess().shortSinkWrites(500_000);
     harness.drain_at_ns = deriveDrainAt(harness.clean, random);
     harness.drawSni(seed);
     harness.drawTlsCorruptions(seed);
