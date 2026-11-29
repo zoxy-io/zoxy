@@ -1,10 +1,11 @@
 //! The contract suite over `ZevIo` (§9), compiled only into a build with
-//! zev (`-Dio-backend=zev`): the generic scenarios `XevIo` runs, and what
-//! this backend synthesizes rather than inherits from zev — timer cancels
-//! on both sides of the race, the posted close callback, a listener close
-//! cancelling an accept armed in the same tick, the access log across a
-//! reopen, the signal wait's re-arm, and a refused dial.
+//! zev (`-Dio-backend=zev`): the generic scenarios, what this backend
+//! synthesizes rather than inherits from zev (timer cancels on both sides
+//! of the race, the posted close callback, listener closes cancelling an
+//! armed accept, the access log across a reopen, the signal wait's
+//! re-arm), and the seam-translation arms only a real kernel can pin.
 
+const builtin = @import("builtin");
 const std = @import("std");
 
 const contract = @import("contract_test.zig");
@@ -17,17 +18,51 @@ const testing = std.testing;
 
 const ticks_max: u32 = 10_000;
 
+const on_io_uring = builtin.os.tag == .linux;
+
 fn initTestIo(zev_io: *ZevIo, arena: std.mem.Allocator) !void {
-    try ZevIo.init(
-        zev_io,
-        arena,
-        0,
-        contract.listeners_reserved,
-        contract.buffer_group_count,
-        contract.buffer_group_bytes,
-        ZevIo.log_sink_stdout,
-        null,
-    );
+    try initTestIoWith(zev_io, arena, .{});
+}
+
+/// A test ring's `ZevIo.init` arguments, defaulting to the suite's own.
+const TestRing = struct {
+    cq_entries: u32 = 0,
+    listeners: u32 = contract.listeners_reserved,
+    buffer_count: u32 = contract.buffer_group_count,
+    buffer_bytes: u32 = contract.buffer_group_bytes,
+    log_sink_fd: posix.fd_t = ZevIo.log_sink_stdout,
+    log_sink_path: ?[]const u8 = null,
+};
+
+const init_attempts_max: u8 = 5;
+
+/// Every test builds its ring through this. io_uring ring teardown is
+/// deferred in the kernel, so on a saturated box (the parallel ci graph)
+/// freed rings outlive their test long enough that a fresh setup
+/// transiently hits the per-user accounting ceiling: ENOMEM, which zev
+/// reports as `SystemResources`, with gigabytes free (measured 2026-07-28
+/// on an 8 MiB-memlock box: about half the parallel runs failed around the
+/// tenth ring). A bounded retry with a short pause is the honest answer to
+/// a transient; production creates one ring at startup and fails loudly.
+fn initTestIoWith(zev_io: *ZevIo, arena: std.mem.Allocator, ring: TestRing) !void {
+    var attempt: u8 = 1;
+    while (true) : (attempt += 1) {
+        assert(attempt <= init_attempts_max);
+        if (ZevIo.init(zev_io, arena, ring.cq_entries, ring.listeners, ring.buffer_count, ring.buffer_bytes, ring.log_sink_fd, ring.log_sink_path)) |_| {
+            return;
+        } else |err| {
+            // Widened: a backend whose init cannot report the transient
+            // still compiles, and still fails on the first error.
+            const any: anyerror = err;
+            if (any != error.SystemResources) return err;
+            if (attempt == init_attempts_max) return err;
+        }
+        // The pause is what lets the kernel's deferred frees land.
+        if (comptime on_io_uring) {
+            const pause: std.os.linux.timespec = .{ .sec = 0, .nsec = 20 * std.time.ns_per_ms };
+            _ = std.os.linux.nanosleep(&pause, null);
+        }
+    }
 }
 
 /// Tick until `done` holds: for scenarios a signal wait keeps from idling.
@@ -185,7 +220,7 @@ test "zevio: cancelling a timer that already fired runs only the cancel's callba
     try testing.expectEqualStrings("fx", probe.marks());
 }
 
-test "zevio: closing a listener cancels an accept armed in the same tick" {
+test "zevio: closing a listener cancels an accept armed before the first tick" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var zev_io: ZevIo = undefined;
@@ -262,7 +297,7 @@ test "zevio: access-log writes land, and a reopen moves them to the new file" {
     defer _ = posix.system.unlink(rotated);
     const sink = try ZevIo.openLogSink(path);
     var zev_io: ZevIo = undefined;
-    try ZevIo.init(&zev_io, arena_state.allocator(), 0, contract.listeners_reserved, contract.buffer_group_count, contract.buffer_group_bytes, sink, path);
+    try initTestIoWith(&zev_io, arena_state.allocator(), .{ .log_sink_fd = sink, .log_sink_path = path });
     defer zev_io.deinit();
     var probe: LogProbe = .{};
     zev_io.logWrite("one\n", &probe.write, LogProbe, &probe, LogProbe.onWrite);
@@ -300,4 +335,523 @@ test "zevio: the signal wait re-arms after every wake" {
     try tickUntil(&zev_io, &probe.done);
     try testing.expectEqual(Io.Signal.terminate, probe.signals[0]);
     try testing.expectEqual(Io.Signal.reopen_log, probe.signals[1]);
+}
+
+// --- Seam translation on a real kernel ---------------------------------------
+//
+// The arms `SimIo` cannot reach, because it is a different backend and
+// never runs this file's errno mapping: each is pinned here on a real
+// socket, carried over from the suite `XevIo` ran (contract_test.zig's
+// header lists them). The io_uring-only ones skip off Linux, as they did
+// on kqueue: the arm under test is the production ring's.
+
+/// A raw loopback listener the seam did not make: no SO_REUSEPORT, and
+/// the backlog the test asks for.
+fn rawListener(backlog: u31) !posix.socket_t {
+    assert(backlog <= 128);
+    const rc = posix.system.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+    if (posix.errno(rc) != .SUCCESS) return error.SocketFailed;
+    const fd: posix.socket_t = @intCast(rc);
+    assert(fd >= 0);
+    errdefer closeRawFd(fd);
+    var address = loopbackSockaddr(0);
+    if (posix.errno(posix.system.bind(fd, @ptrCast(&address), @sizeOf(posix.sockaddr.in))) != .SUCCESS) {
+        return error.BindFailed;
+    }
+    if (posix.errno(posix.system.listen(fd, backlog)) != .SUCCESS) return error.ListenFailed;
+    assert((ZevIo.boundPort(fd) catch 0) != 0);
+    return fd;
+}
+
+fn closeRawFd(fd: posix.socket_t) void {
+    const errno = posix.errno(posix.system.close(fd));
+    assert(errno == .SUCCESS or errno == .INTR);
+}
+
+fn loopbackSockaddr(port: u16) posix.sockaddr.in {
+    return .{
+        .family = posix.AF.INET,
+        .port = std.mem.nativeToBig(u16, port),
+        .addr = std.mem.nativeToBig(u32, 0x7f000001),
+    };
+}
+
+fn loopbackPort(port: u16) std.Io.net.IpAddress {
+    var address = std.Io.net.IpAddress.parseLiteral(loopback) catch unreachable;
+    address.setPort(port);
+    return address;
+}
+
+/// One delivery of any seam op, kept for the test to inspect, with the
+/// pressure errno the backend recorded before the callback ran.
+fn Outcome(comptime T: type) type {
+    return struct {
+        io: *ZevIo,
+        value: ?T = null,
+        errno: u16 = 0,
+
+        fn record(outcome: *@This(), result: T) void {
+            assert(outcome.value == null);
+            outcome.value = result;
+            outcome.errno = outcome.io.lastPressure().errno;
+        }
+    };
+}
+
+test "zevio: a deep completion queue is accepted end to end" {
+    // The CQSIZE passthrough (§8, the c10k lever): 16384 is deeper than
+    // the default, so on io_uring the ring is sized to at least the request.
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var zev_io: ZevIo = undefined;
+    try initTestIoWith(&zev_io, arena_state.allocator(), .{ .cq_entries = 16384 });
+    defer zev_io.deinit();
+    if (comptime on_io_uring) try testing.expect(zev_io.loop.backend.ring.cq.cqes.len >= 16384);
+}
+
+/// The seam's clock as a callback sees it: two timers due in one batch,
+/// and a third armed from the first and due two milliseconds later.
+const ClockProbe = struct {
+    io: *ZevIo,
+    first: ZevIo.Completion = .{},
+    second: ZevIo.Completion = .{},
+    later: ZevIo.Completion = .{},
+    first_ns: ?u64 = null,
+    second_ns: ?u64 = null,
+    later_ns: ?u64 = null,
+
+    const later_delay_ns: u64 = 2 * std.time.ns_per_ms;
+
+    fn onFirst(probe: *ClockProbe, result: Io.TimerError!void) void {
+        result catch unreachable; // Nothing cancels these timers.
+        assert(probe.first_ns == null);
+        probe.first_ns = probe.io.nowNs();
+        probe.io.timerStart(&probe.later, later_delay_ns, ClockProbe, probe, onLater);
+    }
+
+    fn onSecond(probe: *ClockProbe, result: Io.TimerError!void) void {
+        result catch unreachable;
+        assert(probe.second_ns == null);
+        probe.second_ns = probe.io.nowNs();
+    }
+
+    fn onLater(probe: *ClockProbe, result: Io.TimerError!void) void {
+        result catch unreachable;
+        assert(probe.later_ns == null);
+        probe.later_ns = probe.io.nowNs();
+    }
+};
+
+test "zevio: the clock is frozen within a batch and advances across ticks" {
+    // zev reads the clock once per tick, after the wait: every callback in
+    // one batch sees that reading, and a later tick sees a later one. The
+    // property XevIo needed a stale-cache regression test for, asked of the
+    // reads the server actually makes, inside callbacks.
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var zev_io: ZevIo = undefined;
+    try initTestIo(&zev_io, arena_state.allocator());
+    defer zev_io.deinit();
+    var probe: ClockProbe = .{ .io = &zev_io };
+    // Both due at once: one tick's timer batch runs both callbacks.
+    zev_io.timerStart(&probe.first, 0, ClockProbe, &probe, ClockProbe.onFirst);
+    zev_io.timerStart(&probe.second, 0, ClockProbe, &probe, ClockProbe.onSecond);
+    try zev_io.run();
+    const first = probe.first_ns orelse return error.TimerNeverFired;
+    try testing.expectEqual(first, probe.second_ns orelse return error.TimerNeverFired);
+    try testing.expect((probe.later_ns orelse return error.TimerNeverFired) >= first + ClockProbe.later_delay_ns);
+}
+
+test "zevio: a send after our own write shutdown is Reset, not kernel pressure" {
+    // The EPIPE collapse: a peer that left mid-write was counted as the
+    // §8 resource rung, 227,628 times in one c10k run. EPIPE made
+    // deterministic by shutting our own write side first. io_uring only,
+    // by authority: zev's kqueue (SO_NOSIGPIPE) maps it too, but it is a
+    // development backend and no claim is made there.
+    if (comptime !on_io_uring) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var zev_io: ZevIo = undefined;
+    try initTestIo(&zev_io, arena_state.allocator());
+    defer zev_io.deinit();
+    var pairing: contract.GroupContract(ZevIo) = .{ .io = &zev_io };
+    const listener = try zev_io.listen(&.{ .ip = try std.Io.net.IpAddress.parseLiteral(loopback) }, null);
+    const client, const server = try pairing.pair(listener);
+    defer zev_io.closeNow(client);
+    defer zev_io.closeNow(server);
+    zev_io.listenClose(listener);
+    zev_io.shutdown(client, .write);
+    var outcome: Outcome(Io.SendError!u32) = .{ .io = &zev_io };
+    var completion: ZevIo.Completion = .{};
+    zev_io.send(client, "after-shutdown", &completion, @TypeOf(outcome), &outcome, @TypeOf(outcome).record);
+    try zev_io.run();
+    try testing.expectError(error.Reset, outcome.value orelse return error.SendNeverCompleted);
+    try testing.expectEqual(@as(u16, @backingInt(posix.E.PIPE)), outcome.errno);
+}
+
+test "zevio: bind failures are diagnosed distinctly, not all AddressInUse" {
+    // An address this host does not have (TEST-NET-3, RFC 5737) is
+    // AddressUnavailable: "in use" would send an operator hunting for a
+    // conflicting process that does not exist.
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var zev_io: ZevIo = undefined;
+    try initTestIo(&zev_io, arena_state.allocator());
+    defer zev_io.deinit();
+    const unavailable = try std.Io.net.IpAddress.parseLiteral("203.0.113.1:0");
+    try testing.expectError(error.AddressUnavailable, zev_io.listen(&.{ .ip = unavailable }, null));
+    // The kernel's errno, not a full listener table (which reports the
+    // same error with none).
+    if (comptime on_io_uring) {
+        try testing.expectEqual(@as(u16, @backingInt(posix.E.ADDRNOTAVAIL)), zev_io.lastPressure().errno);
+    }
+}
+
+test "zevio: SO_REUSEPORT lets two listeners share one port" {
+    // Process-per-port scale-out (§1, §3): without SO_REUSEPORT the second
+    // bind fails EADDRINUSE, so this fails if the option is ever dropped.
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var zev_io: ZevIo = undefined;
+    try initTestIo(&zev_io, arena_state.allocator());
+    defer zev_io.deinit();
+    const first = try zev_io.listen(&.{ .ip = try std.Io.net.IpAddress.parseLiteral(loopback) }, null);
+    defer zev_io.listenClose(first);
+    const port = zev_io.listenerAddress(first).getPort();
+    try testing.expect(port != 0);
+    const second = try zev_io.listen(&.{ .ip = loopbackPort(port) }, null);
+    defer zev_io.listenClose(second);
+    try testing.expectEqual(port, zev_io.listenerAddress(second).getPort());
+}
+
+test "zevio: a port squatted without SO_REUSEPORT is AddressInUse" {
+    // A genuine conflict needs a squatter that did not set SO_REUSEPORT;
+    // then the seam's bind fails EADDRINUSE and must say "in use".
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var zev_io: ZevIo = undefined;
+    try initTestIo(&zev_io, arena_state.allocator());
+    defer zev_io.deinit();
+    const squatter = try rawListener(1);
+    defer closeRawFd(squatter);
+    const port = try ZevIo.boundPort(squatter);
+    try testing.expectError(error.AddressInUse, zev_io.listen(&.{ .ip = loopbackPort(port) }, null));
+}
+
+test "zevio: binding a privileged port without the capability is AccessDenied" {
+    // Port 1 needs CAP_NET_BIND_SERVICE. Where low ports are granted
+    // anyway there is nothing to prove; never accept a third diagnosis.
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var zev_io: ZevIo = undefined;
+    try initTestIo(&zev_io, arena_state.allocator());
+    defer zev_io.deinit();
+    if (zev_io.listen(&.{ .ip = loopbackPort(1) }, null)) |listener| {
+        zev_io.listenClose(listener);
+        return error.SkipZigTest;
+    } else |err| {
+        try testing.expectEqual(Io.ListenError.AccessDenied, err);
+    }
+}
+
+/// The drain shape: production closes listeners from inside the running
+/// loop, after the accept has reached the ring.
+const DrainCloser = struct {
+    io: *ZevIo,
+    listener: ZevIo.Listener,
+    timer: ZevIo.Completion = .{},
+
+    fn onTimer(closer: *DrainCloser, result: Io.TimerError!void) void {
+        result catch unreachable; // Nothing cancels this timer.
+        closer.io.listenClose(closer.listener);
+    }
+};
+
+test "zevio: closing a listener cancels its armed accept" {
+    // The §8 drain contract on a real ring: the armed accept terminates
+    // Canceled — it never hangs and never invents a socket.
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var zev_io: ZevIo = undefined;
+    try initTestIo(&zev_io, arena_state.allocator());
+    defer zev_io.deinit();
+    const listener = try zev_io.listen(&.{ .ip = try std.Io.net.IpAddress.parseLiteral(loopback) }, null);
+    var outcome: Outcome(Io.AcceptError!ZevIo.Socket) = .{ .io = &zev_io };
+    var completion: ZevIo.Completion = .{};
+    zev_io.accept(listener, &completion, @TypeOf(outcome), &outcome, @TypeOf(outcome).record);
+    var closer: DrainCloser = .{ .io = &zev_io, .listener = listener };
+    zev_io.timerStart(&closer.timer, 0, DrainCloser, &closer, DrainCloser.onTimer);
+    try zev_io.run();
+    try testing.expectError(error.Canceled, outcome.value orelse return error.AcceptNeverCompleted);
+}
+
+/// #203's shape: the accept armed inside one callback and the listener
+/// closed inside another, in the same tick's batch, with no submission
+/// between them — the admin plane's own sequence.
+const SameTickDrain = struct {
+    io: *ZevIo,
+    listener: ZevIo.Listener,
+    arm_timer: ZevIo.Completion = .{},
+    close_timer: ZevIo.Completion = .{},
+    accept_completion: ZevIo.Completion = .{},
+    outcome: ?(Io.AcceptError!ZevIo.Socket) = null,
+    armed: bool = false,
+    closed: bool = false,
+
+    fn onArm(drain: *SameTickDrain, result: Io.TimerError!void) void {
+        result catch unreachable; // Nothing cancels this timer.
+        assert(!drain.closed);
+        drain.io.accept(drain.listener, &drain.accept_completion, SameTickDrain, drain, onAccept);
+        drain.armed = true;
+    }
+
+    fn onClose(drain: *SameTickDrain, result: Io.TimerError!void) void {
+        result catch unreachable; // Nothing cancels this timer.
+        assert(drain.armed);
+        drain.io.listenClose(drain.listener);
+        drain.closed = true;
+    }
+
+    fn onAccept(drain: *SameTickDrain, result: Io.AcceptError!ZevIo.Socket) void {
+        assert(drain.outcome == null);
+        drain.outcome = result;
+    }
+};
+
+test "zevio: closing a listener cancels an accept armed in the same tick's batch" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var zev_io: ZevIo = undefined;
+    try initTestIo(&zev_io, arena_state.allocator());
+    defer zev_io.deinit();
+    const listener = try zev_io.listen(&.{ .ip = try std.Io.net.IpAddress.parseLiteral(loopback) }, null);
+    var drain: SameTickDrain = .{ .io = &zev_io, .listener = listener };
+    // Both due at once: one tick's timer batch runs both callbacks.
+    zev_io.timerStart(&drain.arm_timer, 0, SameTickDrain, &drain, SameTickDrain.onArm);
+    zev_io.timerStart(&drain.close_timer, 0, SameTickDrain, &drain, SameTickDrain.onClose);
+    try zev_io.run();
+    try testing.expectError(error.Canceled, drain.outcome orelse return error.AcceptNeverCompleted);
+}
+
+test "zevio: a recv against a linger-RST close is Reset, with the errno pinned" {
+    // Deterministic: the close(2) fires the RST before run() submits the
+    // recv, so it completes ECONNRESET — the peer's verdict, never EOF and
+    // never the §8 pressure rung. The errno pins which arm fired. io_uring
+    // only, by authority, as above.
+    if (comptime !on_io_uring) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var zev_io: ZevIo = undefined;
+    try initTestIo(&zev_io, arena_state.allocator());
+    defer zev_io.deinit();
+    var pairing: contract.GroupContract(ZevIo) = .{ .io = &zev_io };
+    const listener = try zev_io.listen(&.{ .ip = try std.Io.net.IpAddress.parseLiteral(loopback) }, null);
+    const client, const server = try pairing.pair(listener);
+    defer zev_io.closeNow(client);
+    zev_io.listenClose(listener);
+    var outcome: Outcome(Io.RecvError!u32) = .{ .io = &zev_io };
+    var buffer: [16]u8 = undefined;
+    var completion: ZevIo.Completion = .{};
+    zev_io.recv(client, &buffer, &completion, @TypeOf(outcome), &outcome, @TypeOf(outcome).record);
+    try zev_io.setLingerRst(server);
+    zev_io.closeNow(server);
+    try zev_io.run();
+    try testing.expectError(error.Reset, outcome.value orelse return error.RecvNeverCompleted);
+    try testing.expectEqual(@as(u16, @backingInt(posix.E.CONNRESET)), outcome.errno);
+}
+
+test "zevio: canceling a stuck dial delivers Canceled and releases the op" {
+    // The §5 reap for a black-holed dial, from loopback parts: a raw
+    // listener with a zero backlog whose one queue slot a filler holds,
+    // so the victim's SYN is dropped and the dial pends until cancelled.
+    // Linux drops on a full accept queue where BSD answers RST.
+    if (comptime !on_io_uring) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var zev_io: ZevIo = undefined;
+    try initTestIo(&zev_io, arena_state.allocator());
+    defer zev_io.deinit();
+    const stuck = try rawListener(0);
+    defer closeRawFd(stuck);
+    const port = try ZevIo.boundPort(stuck);
+    const filler_rc = posix.system.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+    try testing.expectEqual(posix.E.SUCCESS, posix.errno(filler_rc));
+    const filler: posix.socket_t = @intCast(filler_rc);
+    defer closeRawFd(filler);
+    var filler_address = loopbackSockaddr(port);
+    try testing.expectEqual(posix.E.SUCCESS, posix.errno(posix.system.connect(filler, @ptrCast(&filler_address), @sizeOf(posix.sockaddr.in))));
+
+    var outcome: Outcome(Io.ConnectError!ZevIo.Socket) = .{ .io = &zev_io };
+    var connect_completion: ZevIo.Completion = .{};
+    zev_io.connect(&.{ .ip = loopbackPort(port) }, &connect_completion, @TypeOf(outcome), &outcome, @TypeOf(outcome).record);
+    var probe: Probe = .{};
+    zev_io.connectCancel(&connect_completion, &probe.cancel, Probe, &probe, Probe.onCancel);
+    try zev_io.run();
+    try testing.expectEqualStrings("x", probe.marks());
+    try testing.expectError(error.Canceled, outcome.value orelse return error.ConnectNeverCompleted);
+}
+
+test "zevio: the listener table reserves a slot for the admin listener" {
+    // The admin listener binds through the same `listen`, so a table sized
+    // to exactly the configured listeners failed every admin-enabled start
+    // with AddressUnavailable. One configured listener, no buffer group.
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var zev_io: ZevIo = undefined;
+    try initTestIoWith(&zev_io, arena_state.allocator(), .{ .listeners = 1, .buffer_count = 0, .buffer_bytes = 1 });
+    defer zev_io.deinit();
+    const address = try std.Io.net.IpAddress.parseLiteral(loopback);
+    const configured = try zev_io.listen(&.{ .ip = address }, null);
+    defer zev_io.listenClose(configured);
+    const admin = try zev_io.listen(&.{ .ip = address }, null);
+    defer zev_io.listenClose(admin);
+    // And the reservation is exactly one — not open-ended.
+    try testing.expectError(error.AddressUnavailable, zev_io.listen(&.{ .ip = address }, null));
+}
+
+test "zevio: a datagram port already bound is AddressInUse, with no SO_REUSEPORT to share it" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var zev_io: ZevIo = undefined;
+    try initTestIo(&zev_io, arena_state.allocator());
+    defer zev_io.deinit();
+    const first = try zev_io.udpBind(try std.Io.net.IpAddress.parseLiteral(loopback));
+    defer zev_io.udpClose(first);
+    try testing.expectError(error.AddressInUse, zev_io.udpBind(zev_io.udpAddress(first)));
+}
+
+// --- Unix listeners (#303) ----------------------------------------------------
+//
+// A real path in a real filesystem, which no simulator can hold an opinion
+// about. zev never deletes a socket file, so everything here is the
+// adapter's own: the startup unlink of a stale socket, the refusal of a
+// path that is not one, the unlink at close, and the mode.
+
+fn pathExists(path: [*:0]const u8) bool {
+    return ZevIo.fileTypeAt(path) != null;
+}
+
+fn pathIsSocket(path: [*:0]const u8) bool {
+    return ZevIo.fileTypeAt(path) orelse false;
+}
+
+test "zevio unix: the socket file's lifecycle (#303)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var zev_io: ZevIo = undefined;
+    try initTestIoWith(&zev_io, arena_state.allocator(), .{ .listeners = 2 });
+    defer zev_io.deinit();
+    const path = "/tmp/zoxy-zev-listener.sock";
+    _ = posix.system.unlink(path);
+    defer _ = posix.system.unlink(path);
+
+    // 1. A clean bind creates the file, and closing takes it away.
+    {
+        const listener = try zev_io.listen(&.{ .unix = path }, null);
+        try testing.expect(pathIsSocket(path));
+        zev_io.listenClose(listener);
+        try testing.expect(!pathExists(path));
+    }
+    // 2. A file left behind by a killed process does not wedge the next
+    //    start: without the startup unlink this is EADDRINUSE forever.
+    {
+        const abandoned = try zev_io.listen(&.{ .unix = path }, null);
+        defer zev_io.listenClose(abandoned);
+        try testing.expect(pathIsSocket(path));
+        var second: ZevIo = undefined;
+        var second_arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer second_arena.deinit();
+        try initTestIoWith(&second, second_arena.allocator(), .{ .listeners = 2 });
+        defer second.deinit();
+        const listener = try second.listen(&.{ .unix = path }, null);
+        try testing.expect(pathIsSocket(path));
+        second.listenClose(listener);
+    }
+    // 3. A path that names something that is not a socket is refused,
+    //    not cleared: a typo in `bind` must not be a delete.
+    {
+        _ = posix.system.unlink(path);
+        const fd = posix.system.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true }, @as(posix.mode_t, 0o600));
+        try testing.expectEqual(posix.E.SUCCESS, posix.errno(fd));
+        _ = posix.system.close(@intCast(fd));
+        try testing.expectError(error.PathNotSocket, zev_io.listen(&.{ .unix = path }, null));
+        try testing.expect(pathExists(path));
+    }
+}
+
+test "zevio unix: a mode lands on the file (#303)" {
+    // Asserted against the filesystem, which is what a connecting process
+    // is judged by, rather than against the config.
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var zev_io: ZevIo = undefined;
+    try initTestIoWith(&zev_io, arena_state.allocator(), .{ .listeners = 1 });
+    defer zev_io.deinit();
+    const path = "/tmp/zoxy-zev-listener-mode.sock";
+    _ = posix.system.unlink(path);
+    defer _ = posix.system.unlink(path);
+    const listener = try zev_io.listen(&.{ .unix = path }, .{ .bits = 0o660 });
+    defer zev_io.listenClose(listener);
+    try testing.expectEqual(@as(u16, 0o660), permissionBitsOf(path));
+}
+
+fn permissionBitsOf(path: [*:0]const u8) u16 {
+    if (comptime builtin.os.tag == .linux) {
+        var info: std.os.linux.Statx = undefined;
+        const rc = std.os.linux.statx(posix.AT.FDCWD, path, 0, .{ .MODE = true }, &info);
+        assert(@as(isize, @bitCast(rc)) >= 0);
+        return @intCast(info.mode & 0o777);
+    }
+    var info: posix.Stat = undefined;
+    const rc = posix.system.fstatat(posix.AT.FDCWD, path, &info, 0);
+    assert(posix.errno(rc) == .SUCCESS);
+    return @intCast(info.mode & 0o777);
+}
+
+test "zevio unix: a byte stream crosses a socket path both ways (#303)" {
+    // An AF_UNIX dial is a real `sockaddr_un` reaching a real kernel; above
+    // the connect a unix stream is indistinguishable from a TCP one.
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var zev_io: ZevIo = undefined;
+    try initTestIo(&zev_io, arena_state.allocator());
+    defer zev_io.deinit();
+    const path = "/tmp/zoxy-zev-unix-echo.sock";
+    _ = posix.system.unlink(path);
+    defer _ = posix.system.unlink(path);
+    const listener = try zev_io.listen(&.{ .unix = path }, null);
+    defer zev_io.listenClose(listener);
+    var accepted: Outcome(Io.AcceptError!ZevIo.Socket) = .{ .io = &zev_io };
+    var dialed: Outcome(Io.ConnectError!ZevIo.Socket) = .{ .io = &zev_io };
+    var accept_completion: ZevIo.Completion = .{};
+    var connect_completion: ZevIo.Completion = .{};
+    zev_io.accept(listener, &accept_completion, @TypeOf(accepted), &accepted, @TypeOf(accepted).record);
+    zev_io.connect(&.{ .unix = path }, &connect_completion, @TypeOf(dialed), &dialed, @TypeOf(dialed).record);
+    try zev_io.run();
+    const client = try (dialed.value orelse return error.ConnectNeverCompleted);
+    defer zev_io.closeNow(client);
+    const server = try (accepted.value orelse return error.AcceptNeverCompleted);
+    defer zev_io.closeNow(server);
+    try testing.expect(client != server);
+
+    var echoed: [contract.echo_token.len]u8 = undefined;
+    try transfer(&zev_io, client, server, contract.echo_token, &echoed);
+    var returned: [contract.echo_token.len]u8 = undefined;
+    try transfer(&zev_io, server, client, &echoed, &returned);
+    try testing.expectEqualStrings(contract.echo_token, &returned);
+}
+
+/// One send from `from` and the receive at `to` that takes it, through the
+/// seam, in one run: the token is short enough to cross in one segment.
+fn transfer(zev_io: *ZevIo, from: ZevIo.Socket, to: ZevIo.Socket, bytes: []const u8, into: []u8) !void {
+    assert(bytes.len == into.len);
+    var sent: Outcome(Io.SendError!u32) = .{ .io = zev_io };
+    var received: Outcome(Io.RecvError!u32) = .{ .io = zev_io };
+    var send_completion: ZevIo.Completion = .{};
+    var recv_completion: ZevIo.Completion = .{};
+    zev_io.send(from, bytes, &send_completion, @TypeOf(sent), &sent, @TypeOf(sent).record);
+    zev_io.recv(to, into, &recv_completion, @TypeOf(received), &received, @TypeOf(received).record);
+    try zev_io.run();
+    try testing.expectEqual(@as(u32, @intCast(bytes.len)), try (sent.value orelse return error.SendNeverCompleted));
+    try testing.expectEqual(@as(u32, @intCast(bytes.len)), try (received.value orelse return error.RecvNeverCompleted));
 }
