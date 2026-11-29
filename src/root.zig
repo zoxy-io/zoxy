@@ -275,7 +275,6 @@ test {
     _ = @import("testing/bed.zig");
     _ = @import("net/pump_transform_test.zig");
     _ = @import("io/contract_test.zig");
-    _ = @import("io/sim_io_test.zig");
     _ = @import("server_test.zig");
     _ = @import("http_proxy_test.zig");
     _ = @import("admin_test.zig");

@@ -33,7 +33,8 @@ const key_stream_salt: u64 = 0x7a746c736b657900;
 pub const PathKind = enum(u8) { socket, file };
 
 /// The seam's op kinds, as the census counts their deliveries and a strand
-/// names what it takes (#509, X3): what SimIo counted, so the census reads
+/// names what it takes (#509, X3): what the retired SimIo counted, so the
+/// census reads
 /// the same.
 pub const OpKind = enum(u8) {
     /// No op: the census's index zero, never delivered nor stranded.

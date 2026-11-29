@@ -1,10 +1,10 @@
-//! The contract suite over `ZevIo` (§9): the generic scenarios `SimIo`
-//! also runs, on the production backend and again over zev's simulator
-//! (#509), what this backend
-//! synthesizes rather than inherits from zev (timer cancels on both sides
-//! of the race, the posted close callback, listener closes cancelling an
-//! armed accept, the access log across a reopen, the signal wait's
-//! re-arm), and the seam-translation arms only a real kernel can pin.
+//! The contract suite over `ZevIo` (§9): the generic scenarios of
+//! `contract_test.zig`, on the production backend and again over zev's
+//! simulator (#509); what the adapter synthesizes rather than inherits
+//! from zev (timer cancels on both sides of the race, the posted close
+//! callback, listener closes cancelling an armed accept, the access log
+//! across a reopen, the signal wait's re-arm); the simulated process and
+//! seam (X2, X3); and the seam-translation arms only a real kernel pins.
 
 const builtin = @import("builtin");
 const std = @import("std");
@@ -340,8 +340,8 @@ test "zevio: the signal wait re-arms after every wake" {
 
 // --- Seam translation on a real kernel ---------------------------------------
 //
-// The arms `SimIo` cannot reach, because it is a different backend and
-// never runs ZevIo's errno mapping (issue #106, kind D): every named arm
+// The arms zev's simulator cannot reach, because it never produces the
+// kernel's own errnos for them (issue #106, kind D): every named arm
 // is either pinned below on a real socket or has a written verdict here,
 // decided per arm, never by omission. The io_uring-only ones skip off
 // Linux by authority: the arm under test is the production ring's.
@@ -950,8 +950,11 @@ fn runSimScenarios(seed: u64, faults: zev.Simulator.Faults) !void {
         try initSimTestIo(&sim_io, arena_state.allocator(), seed, faults);
         defer sim_io.deinit();
         try runSimScenario(name, &sim_io);
-        // Every stream socket the scenario opened is closed again.
-        try testing.expectEqual(@as(u32, 0), sim_io.loop.backend.openSockets());
+        // Every stream and datagram socket the scenario opened is closed
+        // again, and every provided buffer it took is back.
+        try testing.expect(sim_io.socketsReleased());
+        try testing.expect(sim_io.udpReleased());
+        try testing.expect(sim_io.groupReleased());
     }
 }
 

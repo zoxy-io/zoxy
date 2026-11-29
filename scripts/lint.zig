@@ -77,7 +77,7 @@ const boundaries = [_]Boundary{
 /// (true)` states no bound of its own, so it must carry one where a
 /// reviewer can see it. Two shapes count.
 ///
-/// An asserted counter — what `SimIo.stop` and
+/// An asserted counter — what `ZevIo.deinit`'s drain and
 /// `zev_contract_test.initTestIoWith` already use:
 ///
 ///     while (true) : (passes += 1) {
@@ -448,7 +448,7 @@ test "lintUnboundedLoops: a bare while (true) is a violation" {
 }
 
 test "lintUnboundedLoops: an asserted counter bound satisfies the rule" {
-    // The `SimIo.stop` shape: counter in the continue expression, bound
+    // The asserted-counter shape: counter in the continue expression, bound
     // asserted at the top of the body.
     const source =
         \\fn flush() void {

@@ -6532,8 +6532,8 @@ pub fn Server(comptime runtime: Runtime) type {
             // only where `reconcile` happens to run. A site that increments
             // the total on its own leaves the two unequal, and the next
             // witness call trips here — which is how the third `setNodelay`
-            // site was found still doing exactly that, on a path SimIo
-            // cannot fail and so 64 sim seeds could never reach.
+            // site was found still doing exactly that, on a path the old
+            // simulator could not fail and so 64 sim seeds never reached.
             assert(server.counters.kernelPressureTotal() ==
                 server.counters.get("kernel_pressure_errors"));
             assert(server.counters.kernelPressureCauseTotal() ==

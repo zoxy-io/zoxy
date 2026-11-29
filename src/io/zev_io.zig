@@ -229,7 +229,8 @@ pub fn ZevIoOver(comptime Backend: type) type {
 
         /// How zoxy's tests and its harness build the simulated seam (#509,
         /// X4): the simulator's tables as wide as any of them needs, as
-        /// SimIo's were, so a scenario names only its seed and its faults.
+        /// the retired SimIo's were, so a scenario names only its seed and
+        /// its faults.
         pub const SimOptions = struct {
             seed: u64,
             faults: zev.Simulator.Faults = zev.Simulator.Faults.none,
@@ -251,7 +252,8 @@ pub fn ZevIoOver(comptime Backend: type) type {
             log_write_stall_ns: u64 = 0,
         };
 
-        /// SimIo's widths: stream sockets, and the datagram sockets QUIC,
+        /// The retired SimIo's widths: stream sockets, and the datagram
+        /// sockets QUIC,
         /// DNS and their peers bind, each with a queue of datagrams.
         pub const sim_sockets_max: u16 = 1024;
         pub const sim_udp_sockets_max: u8 = 64;
@@ -386,6 +388,13 @@ pub fn ZevIoOver(comptime Backend: type) type {
             return io.loop.backend.openSockets() == 0;
         }
 
+        /// Every provided buffer a scenario took is back in the group.
+        pub fn groupReleased(io: *const ZevIo) bool {
+            comptime assert(simulated);
+            assert(io.loop.backend.buffer_free_len <= io.loop.bufferCount());
+            return io.loop.backend.buffer_free_len == io.loop.bufferCount();
+        }
+
         /// Every datagram socket a scenario bound is closed again.
         pub fn udpReleased(io: *const ZevIo) bool {
             comptime assert(simulated);
@@ -403,7 +412,8 @@ pub fn ZevIoOver(comptime Backend: type) type {
         /// delivered, as a loop that has stopped delivering leaves them.
         /// Timers are the seam's own, the twin's alarm and signals spared:
         /// a stranded one is left idle in zev, so it could be armed again,
-        /// which SimIo's could not, but its callback never comes to do so.
+        /// which the retired SimIo's could not, but its callback never comes
+        /// to do so.
         /// The rest are zev's simulator's to take. A cancel's or a close's
         /// callback is a post, out of reach once queued: only `strandNext`
         /// takes one, and naming one here is a mistake. Returns how many.

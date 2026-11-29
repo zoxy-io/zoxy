@@ -255,7 +255,7 @@ const uncovered = [_]Uncovered{
         .name = "upstream_tls_failed",
         .why = .must_stay_zero,
         // A rate, measured again on zev's simulator (#509): 27 in seeds
-        // 1..65536, three in the gate's range, where SimIo's schedule gave
+        // 1..65536, three in the gate's range, where the old SimIo's schedule gave
         // two in 65536. zev resets and pressures a transfer at its odds,
         // the handshake's among them, where SimIo picked one socket a
         // batch. One per 800 is three times the observed rate, so the
@@ -314,7 +314,7 @@ const uncovered = [_]Uncovered{
         // that hung up mid-handshake never became a session.
         //
         // On zev's simulator (#509) the same causes run at 196 in seeds
-        // 1..65536, one per 334, where SimIo's ran at one per 1,700: zev
+        // 1..65536, one per 334, where the old SimIo's ran at one per 1,700: zev
         // resets and pressures every transfer at its odds, a client's
         // handshake sends among them, and delays every completion, so
         // more scenarios meet the 2 s cap with a handshake in the air.
@@ -593,7 +593,7 @@ const bodiless_kinds = l7.canon.bodiless_answers.len;
 /// is witnessed — but nothing gated the sweep's *reach*, so a rung could
 /// quietly become unreachable and the gate would stay green describing a
 /// path no scenario walks. `kernel_pressure_set_option` was the standing
-/// example: `SimIo` grew an injector precisely because "64 seeds stayed
+/// example: the old SimIo grew an injector precisely because "64 seeds stayed
 /// green because nothing could make the call fail", and then no seed
 /// called the injector for as long as it existed. The census is what
 /// said so out loud; the harness now draws that fault, and the entry

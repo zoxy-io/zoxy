@@ -1,19 +1,18 @@
-//! The two-backend contract suite (§9): one generic set of scenarios runs
-//! byte-identically against `SimIo` (virtual sockets, adversarial
-//! scheduling) and `ZevIo` (real loopback through zev's io_uring), the
-//! latter from `zev_contract_test.zig`. A sim that is kinder than the
-//! kernel proves nothing — this file is what keeps the two backends
-//! semantically aligned.
+//! The contract suite (§9): one generic set of scenarios, which
+//! `zev_contract_test.zig` runs on `ZevIo` over a real backend (loopback
+//! through zev's io_uring, kqueue on macOS) and over zev's simulator
+//! (virtual sockets, adversarial scheduling) alike. A sim that is kinder
+//! than the kernel proves nothing — this file is what keeps the two
+//! semantically aligned. SimIo, which ran them once, is gone (#509).
 //!
 //! Seam-translation coverage (issue #106, kind D) lives beside the
-//! production backend, in `zev_contract_test.zig`: `SimIo` never runs its
-//! errno mapping, so every named arm is pinned there on a real socket or
-//! has a written verdict, decided per arm, never by omission.
+//! production backend, in `zev_contract_test.zig`: every named arm of the
+//! errno mapping is pinned there on a real socket or has a written
+//! verdict, decided per arm, never by omission.
 
 const std = @import("std");
 
 const Io = @import("io.zig");
-const SimIo = @import("SimIo.zig");
 
 const assert = std.debug.assert;
 
@@ -198,32 +197,12 @@ pub fn EchoScenario(comptime IoType: type) type {
     };
 }
 
-test "contract: echo on SimIo under the adversary" {
-    var seed: u64 = 1;
-    while (seed <= 20) : (seed += 1) {
-        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-        defer arena_state.deinit();
-
-        var sim_io: SimIo = undefined;
-        try sim_io.init(arena_state.allocator(), .{
-            .seed = seed,
-            .adversary = .{ .partial_io = true, .connect_delay_ns_max = 5_000_000 },
-        });
-
-        var scenario: EchoScenario(SimIo) = .{ .io = &sim_io };
-        try scenario.start(try std.Io.net.IpAddress.parseLiteral("127.0.0.1:0"));
-        try sim_io.run();
-        try scenario.verify();
-        try std.testing.expect(sim_io.sockets.isFullyReleased());
-    }
-}
-
 /// The provided-buffer group contract, one story over any backend: a
 /// group-recv binds a buffer only when data arrives; a mid-message
 /// continuation is a classic recv into the bound buffer; exhaustion is
 /// `NoBuffers` delivered as a completion; a returned buffer is selectable
-/// again; and EOF consumes nothing. Driven under the SimIo adversary
-/// (splits every delivery) and over ZevIo's real loopback alike.
+/// again; and EOF consumes nothing. Driven under the simulator's adversary
+/// (splitting deliveries) and over ZevIo's real loopback alike.
 pub fn GroupContract(comptime IoType: type) type {
     Io.assertIoInterface(IoType);
     return struct {
@@ -327,7 +306,7 @@ pub fn GroupContract(comptime IoType: type) type {
 }
 
 /// The story needs a group of exactly two 512-byte buffers — what the
-/// ZevIo test harness registers, and what the SimIo variant passes.
+/// ZevIo test harness registers, over either backend.
 pub fn runGroupContract(comptime IoType: type, io: *IoType) !void {
     const Contract = GroupContract(IoType);
     var c: Contract = .{ .io = io };
@@ -378,25 +357,6 @@ pub fn runGroupContract(comptime IoType: type, io: *IoType) !void {
     io.listenClose(listener);
 }
 
-test "contract: the provided-buffer group on SimIo under the adversary" {
-    var seed: u64 = 1;
-    while (seed <= 10) : (seed += 1) {
-        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-        defer arena_state.deinit();
-
-        var sim_io: SimIo = undefined;
-        try sim_io.init(arena_state.allocator(), .{
-            .seed = seed,
-            .adversary = .{ .partial_io = true, .connect_delay_ns_max = 5_000_000 },
-            .buffer_group_count = 2,
-            .buffer_group_bytes = 512,
-        });
-        try runGroupContract(SimIo, &sim_io);
-        try std.testing.expect(sim_io.sockets.isFullyReleased());
-        try std.testing.expectEqual(@as(u32, 0), sim_io.group_in_use);
-    }
-}
-
 /// How many draws the fill contract takes. Every byte position must be
 /// written by at least one of them; a backend that left a position alone
 /// would have to draw the sentinel there `random_draws` times running,
@@ -441,330 +401,6 @@ pub fn runRandomContract(comptime IoType: type, io: *IoType) !void {
     );
 }
 
-test "contract: fillRandom on SimIo" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-
-    var sim_io: SimIo = undefined;
-    try sim_io.init(arena_state.allocator(), .{ .seed = 7 });
-    try runRandomContract(SimIo, &sim_io);
-}
-
-// `abort` is the one seam decl this file cannot run on both backends,
-// and the asymmetry is the point rather than a gap: ZevIo's *is* a
-// process exit, so calling it would take the test runner with it. What
-// holds it to the contract is the compile-time `required_decls` check
-// (`assertIoInterface`) plus `Server.onDrainStuck`'s single caller,
-// which is gated on SimIo in `admin_test.zig` (the stuck-drain test).
-// Recorded here with the other per-arm verdicts above, so it is decided
-// rather than omitted.
-test "simio: abort records the code and stops the loop" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-
-    var sim_io: SimIo = undefined;
-    try sim_io.init(arena_state.allocator(), .{ .seed = 11 });
-    try std.testing.expectEqual(@as(?u8, null), sim_io.abortedWith());
-
-    sim_io.abort(4);
-    try std.testing.expectEqual(@as(?u8, 4), sim_io.abortedWith());
-    // Stopped, so `run` returns rather than draining what is left: a
-    // process that has given up does not take another tick.
-    try sim_io.run();
-    try std.testing.expectEqual(@as(?u8, 4), sim_io.abortedWith());
-}
-
-const DroppedAccept = struct {
-    io: *SimIo,
-    completion: SimIo.Completion = .{},
-    outcome: ?(Io.AcceptError!SimIo.Socket) = null,
-
-    fn onAccept(self: *DroppedAccept, result: Io.AcceptError!SimIo.Socket) void {
-        assert(self.outcome == null);
-        self.outcome = result;
-    }
-};
-
-// #206's whole point, in the shape #203 took: an accept the backend
-// took and then never delivered, so the op stays armed for the rest of
-// the process's life and whatever is waiting on it waits forever.
-test "simio: a dropped accept is never delivered, where a live one is" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-
-    // The control first: closing a listener completes its armed accept
-    // with Canceled, which is what every backend the seam supports does
-    // and what the rest of this simulator has always modelled.
-    var live_io: SimIo = undefined;
-    try live_io.init(arena_state.allocator(), .{ .seed = 3 });
-    var live: DroppedAccept = .{ .io = &live_io };
-    const live_listener = try live_io.listen(&.{ .ip = try std.Io.net.IpAddress.parseLiteral("127.0.0.1:9301") }, null);
-    live_io.accept(live_listener, &live.completion, DroppedAccept, &live, DroppedAccept.onAccept);
-    live_io.listenClose(live_listener);
-    try live_io.run();
-    try std.testing.expectError(error.Canceled, live.outcome.?);
-
-    // Now the same sequence with the accept dropped. The close still
-    // happens; the completion never comes. `run` has nothing left that
-    // can become ready and nothing that ever will, which is a deadlock —
-    // and a deadlock is exactly what a hung process looks like from
-    // inside, so this is the outcome the gate wants to see.
-    var stuck_io: SimIo = undefined;
-    try stuck_io.init(arena_state.allocator(), .{
-        .seed = 3,
-        // The hang is the assertion, so its forensics are noise here.
-        .dump_on_deadlock = false,
-    });
-    var stuck: DroppedAccept = .{ .io = &stuck_io };
-    const stuck_listener = try stuck_io.listen(&.{ .ip = try std.Io.net.IpAddress.parseLiteral("127.0.0.1:9301") }, null);
-    stuck_io.accept(
-        stuck_listener,
-        &stuck.completion,
-        DroppedAccept,
-        &stuck,
-        DroppedAccept.onAccept,
-    );
-    // What the sweep picks a kind to strand from (`sim/Harness.zig`):
-    // armed now, and *not* armed once taken, so a later pick cannot spend
-    // itself on ops that are already stranded.
-    try std.testing.expect(stuck_io.hasPendingOp(.accept));
-    try std.testing.expect(!stuck_io.hasPendingOp(.recv));
-    try std.testing.expectEqual(@as(u32, 1), stuck_io.dropPendingOps(.accept));
-    try std.testing.expect(!stuck_io.hasPendingOp(.accept));
-    stuck_io.listenClose(stuck_listener);
-    try std.testing.expectError(error.Deadlock, stuck_io.run());
-    try std.testing.expect(stuck.outcome == null);
-
-    // And dropping what is not armed is a no-op that says so, so a
-    // scenario can tell "I dropped it" from "there was nothing to drop".
-    try std.testing.expectEqual(@as(u32, 0), stuck_io.dropPendingOps(.recv));
-}
-
-const StrandedTimer = struct {
-    io: *SimIo,
-    completion: SimIo.Completion = .{},
-    fired: bool = false,
-
-    fn onTimer(self: *StrandedTimer, result: Io.TimerError!void) void {
-        result catch return;
-        self.fired = true;
-    }
-};
-
-// #206, and now #226's other half: what a stranded timer costs a process
-// with no watchdog under it.
-//
-// `Server.onDrainStuck` is a timer. A backend that strands timers strands
-// that one too, so nothing is left to notice and the run ends in the
-// simulator's deadlock — a hung process, from outside — rather than in a
-// diagnostic. This is the *unwatched* case, kept because it is the
-// baseline the watchdog is measured against; the test below arms one and
-// gets an answer instead.
-test "simio: a stranded timer has nothing left to report it" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-
-    var sim_io: SimIo = undefined;
-    try sim_io.init(arena_state.allocator(), .{
-        .seed = 17,
-        // The deadlock is the assertion; its forensics are noise here.
-        .dump_on_deadlock = false,
-    });
-
-    var watchdog: StrandedTimer = .{ .io = &sim_io };
-    sim_io.timerStart(
-        &watchdog.completion,
-        std.time.ns_per_s,
-        StrandedTimer,
-        &watchdog,
-        StrandedTimer.onTimer,
-    );
-    try std.testing.expectEqual(@as(u32, 1), sim_io.dropPendingOps(.timer));
-
-    try std.testing.expectError(error.Deadlock, sim_io.run());
-    // Stated as an assertion rather than left implicit: the watchdog
-    // never ran, so whatever it was watching went unreported.
-    try std.testing.expect(!watchdog.fired);
-    try std.testing.expectEqual(@as(?u8, null), sim_io.abortedWith());
-}
-
-const LatchedCancel = struct {
-    timer: SimIo.Completion = .{},
-    cancel: SimIo.Completion = .{},
-    timer_delivered: bool = false,
-    cancel_delivered: bool = false,
-
-    fn onTimer(self: *LatchedCancel, result: Io.TimerError!void) void {
-        result catch {};
-        self.timer_delivered = true;
-    }
-
-    fn onCancel(self: *LatchedCancel) void {
-        self.cancel_delivered = true;
-    }
-};
-
-// #206's second strand, pinned: `armDropNext` waits for an op that is in
-// no table yet — the cancel a teardown arms once the drain is already
-// under way — where `dropPendingOps` can only take what is armed now.
-//
-// The end state is what makes it the #203 shape. The cancel never lands,
-// so the caller's armed set never empties and its slot is never released;
-// the timer it was cancelling completes on its own schedule, so nothing
-// about the run *looks* stuck from the inside. Only a backstop that
-// notices the drain never finished can report it.
-test "simio: a latched cancel is stranded when it is finally submitted" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-
-    var sim_io: SimIo = undefined;
-    try sim_io.init(arena_state.allocator(), .{
-        .seed = 23,
-        // The deadlock is the assertion; its forensics are noise here.
-        .dump_on_deadlock = false,
-    });
-
-    var state: LatchedCancel = .{};
-    sim_io.timerStart(
-        &state.timer,
-        std.time.ns_per_ms,
-        LatchedCancel,
-        &state,
-        LatchedCancel.onTimer,
-    );
-    // Armed while the only pending op is one the latch is not waiting for:
-    // nothing is taken until the cancel below is submitted.
-    sim_io.armDropNext(&[_]SimIo.OpKind{ .timer_cancel, .connect_cancel });
-    try std.testing.expectEqual(@as(?SimIo.OpKind, null), sim_io.droppedNextOp());
-
-    sim_io.timerCancel(&state.timer, &state.cancel, LatchedCancel, &state, LatchedCancel.onCancel);
-    try std.testing.expectEqual(@as(?SimIo.OpKind, .timer_cancel), sim_io.droppedNextOp());
-
-    try std.testing.expectError(error.Deadlock, sim_io.run());
-    // The cancel never delivered, so whoever armed it still counts it as
-    // in flight — and the timer it named ran to completion instead of
-    // being cancelled, which is why nothing else looks wrong.
-    try std.testing.expect(!state.cancel_delivered);
-    try std.testing.expect(state.timer_delivered);
-}
-
-// #226: the same stranded timer, with the watchdog armed.
-//
-// `alarmStart` is not an op. Production arms `alarm(2)` and the kernel
-// raises SIGALRM whatever the process is doing; here the run loop compares
-// the virtual clock against a deadline no completion carries. Either way
-// the property is the one the timers cannot have: it happens even when
-// nothing else can.
-//
-// So the run that deadlocked above ends in a give-up carrying the code it
-// was armed with. That is the whole of #226 in two assertions — and the
-// sweep pays for it in `sim/Harness.zig`, where `.timer` went back into
-// the strand draw and two seeds per 4096 that used to fail with
-// `error.Deadlock` now report instead.
-test "simio: an armed watchdog answers where a stranded timer cannot" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-
-    var sim_io: SimIo = undefined;
-    try sim_io.init(arena_state.allocator(), .{ .seed = 17 });
-
-    var watchdog: StrandedTimer = .{ .io = &sim_io };
-    sim_io.timerStart(
-        &watchdog.completion,
-        std.time.ns_per_s,
-        StrandedTimer,
-        &watchdog,
-        StrandedTimer.onTimer,
-    );
-    try std.testing.expectEqual(@as(u32, 1), sim_io.dropPendingOps(.timer));
-    // Past the stranded timer's own deadline, so what fires is the alarm
-    // and not some artefact of the clock stopping short of it.
-    sim_io.alarmStart(2 * std.time.ns_per_s, 5, .drain_stalled);
-
-    try sim_io.run();
-    try std.testing.expect(sim_io.alarmFired());
-    try std.testing.expectEqual(@as(?u8, 5), sim_io.abortedWith());
-    // The timer it was watching still never delivered: the watchdog
-    // reports the silence, it does not break it.
-    try std.testing.expect(!watchdog.fired);
-}
-
-// #202: some bounds are measured in hours against scenarios that run for
-// a virtual second. ZevIo has no counterpart and needs none — this is
-// scenario control like `injectLogWriteError`, not a seam decl.
-test "simio: a wall-clock step leaves the monotonic clock alone" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-
-    var sim_io: SimIo = undefined;
-    try sim_io.init(arena_state.allocator(), .{ .seed = 13 });
-    const mono_before = sim_io.nowNs();
-    const wall_before = sim_io.nowWallNs();
-
-    const step_ns: u64 = 6 * 60 * 60 * std.time.ns_per_s;
-    sim_io.advanceWallClock(step_ns);
-
-    // The asymmetry is the point: moving the monotonic clock instead
-    // would fire every armed deadline at once, which is a different
-    // scenario and not a useful one.
-    try std.testing.expectEqual(mono_before, sim_io.nowNs());
-    try std.testing.expectEqual(wall_before + step_ns, sim_io.nowWallNs());
-
-    // Steps accumulate rather than replace, so a scenario can cross a
-    // bound twice.
-    sim_io.advanceWallClock(step_ns);
-    try std.testing.expectEqual(wall_before + 2 * step_ns, sim_io.nowWallNs());
-    try std.testing.expectEqual(mono_before, sim_io.nowNs());
-}
-
-test "simio: one seed replays one key stream, and a different seed does not" {
-    // The §9 property TLS rides on: a seeded run's handshake is byte-exact,
-    // which is only true if the key material replays with everything else.
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    var first: SimIo = undefined;
-    var again: SimIo = undefined;
-    var other: SimIo = undefined;
-    try first.init(arena, .{ .seed = 42 });
-    try again.init(arena, .{ .seed = 42 });
-    try other.init(arena, .{ .seed = 43 });
-
-    var first_bytes: [64]u8 = undefined;
-    var again_bytes: [64]u8 = undefined;
-    var other_bytes: [64]u8 = undefined;
-    first.fillRandom(&first_bytes);
-    again.fillRandom(&again_bytes);
-    other.fillRandom(&other_bytes);
-
-    try std.testing.expectEqualSlices(u8, &first_bytes, &again_bytes);
-    try std.testing.expect(!std.mem.eql(u8, &first_bytes, &other_bytes));
-}
-
-test "simio: drawing key material does not move the adversary's stream" {
-    // Why `key_prng` is its own stream: if TLS drew from `prng`, adding one
-    // handshake would re-roll every later scheduling decision in the
-    // scenario — silently re-rolling the sweep's non-TLS coverage while the
-    // sweep still reported green.
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    var undrawn: SimIo = undefined;
-    var drawn: SimIo = undefined;
-    try undrawn.init(arena, .{ .seed = 11 });
-    try drawn.init(arena, .{ .seed = 11 });
-
-    var key_bytes: [32]u8 = undefined;
-    drawn.fillRandom(&key_bytes);
-
-    try std.testing.expectEqual(
-        undrawn.prng.random().int(u64),
-        drawn.prng.random().int(u64),
-    );
-}
-
 /// The §4 contract a head-read verdict rests on (#247): a read-half
 /// shutdown forces an armed recv to completion **and leaves the socket
 /// writable**.
@@ -778,8 +414,8 @@ test "simio: drawing key material does not move the adversary's stream" {
 /// on both backends agreeing about it.
 ///
 /// Asked of the kernel rather than reasoned about: on io_uring the armed
-/// recv completes `EndOfStream`, which is the shape `SimIo` already
-/// modelled for a FIN.
+/// recv completes `EndOfStream`, which is the shape zev's simulator
+/// models for a FIN.
 pub fn runReadShutdownContract(comptime IoType: type, io: *IoType) !void {
     const Contract = GroupContract(IoType);
     var c: Contract = .{ .io = io };
@@ -820,15 +456,6 @@ pub fn runReadShutdownContract(comptime IoType: type, io: *IoType) !void {
     const sent = try (send_outcome orelse return error.SendNeverCompleted);
     try std.testing.expect(sent >= 1);
     try std.testing.expect(sent <= payload.len);
-}
-
-test "contract: a read-half shutdown forces an armed recv on SimIo" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-
-    var sim_io: SimIo = undefined;
-    try sim_io.init(arena_state.allocator(), .{ .seed = 247 });
-    try runReadShutdownContract(SimIo, &sim_io);
 }
 
 /// The datagram contract (#449), one story over any backend: a client
@@ -984,21 +611,6 @@ pub fn DatagramScenario(comptime IoType: type) type {
     };
 }
 
-test "contract: datagram echo on SimIo" {
-    var seed: u64 = 1;
-    while (seed <= 20) : (seed += 1) {
-        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-        defer arena_state.deinit();
-        var sim_io: SimIo = undefined;
-        try sim_io.init(arena_state.allocator(), .{ .seed = seed });
-        var scenario: DatagramScenario(SimIo) = .{ .io = &sim_io };
-        try scenario.start(try std.Io.net.IpAddress.parseLiteral("127.0.0.1:0"));
-        try sim_io.run();
-        try scenario.verify();
-        try std.testing.expect(sim_io.udpFullyReleased());
-    }
-}
-
 /// One segmented send (UDP GSO) of three datagrams, two of `segment`
 /// octets and a shorter last one: the receiver must see three datagrams,
 /// in order, each its own slice of what was sent.
@@ -1077,101 +689,6 @@ pub fn SegmentScenario(comptime IoType: type) type {
             try std.testing.expect(scenario.closed);
         }
     };
-}
-
-test "contract: a segmented send arrives as its datagrams on SimIo" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    var sim_io: SimIo = undefined;
-    try sim_io.init(arena_state.allocator(), .{ .seed = 7 });
-    var scenario: SegmentScenario(SimIo) = .{ .io = &sim_io };
-    try std.testing.expect(try scenario.start(try std.Io.net.IpAddress.parseLiteral("127.0.0.1:0")));
-    try sim_io.run();
-    try scenario.verify();
-    try std.testing.expect(sim_io.udpFullyReleased());
-}
-
-/// One datagram sent through the simulated network under a given
-/// adversary, and what reached the receiver: how many copies, and whether
-/// each arrived intact and from where.
-const DatagramFate = struct {
-    io: *SimIo,
-    receiver: SimIo.UdpSocket = undefined,
-    recv_completion: SimIo.DatagramCompletion = .{},
-    send_completion: SimIo.DatagramCompletion = .{},
-    timer_completion: SimIo.Completion = .{},
-    cancel_completion: SimIo.Completion = .{},
-    buffer: [64]u8 = undefined,
-    copies: u8 = 0,
-    intact: u8 = 0,
-    last_peer_port: u16 = 0,
-    done: bool = false,
-
-    const token = "fate-of-one-datagram";
-
-    fn onRecv(fate: *DatagramFate, result: Io.RecvFromError!Io.Datagram) void {
-        const datagram = result catch return;
-        fate.copies += 1;
-        if (std.mem.eql(u8, fate.buffer[0..datagram.len], token)) fate.intact += 1;
-        fate.last_peer_port = datagram.peer.getPort();
-        fate.io.recvFrom(fate.receiver, &fate.buffer, &fate.recv_completion, DatagramFate, fate, onRecv);
-    }
-
-    fn onSent(fate: *DatagramFate, result: Io.SendToError!u32) void {
-        assert(!fate.done);
-        _ = result catch unreachable;
-    }
-
-    fn onTimer(fate: *DatagramFate, result: Io.TimerError!void) void {
-        result catch unreachable;
-        fate.io.datagramCancel(&fate.recv_completion, &fate.cancel_completion, DatagramFate, fate, onCancel);
-    }
-
-    fn onCancel(fate: *DatagramFate) void {
-        fate.done = true;
-    }
-};
-
-fn sendOneDatagram(adversary: SimIo.Adversary, seed: u64) !DatagramFate {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    var sim_io: SimIo = undefined;
-    try sim_io.init(arena_state.allocator(), .{ .seed = seed, .adversary = adversary });
-    var fate: DatagramFate = .{ .io = &sim_io };
-    const any = try std.Io.net.IpAddress.parseLiteral("127.0.0.1:0");
-    fate.receiver = try sim_io.udpBind(any);
-    const sender = try sim_io.udpBind(any);
-    const to = sim_io.udpAddress(fate.receiver);
-    sim_io.recvFrom(fate.receiver, &fate.buffer, &fate.recv_completion, DatagramFate, &fate, DatagramFate.onRecv);
-    sim_io.sendTo(sender, DatagramFate.token, 0, &to, &fate.send_completion, DatagramFate, &fate, DatagramFate.onSent);
-    // Long past any delay the adversary may add: whatever was coming has
-    // landed by then, and the cancel ends the receive left armed.
-    sim_io.timerStart(&fate.timer_completion, 50 * std.time.ns_per_ms, DatagramFate, &fate, DatagramFate.onTimer);
-    try sim_io.run();
-    try std.testing.expect(fate.done);
-    sim_io.udpClose(sender);
-    sim_io.udpClose(fate.receiver);
-    try std.testing.expect(sim_io.udpFullyReleased());
-    var result = fate;
-    result.io = undefined;
-    return result;
-}
-
-test "simio: the datagram adversary drops, doubles, corrupts and rebinds" {
-    const clean = try sendOneDatagram(.{}, 7);
-    try std.testing.expectEqual(@as(u8, 1), clean.copies);
-    try std.testing.expectEqual(@as(u8, 1), clean.intact);
-    const dropped = try sendOneDatagram(.{ .udp_drop_percent = 100 }, 7);
-    try std.testing.expectEqual(@as(u8, 0), dropped.copies);
-    const doubled = try sendOneDatagram(.{ .udp_duplicate_percent = 100 }, 7);
-    try std.testing.expectEqual(@as(u8, 2), doubled.copies);
-    try std.testing.expectEqual(@as(u8, 2), doubled.intact);
-    const corrupted = try sendOneDatagram(.{ .udp_corrupt_percent = 100 }, 7);
-    try std.testing.expectEqual(@as(u8, 1), corrupted.copies);
-    try std.testing.expectEqual(@as(u8, 0), corrupted.intact);
-    const rebound = try sendOneDatagram(.{ .udp_rebind_percent = 100 }, 7);
-    try std.testing.expectEqual(@as(u8, 1), rebound.copies);
-    try std.testing.expect(rebound.last_peer_port != clean.last_peer_port);
 }
 
 // The generic scenarios on ZevIo, and the arms only a real kernel can pin.
