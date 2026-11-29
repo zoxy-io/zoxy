@@ -4961,7 +4961,9 @@ pub fn verify(harness: *Harness) !void {
     // The server is idle, so every dial or accept still owed is a harness
     // peer's: the server stops the loop the moment its drain ends, which
     // can be before the clients hear back from dials they made, or the
-    // origins from accepts. Those sockets exist, and no peer holds them.
+    // origins from accepts. Those sockets exist, and no peer holds them:
+    // a completion still queued, one a wind-down strand took with its
+    // socket, or a proxy's dial still waiting in an origin's backlog.
     assert(harness.server.listenersDone());
     _ = harness.io.abandonQueuedSockets();
     if (!harness.io.socketsReleased()) return error.SocketLeak;
