@@ -1,4 +1,4 @@
-//! Directed access-log scenarios over SimIo (§9). The sink is a state
+//! Directed access-log scenarios over zev's simulator (§9). The sink is a state
 //! machine with a rung of its own — two staging buffers, one in-flight
 //! write, and a drop when the buffers fill — and its rung is not one a
 //! simulator *scenario* can reach: filling even the smallest legal buffer
@@ -19,7 +19,7 @@ const constants = @import("constants.zig");
 const io_module = @import("io/io.zig");
 const router = @import("http/router.zig");
 const Server = @import("Server.zig").Server;
-const SimIo = @import("io/SimIo.zig");
+const SimIo = @import("io/simulated.zig").Io;
 
 const assert = std.debug.assert;
 const testing = std.testing;
@@ -64,7 +64,8 @@ const Harness = struct {
     }
 
     /// The reopen tests need the `file` arm — SIGHUP is a no-op on any
-    /// other sink. SimIo opens nothing, so the path is never touched.
+    /// other sink. The simulated sink is a virtual file: the path is never
+    /// touched.
     fn setUpWithSink(
         harness: *Harness,
         gpa: std.mem.Allocator,
@@ -78,9 +79,9 @@ const Harness = struct {
 
         // An http bed: ring on both sides of the seam, sized to the conn
         // slots below (Server.init asserts the two agree).
-        try harness.sim_io.init(arena, .{
+        try harness.sim_io.initSim(arena, .{
             .seed = 1,
-            .adversary = .{ .partial_io = false, .log_write_stall_ns = stall_ns },
+            .log_write_stall_ns = stall_ns,
             .buffer_group_count = 4,
         });
         harness.endpoints = .{originEndpoint()};
@@ -186,7 +187,7 @@ test "access log: a burst past the staging buffers drops, and says how much" {
 
     // What was accepted still reaches the sink once it drains, whole.
     try harness.drainSink();
-    const sink = harness.sim_io.sinkBytes();
+    const sink = harness.sim_io.simProcess().sinkBytes();
     try testing.expectEqual(harness.counter("access_log_lines"), lineCount(sink));
     try testing.expectEqual(@as(u8, '\n'), sink[sink.len - 1]);
     try testing.expect(harness.server.access_log.isQuiescent());
@@ -215,7 +216,7 @@ test "access log: lines reach the sink in order, across the buffer swap" {
 
     // `bytes_in` carries each record's index, so the sink must read back
     // as 0, 1, 2, … with nothing missing and nothing repeated.
-    var lines = std.mem.splitScalar(u8, harness.sim_io.sinkBytes(), '\n');
+    var lines = std.mem.splitScalar(u8, harness.sim_io.simProcess().sinkBytes(), '\n');
     var expected: u32 = 0;
     while (lines.next()) |line| {
         if (line.len == 0) continue;
@@ -232,7 +233,7 @@ test "access log: a failed sink write stops the log and is witnessed once" {
     try harness.setUp(testing.allocator, constants.access_log_buffer_bytes_min, 0);
     defer harness.tearDown();
 
-    harness.sim_io.injectLogWriteError();
+    harness.sim_io.simProcess().failNextSinkWrite(.io);
     harness.emit(0);
     try harness.drainSink();
 
@@ -240,7 +241,7 @@ test "access log: a failed sink write stops the log and is witnessed once" {
     try testing.expect(harness.server.access_log.broken);
     // The sink is quiet — a broken log must not hold the drain open.
     try testing.expect(harness.server.access_log.isQuiescent());
-    const written_before = harness.sim_io.sinkBytes().len;
+    const written_before = harness.sim_io.simProcess().sinkBytes().len;
 
     // Everything after is a drop, and nothing more is ever written: the
     // failure is a closed pipe, not a transient, so retrying would spend a
@@ -250,7 +251,7 @@ test "access log: a failed sink write stops the log and is witnessed once" {
     try harness.drainSink();
     try testing.expectEqual(@as(u64, 2), harness.counter("access_log_dropped"));
     try testing.expectEqual(@as(u64, 1), harness.counter("access_log_write_failed"));
-    try testing.expectEqual(written_before, harness.sim_io.sinkBytes().len);
+    try testing.expectEqual(written_before, harness.sim_io.simProcess().sinkBytes().len);
 }
 
 test "access log: a short write resumes rather than losing its tail" {
@@ -259,7 +260,7 @@ test "access log: a short write resumes rather than losing its tail" {
     var harness: Harness = undefined;
     try harness.setUp(testing.allocator, constants.access_log_buffer_bytes_min, 0);
     defer harness.tearDown();
-    harness.sim_io.adversary.partial_io = true;
+    harness.sim_io.simProcess().shortSinkWrites(1_000_000);
 
     harness.emit(0);
     harness.emit(1);
@@ -267,7 +268,7 @@ test "access log: a short write resumes rather than losing its tail" {
 
     try testing.expectEqual(@as(u64, 2), harness.counter("access_log_lines"));
     try testing.expectEqual(@as(u64, 0), harness.counter("access_log_dropped"));
-    const sink = harness.sim_io.sinkBytes();
+    const sink = harness.sim_io.simProcess().sinkBytes();
     try testing.expectEqual(@as(u64, 2), lineCount(sink));
     try testing.expectEqual(@as(u8, '\n'), sink[sink.len - 1]);
 }
@@ -284,7 +285,7 @@ test "access log: off reserves nothing, writes nothing, counts nothing" {
     harness.emit(0);
     try harness.drainSink();
 
-    try testing.expectEqual(@as(usize, 0), harness.sim_io.sinkBytes().len);
+    try testing.expectEqual(@as(usize, 0), harness.sim_io.simProcess().sinkBytes().len);
     try testing.expectEqual(@as(u64, 0), harness.counter("access_log_lines"));
     try testing.expectEqual(@as(u64, 0), harness.counter("access_log_dropped"));
     // Quiescent by construction, so a disabled log can never hold a drain.
@@ -308,7 +309,7 @@ test "access log: an unflushed line keeps the drain from stopping the loop" {
     try harness.drainSink();
     try testing.expect(harness.server.access_log.isQuiescent());
     try testing.expect(harness.server.isIdle());
-    try testing.expectEqual(@as(u64, 1), lineCount(harness.sim_io.sinkBytes()));
+    try testing.expectEqual(@as(u64, 1), lineCount(harness.sim_io.simProcess().sinkBytes()));
 }
 
 test "access log: SIGHUP reopens an idle file sink immediately" {
@@ -324,12 +325,12 @@ test "access log: SIGHUP reopens an idle file sink immediately" {
     // Nothing in flight: the swap needs no completion to wait for.
     harness.server.access_log.requestReopen();
     try testing.expectEqual(@as(u64, 1), harness.counter("access_log_reopened"));
-    try testing.expectEqual(@as(u32, 1), harness.sim_io.log_reopen_count);
+    try testing.expectEqual(@as(u32, 1), harness.sim_io.simProcess().sink_reopen_count);
 
     // The sink still works after the swap.
     harness.emit(0);
     try harness.drainSink();
-    try testing.expectEqual(@as(u64, 1), lineCount(harness.sim_io.sinkBytes()));
+    try testing.expectEqual(@as(u64, 1), lineCount(harness.sim_io.simProcess().sinkBytes()));
     try testing.expectEqual(@as(u64, 0), harness.counter("access_log_dropped"));
 }
 
@@ -348,13 +349,13 @@ test "access log: SIGHUP under an in-flight write swaps at its completion" {
     harness.server.access_log.requestReopen();
     // Deferred: the fd under the armed write must not be closed (§8).
     try testing.expectEqual(@as(u64, 0), harness.counter("access_log_reopened"));
-    try testing.expectEqual(@as(u32, 0), harness.sim_io.log_reopen_count);
+    try testing.expectEqual(@as(u32, 0), harness.sim_io.simProcess().sink_reopen_count);
 
     try harness.drainSink();
     try testing.expectEqual(@as(u64, 1), harness.counter("access_log_reopened"));
-    try testing.expectEqual(@as(u32, 1), harness.sim_io.log_reopen_count);
+    try testing.expectEqual(@as(u32, 1), harness.sim_io.simProcess().sink_reopen_count);
     // The line that was in flight landed before the swap; nothing lost.
-    try testing.expectEqual(@as(u64, 1), lineCount(harness.sim_io.sinkBytes()));
+    try testing.expectEqual(@as(u64, 1), lineCount(harness.sim_io.simProcess().sinkBytes()));
     try testing.expect(harness.server.access_log.isQuiescent());
 }
 
@@ -366,7 +367,7 @@ test "access log: SIGHUP on a stdout sink is a no-op" {
     harness.server.access_log.requestReopen();
     try testing.expectEqual(@as(u64, 0), harness.counter("access_log_reopened"));
     try testing.expectEqual(@as(u64, 0), harness.counter("access_log_reopen_failed"));
-    try testing.expectEqual(@as(u32, 0), harness.sim_io.log_reopen_count);
+    try testing.expectEqual(@as(u32, 0), harness.sim_io.simProcess().sink_reopen_count);
 }
 
 test "access log: a failed reopen keeps the old sink working" {
@@ -379,7 +380,7 @@ test "access log: a failed reopen keeps the old sink working" {
     );
     defer harness.tearDown();
 
-    harness.sim_io.injectLogReopenError();
+    harness.sim_io.simProcess().failNextReopen();
     harness.server.access_log.requestReopen();
     try testing.expectEqual(@as(u64, 1), harness.counter("access_log_reopen_failed"));
     try testing.expectEqual(@as(u64, 0), harness.counter("access_log_reopened"));
@@ -387,7 +388,7 @@ test "access log: a failed reopen keeps the old sink working" {
     // The old fd was never closed: lines keep landing where they were.
     harness.emit(0);
     try harness.drainSink();
-    try testing.expectEqual(@as(u64, 1), lineCount(harness.sim_io.sinkBytes()));
+    try testing.expectEqual(@as(u64, 1), lineCount(harness.sim_io.simProcess().sinkBytes()));
     try testing.expectEqual(@as(u64, 0), harness.counter("access_log_dropped"));
 }
 
@@ -402,7 +403,7 @@ test "access log: a successful reopen heals a broken sink" {
     defer harness.tearDown();
 
     // Break the sink the §8 way: a write fails, the log stops, drops count.
-    harness.sim_io.injectLogWriteError();
+    harness.sim_io.simProcess().failNextSinkWrite(.io);
     harness.emit(0);
     try harness.drainSink();
     try testing.expectEqual(@as(u64, 1), harness.counter("access_log_write_failed"));
@@ -414,7 +415,7 @@ test "access log: a successful reopen heals a broken sink" {
     try testing.expectEqual(@as(u64, 1), harness.counter("access_log_reopened"));
     harness.emit(2);
     try harness.drainSink();
-    try testing.expectEqual(@as(u64, 1), lineCount(harness.sim_io.sinkBytes()));
+    try testing.expectEqual(@as(u64, 1), lineCount(harness.sim_io.simProcess().sinkBytes()));
     // The heal is exact: the drop count did not move again.
     try testing.expectEqual(@as(u64, 1), harness.counter("access_log_dropped"));
     try testing.expect(harness.server.access_log.isQuiescent());
@@ -430,7 +431,7 @@ test "access log: SIGHUP racing the failing write still rotates and heals" {
     );
     defer harness.tearDown();
 
-    harness.sim_io.injectLogWriteError();
+    harness.sim_io.simProcess().failNextSinkWrite(.io);
     harness.emit(0);
     harness.server.access_log.requestReopen();
     try testing.expectEqual(@as(u64, 0), harness.counter("access_log_reopened"));
@@ -443,7 +444,7 @@ test "access log: SIGHUP racing the failing write still rotates and heals" {
 
     harness.emit(1);
     try harness.drainSink();
-    try testing.expectEqual(@as(u64, 1), lineCount(harness.sim_io.sinkBytes()));
+    try testing.expectEqual(@as(u64, 1), lineCount(harness.sim_io.simProcess().sinkBytes()));
     try testing.expectEqual(@as(u64, 0), harness.counter("access_log_dropped"));
 }
 
@@ -463,10 +464,10 @@ test "access log: repeated SIGHUPs under one write collapse to one swap" {
     // performs exactly one swap — the file both signals meant.
     harness.server.access_log.requestReopen();
     harness.server.access_log.requestReopen();
-    try testing.expectEqual(@as(u32, 0), harness.sim_io.log_reopen_count);
+    try testing.expectEqual(@as(u32, 0), harness.sim_io.simProcess().sink_reopen_count);
 
     try harness.drainSink();
     try testing.expectEqual(@as(u64, 1), harness.counter("access_log_reopened"));
-    try testing.expectEqual(@as(u32, 1), harness.sim_io.log_reopen_count);
+    try testing.expectEqual(@as(u32, 1), harness.sim_io.simProcess().sink_reopen_count);
     try testing.expect(harness.server.access_log.isQuiescent());
 }

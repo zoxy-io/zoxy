@@ -224,6 +224,72 @@ pub fn ZevIoOver(comptime Backend: type) type {
             assert(io.listeners.len >= 1);
         }
 
+        /// How zoxy's tests and its harness build the simulated seam (#509,
+        /// X4): the simulator's tables as wide as any of them needs, as
+        /// SimIo's were, so a scenario names only its seed and its faults.
+        pub const SimOptions = struct {
+            seed: u64,
+            faults: zev.Simulator.Faults = zev.Simulator.Faults.none,
+            /// The provided-buffer group `recvGroup` selects from: one buffer
+            /// per possible socket by default, production-sized, so no
+            /// scenario sheds unless it asks to.
+            buffer_group_count: u32 = sim_sockets_max,
+            buffer_group_bytes: u32 = constants.head_buffer_bytes_default,
+            /// A socket's receive buffer: the most one receive can deliver,
+            /// however much the peer wrote.
+            socket_buffer_bytes: u32 = 4096,
+            /// Listeners besides the admin one.
+            listeners: u32 = 16,
+            /// Print the counters when a caller gives up (§8). Gates that
+            /// provoke that path on purpose turn it off.
+            dump_on_abort: bool = true,
+            /// How long each access-log write takes to complete (§8): a sink
+            /// that has fallen behind.
+            log_write_stall_ns: u64 = 0,
+        };
+
+        /// SimIo's widths: stream sockets, and the datagram sockets QUIC,
+        /// DNS and their peers bind, each with a queue of datagrams.
+        pub const sim_sockets_max: u16 = 1024;
+        pub const sim_udp_sockets_max: u8 = 64;
+        pub const sim_datagrams_max: u16 = 32;
+        pub const sim_datagram_bytes_max: u16 = 2048;
+        pub const sim_sink_bytes_max: u32 = 1024 * 1024;
+        /// The largest datagram a simulated network carries: what a test's
+        /// peer (`testing.Nameserver`) sizes its buffer by. Only the
+        /// simulator has one to name.
+        pub const datagram_bytes_max: u32 = if (simulated)
+            sim_datagram_bytes_max
+        else
+            @compileError("zev_io: datagram_bytes_max is the simulated network's");
+        /// Completions in flight at once: zev's ops and cancels together.
+        const sim_completion_entries: u32 = 16 * 1024;
+        /// The sink is a virtual file at a path that names nothing on disk,
+        /// so `logReopen` runs the file arm.
+        const sim_log_sink_fd: posix.fd_t = 3;
+        pub const sim_log_sink_path = "/sim/access.log";
+
+        pub fn initSim(io: *ZevIo, arena: std.mem.Allocator, options: SimOptions) !void {
+            comptime assert(simulated);
+            assert(options.listeners + constants.admin_listeners <= std.math.maxInt(u8));
+            try io.initOn(arena, sim_completion_entries, options.listeners, options.buffer_group_count, options.buffer_group_bytes, sim_log_sink_fd, sim_log_sink_path, .{
+                .seed = options.seed,
+                .sockets_max = sim_sockets_max,
+                .listeners_max = @intCast(options.listeners + constants.admin_listeners),
+                .udp_sockets_max = sim_udp_sockets_max,
+                .socket_buffer_bytes = options.socket_buffer_bytes,
+                .datagrams_max = sim_datagrams_max,
+                .datagram_bytes_max = sim_datagram_bytes_max,
+                .files_max = 1,
+                .file_bytes_max = sim_sink_bytes_max,
+                .notifiers_max = 1,
+                .faults = options.faults,
+            });
+            io.sim.dump_on_abort = options.dump_on_abort;
+            if (options.log_write_stall_ns != 0) io.loop.backend.stallWrites(io.sim.sink_file, options.log_write_stall_ns);
+            assert(!io.loop.hasWork());
+        }
+
         /// The simulated twin's handle, for a scenario to drive and read.
         pub fn simProcess(io: *ZevIo) *SimProcess {
             comptime assert(simulated);
@@ -238,6 +304,20 @@ pub fn ZevIoOver(comptime Backend: type) type {
         pub fn traceHash(io: *const ZevIo) u64 {
             comptime assert(simulated);
             return io.sim.trace.hash;
+        }
+
+        /// Every stream socket a scenario opened is closed again.
+        pub fn socketsReleased(io: *const ZevIo) bool {
+            comptime assert(simulated);
+            assert(io.loop.backend.openSockets() <= sim_sockets_max);
+            return io.loop.backend.openSockets() == 0;
+        }
+
+        /// Every datagram socket a scenario bound is closed again.
+        pub fn udpReleased(io: *const ZevIo) bool {
+            comptime assert(simulated);
+            assert(io.loop.backend.openUdpSockets() <= sim_udp_sockets_max);
+            return io.loop.backend.openUdpSockets() == 0;
         }
 
         /// Deliveries so far of one seam op kind, for the census.

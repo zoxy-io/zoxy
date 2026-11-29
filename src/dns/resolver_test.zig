@@ -1,5 +1,5 @@
 //! The resolver over the simulator (#481): a cluster that follows a name,
-//! nameservers that answer as each scenario scripts them on SimIo's
+//! nameservers that answer as each scenario scripts them on the simulator's
 //! datagrams, and the drain at a virtual time. What each run is held to:
 //! the cluster's set is what the answers say — its own addresses and the
 //! names', each once — or, when no answer comes, the set it had; every
@@ -7,9 +7,11 @@
 //! leaves nothing armed.
 //!
 //! The sweep's seeds put the datagram adversary under it: replies and
-//! queries dropped, duplicated, corrupted, delayed past one another, and
-//! sockets rebound to new ports, which turns a nameserver's reply into
-//! one from a peer the resolver never asked.
+//! queries dropped, duplicated, delayed past one another, and sockets
+//! rebound to new ports, which turns a nameserver's reply into one from a
+//! peer the resolver never asked. Not corrupted: a flipped address octet
+//! is an answer DNS cannot refuse, which a real network's UDP checksum
+//! drops before it arrives.
 
 const std = @import("std");
 
@@ -19,7 +21,8 @@ const extension = @import("../extension.zig");
 const Io = @import("../io/io.zig");
 const Options = @import("../Options.zig");
 const Server = @import("../Server.zig").Server;
-const SimIo = @import("../io/SimIo.zig");
+const simulated = @import("../io/simulated.zig");
+const SimIo = simulated.Io;
 const message = @import("message.zig");
 
 const assert = std.debug.assert;
@@ -54,7 +57,7 @@ const Scenario = struct {
 
     const Settings = struct {
         seed: u64,
-        adversary: SimIo.Adversary = .{},
+        faults: simulated.Faults = simulated.short_transfers,
         phases: []const Zone.Phase,
         behaviors: [2]Behavior = .{ .answer, .answer },
         literal: bool = false,
@@ -91,9 +94,9 @@ const Scenario = struct {
         };
         scenario.config = try config_module.resolve(arena, &scenario.options);
         const limits = scenario.config.limits;
-        try scenario.sim_io.init(arena, .{
+        try scenario.sim_io.initSim(arena, .{
             .seed = settings.seed,
-            .adversary = settings.adversary,
+            .faults = settings.faults,
             .buffer_group_count = limits.head_buffers,
             .buffer_group_bytes = limits.head_buffer_bytes,
         });
@@ -118,7 +121,7 @@ const Scenario = struct {
 
     /// Serve until a drain begun at `drain_at_ms` has finished.
     fn run(scenario: *Scenario, drain_at_ms: u64) !void {
-        scenario.sim_io.scheduleSignal(.terminate, scenario.zone.start_ns + drain_at_ms * std.time.ns_per_ms);
+        scenario.sim_io.simProcess().scheduleSignal(.terminate, scenario.zone.start_ns + drain_at_ms * std.time.ns_per_ms);
         try scenario.sim_io.run();
         try std.testing.expect(scenario.server.isIdle());
         try std.testing.expect(scenario.server.reconcile());
@@ -356,12 +359,19 @@ test "resolver: under the datagram adversary the set only ever holds what was an
         const behaviors = [_]Behavior{ .answer, .servfail, .silent, .wrong_id_first };
         const scenario = try runScenario(&.{
             .seed = seed,
-            .adversary = .{
-                .udp_drop_percent = random.uintAtMost(u8, 20),
-                .udp_duplicate_percent = random.uintAtMost(u8, 20),
-                .udp_corrupt_percent = random.uintAtMost(u8, 10),
-                .udp_delay_ns_max = random.uintAtMost(u64, 30) * std.time.ns_per_ms,
-                .udp_rebind_percent = random.uintAtMost(u8, 5),
+            .faults = blk: {
+                var faults = simulated.short_transfers;
+                faults.drop_ppm = 10_000 * random.uintAtMost(u32, 20);
+                faults.duplicate_ppm = 10_000 * random.uintAtMost(u32, 20);
+                // No corruption: DNS over UDP carries no integrity of its own,
+                // so a reply with an address octet flipped is one the resolver
+                // cannot tell from a true one (zev's simulator delivers such a
+                // datagram; a real network's UDP checksum drops it). Forged
+                // replies are the `wrong_id_first` behavior's, and corruption
+                // meets QUIC's AEAD in the HTTP/3 tests.
+                faults.datagram_delay_ns_max = random.uintAtMost(u64, 30) * std.time.ns_per_ms;
+                faults.rebind_ppm = 10_000 * random.uintAtMost(u32, 5);
+                break :blk faults;
             },
             .phases = &rotating_phases,
             .behaviors = .{ behaviors[random.uintLessThan(usize, behaviors.len)], .answer },

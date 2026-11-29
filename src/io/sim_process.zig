@@ -343,6 +343,21 @@ pub fn SimProcess(comptime Loop: type) type {
             process.sink_reopen_count += 1;
         }
 
+        /// The sink's next write fails with `code` (`.io` for EIO, `.no_space`
+        /// for ENOSPC), writing nothing: the broken-sink path (§8).
+        pub fn failNextSinkWrite(process: *Self, code: zev.Simulator.Errno) void {
+            assert(code != .canceled);
+            assert(process.loop.backend.options.files_max >= 1);
+            process.loop.backend.failNextWrite(process.sink_file, code);
+        }
+
+        /// Under `ppm` odds each sink write moves only part of what it
+        /// asked, as a sink on a pipe does: the resume path (§8).
+        pub fn shortSinkWrites(process: *Self, ppm: u32) void {
+            assert(ppm <= 1_000_000);
+            process.loop.backend.shortWrites(process.sink_file, ppm);
+        }
+
         /// The next reopen fails: a rotation whose new file cannot be opened.
         pub fn failNextReopen(process: *Self) void {
             assert(process.sink_reopen_failures < std.math.maxInt(u8));

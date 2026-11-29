@@ -1,4 +1,4 @@
-//! Directed admin-listener scenarios over SimIo (§9). The scrape path is a
+//! Directed admin-listener scenarios over zev's simulator (§9). The scrape path is a
 //! data-path state machine — accept → send → lingering close → re-arm, with
 //! its own deadline reaper and drain teardown — so it earns the same
 //! deterministic gate as the relay: a virtual scrape client drives it, the
@@ -19,7 +19,8 @@ const counters_module = @import("counters.zig");
 const router = @import("http/router.zig");
 const Io = @import("io/io.zig");
 const Server = @import("Server.zig").Server;
-const SimIo = @import("io/SimIo.zig");
+const simulated = @import("io/simulated.zig");
+const SimIo = simulated.Io;
 
 const assert = std.debug.assert;
 const testing = std.testing;
@@ -57,7 +58,7 @@ const Harness = struct {
     scrape: Scrape,
     holder: Holder,
 
-    fn setUp(harness: *Harness, gpa: std.mem.Allocator, sim: SimIo.Options) !void {
+    fn setUp(harness: *Harness, gpa: std.mem.Allocator, sim: SimIo.SimOptions) !void {
         harness.arena_state = std.heap.ArenaAllocator.init(gpa);
         errdefer harness.arena_state.deinit();
         const arena = harness.arena_state.allocator();
@@ -66,7 +67,7 @@ const Harness = struct {
         // (Server.init asserts the two agree).
         var sim_options = sim;
         sim_options.buffer_group_count = 0;
-        try harness.sim_io.init(arena, sim_options);
+        try harness.sim_io.initSim(arena, sim_options);
         harness.endpoints = .{originEndpoint()};
         harness.clusters = .{.{ .name = "origin", .endpoints = &harness.endpoints }};
         harness.routes = .{.{ .prefix = "/", .cluster_index = 0 }};
@@ -105,7 +106,7 @@ const Harness = struct {
     fn expectDrained(harness: *Harness) !void {
         try testing.expect(harness.server.isIdle());
         try testing.expect(harness.server.reconcile());
-        try testing.expect(harness.sim_io.sockets.isFullyReleased());
+        try testing.expect(harness.sim_io.socketsReleased());
     }
 };
 
@@ -334,7 +335,7 @@ test "admin: a scrape returns the counters as byte-exact Prometheus text" {
         // resume and fragmented drain without severing the exchange.
         try harness.setUp(testing.allocator, .{
             .seed = seed,
-            .adversary = .{ .partial_io = true },
+            .faults = simulated.short_transfers,
         });
         defer harness.tearDown();
 
@@ -371,7 +372,11 @@ test "admin: a scrape stays intact and drains under resets" {
         var harness: Harness = undefined;
         try harness.setUp(testing.allocator, .{
             .seed = seed,
-            .adversary = .{ .partial_io = true, .reset_percent = 25 },
+            .faults = blk: {
+                var faults = simulated.short_transfers;
+                faults.reset_ppm = 250_000;
+                break :blk faults;
+            },
         });
         defer harness.tearDown();
 
@@ -393,14 +398,14 @@ test "admin: a drain racing an in-flight scrape tears down cleanly" {
         var harness: Harness = undefined;
         try harness.setUp(testing.allocator, .{
             .seed = seed,
-            .adversary = .{ .partial_io = true },
+            .faults = simulated.short_transfers,
         });
         defer harness.tearDown();
 
         // Blackhole the origin so the holder's dial hangs, pinning a conn
         // slot until the connect deadline — that keeps the loop alive while
         // the raced admin scrape tears down and the scrape client observes it.
-        harness.sim_io.blackholeAddress(originAddress());
+        harness.sim_io.loop.backend.blackHole(&.{ .ip = originAddress() });
         harness.holder.start(&harness.sim_io);
         harness.scrape.mode = .drain_mid_scrape;
         harness.scrape.start();
@@ -421,7 +426,7 @@ test "admin: a drain racing an in-flight scrape tears down cleanly" {
 
 test "admin: the scrape deadline reaps a client that never finishes" {
     var harness: Harness = undefined;
-    try harness.setUp(testing.allocator, .{ .seed = 7, .adversary = .{ .partial_io = false } });
+    try harness.setUp(testing.allocator, .{ .seed = 7 });
     defer harness.tearDown();
 
     harness.scrape.mode = .stall;
@@ -446,7 +451,6 @@ test "admin: a drain that cannot finish says which plane is stuck and gives up" 
     var harness: Harness = undefined;
     try harness.setUp(testing.allocator, .{
         .seed = 1,
-        .adversary = .{ .partial_io = false },
         // The status line still prints — it is the diagnostic under test,
         // and one line. The counter set does not: an operator wants it, a
         // gate run before every commit does not want 190 lines of it.
@@ -461,14 +465,14 @@ test "admin: a drain that cannot finish says which plane is stuck and gives up" 
     // that decides the outcome. Asserted rather than assumed: dropping
     // nothing would leave a healthy drain and a test that passes for the
     // wrong reason.
-    try testing.expectEqual(@as(u32, 2), harness.sim_io.dropPendingOps(.accept));
+    try testing.expectEqual(@as(u32, 2), harness.sim_io.strandPending(.accept));
 
     harness.server.beginDrain();
     try harness.sim_io.run();
 
     // Not hung: the grace expires and the server gives up, with the code
     // that says which backstop it was.
-    try testing.expectEqual(@as(?u8, 4), harness.sim_io.abortedWith());
+    try testing.expectEqual(@as(?u8, 4), harness.sim_io.simProcess().aborted_with);
     // And it gave up for the right reason — the admin plane is the one
     // that never reached quiescence, which is what its report names.
     try testing.expect(!harness.server.admin.isQuiescent());
@@ -484,7 +488,7 @@ test "admin: draining an idle-and-accepting listener releases cleanly" {
     // left `listening` set would strand `isQuiescent`, and the run would
     // deadlock instead of draining.
     var harness: Harness = undefined;
-    try harness.setUp(testing.allocator, .{ .seed = 1, .adversary = .{ .partial_io = false } });
+    try harness.setUp(testing.allocator, .{ .seed = 1 });
     defer harness.tearDown();
 
     harness.server.beginDrain();
