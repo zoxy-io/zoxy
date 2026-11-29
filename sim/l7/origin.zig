@@ -858,7 +858,9 @@ pub fn HttpOrigin(comptime IoType: type) type {
             else
                 .sized;
             conn.beginMode();
-            origin.armAccept();
+            // An accept that won its race against `stopListening`'s cancel
+            // delivers a connection, and the listener is gone after it.
+            if (origin.listening) origin.armAccept();
         }
 
         /// The slot an accepted connection takes: a fresh one while any
@@ -877,8 +879,8 @@ pub fn HttpOrigin(comptime IoType: type) type {
             }
             for (&origin.conns) |*conn| {
                 if (!conn.done) continue;
-                if (conn.recv_completion.state == .pending) continue;
-                if (conn.send_completion.state == .pending) continue;
+                if (!conn.recv_completion.idle()) continue;
+                if (!conn.send_completion.idle()) continue;
                 conn.* = .{};
                 return conn;
             }
@@ -896,7 +898,10 @@ pub fn HttpOrigin(comptime IoType: type) type {
         /// leak check is exact.
         pub fn closeRemaining(origin: *Self) void {
             for (origin.conns[0..origin.conns_count]) |*conn| {
-                conn.close();
+                if (conn.done) continue;
+                conn.done = true;
+                // Whatever the connection still has armed goes with it.
+                origin.io.closeAbandoning(conn.socket);
             }
         }
     };

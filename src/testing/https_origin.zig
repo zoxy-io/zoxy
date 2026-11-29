@@ -312,7 +312,11 @@ pub fn HttpsOrigin(comptime IoType: type, comptime conns_count_max: u32) type {
             origin.armAccept();
         }
 
+        /// Again, unless the origin stopped listening: an accept that won its
+        /// race against the listener's cancel delivers a connection, and the
+        /// listener is gone after it.
         fn armAccept(origin: *Self) void {
+            if (!origin.listening) return;
             origin.io.accept(origin.listener, &origin.accept_completion, Self, origin, onAccept);
         }
 
@@ -376,7 +380,7 @@ pub fn HttpsOrigin(comptime IoType: type, comptime conns_count_max: u32) type {
                 conn.closed = true;
                 if (!conn.socket_closed) {
                     conn.socket_closed = true;
-                    origin.io.closeNow(conn.socket);
+                    origin.io.closeAbandoning(conn.socket);
                 }
                 tls.finish();
             }

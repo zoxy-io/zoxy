@@ -494,7 +494,11 @@ pub fn TestOriginSized(comptime IoType: type, comptime conns_max_value: u32) typ
             origin.armAccept();
         }
 
+        /// Again, unless the origin stopped listening: an accept that won its
+        /// race against the listener's cancel delivers a connection, and the
+        /// listener is gone after it.
         fn armAccept(origin: *Self) void {
+            if (!origin.listening) return;
             origin.io.accept(origin.listener, &origin.accept_completion, Self, origin, onAccept);
         }
 
@@ -583,7 +587,7 @@ pub fn TestOriginSized(comptime IoType: type, comptime conns_max_value: u32) typ
                 // The loop has stopped: an op still out will never land.
                 if (conn.socket_closed) continue;
                 conn.socket_closed = true;
-                origin.io.closeNow(conn.socket);
+                origin.io.closeAbandoning(conn.socket);
             }
         }
     };

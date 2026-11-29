@@ -36,6 +36,8 @@ pub const PathKind = enum(u8) { socket, file };
 /// names what it takes (#509, X3): what SimIo counted, so the census reads
 /// the same.
 pub const OpKind = enum(u8) {
+    /// No op: the census's index zero, never delivered nor stranded.
+    none,
     accept,
     connect,
     recv,
@@ -63,7 +65,7 @@ pub const OpKind = enum(u8) {
             .log_write => .write,
             .recv_from => .recv_from,
             .send_to => .send_to,
-            .close, .timer, .timer_cancel, .connect_cancel, .datagram_cancel => null,
+            .none, .close, .timer, .timer_cancel, .connect_cancel, .datagram_cancel => null,
         };
     }
 };
@@ -86,6 +88,7 @@ pub const Trace = struct {
     }
 
     pub fn deliver(trace: *Trace, kind: OpKind, detail: u64) void {
+        assert(kind != .none);
         const before = trace.delivered[@backingInt(kind)];
         trace.delivered[@backingInt(kind)] = before + 1;
         trace.mix(@backingInt(kind));

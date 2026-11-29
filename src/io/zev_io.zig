@@ -47,6 +47,8 @@ pub fn ZevIoOver(comptime Backend: type) type {
         /// Over zev's simulator the process is simulated too.
         const simulated = Backend == zev.Simulator;
         pub const SimProcess = sim_process.SimProcess(Loop);
+        /// The seam's op kinds, as the census counts and a strand names them.
+        pub const OpKind = sim_process.OpKind;
 
         loop: Loop,
         arena: std.mem.Allocator,
@@ -112,8 +114,9 @@ pub fn ZevIoOver(comptime Backend: type) type {
                 canceled: *const fn (*Completion) void,
             };
 
-            /// Nothing of this completion is in the loop.
-            fn idle(completion: *const Completion) bool {
+            /// Nothing of this completion is in the loop: a cell its owner may
+            /// reuse.
+            pub fn idle(completion: *const Completion) bool {
                 if (completion.op.armed()) return false;
                 if (completion.timer.armed()) return false;
                 return !completion.post.queued();
@@ -350,7 +353,7 @@ pub fn ZevIoOver(comptime Backend: type) type {
 
         /// An errno the simulator classes as `cause`, so the delivery's
         /// pressure reads back as it.
-        fn causeErrno(cause: Io.Pressure.Cause) zev.Simulator.Errno {
+        pub fn causeErrno(cause: Io.Pressure.Cause) zev.Simulator.Errno {
             comptime assert(simulated);
             return switch (cause) {
                 .out_of_buffers => .no_buffers,
@@ -424,6 +427,7 @@ pub fn ZevIoOver(comptime Backend: type) type {
             comptime assert(simulated);
             assert(kinds.count() >= 1);
             assert(!kinds.contains(.close));
+            assert(!kinds.contains(.none));
             assert(io.sim.strand_next.count() == 0);
             io.sim.strand_next = kinds;
             io.sim.stranded_next = null;
@@ -926,6 +930,30 @@ pub fn ZevIoOver(comptime Backend: type) type {
 
         pub fn closeNow(io: *ZevIo, socket: Socket) void {
             io.loop.closeSocket(socket);
+        }
+
+        /// A harness's teardown once the loop stopped with dials or accepts
+        /// its peers made still owed (the server stops it the moment its
+        /// drain ends): the simulator made each one's socket, and its owner
+        /// never learned it. Each is abandoned.
+        pub fn abandonQueuedSockets(io: *ZevIo) u32 {
+            comptime assert(simulated);
+            const abandoned = io.loop.backend.abandonQueuedSockets();
+            io.sim.strands_taken += abandoned;
+            io.sim.trace.mix(0x4449_414c ^ @as(u64, abandoned));
+            return abandoned;
+        }
+
+        /// A test peer's teardown close (§9): over the simulator, whatever
+        /// the peer still has armed on the socket is abandoned with it, as a
+        /// peer process that exits leaves its ops; on a real backend,
+        /// `closeNow`. Never what is under test, whose closes stay held to
+        /// nothing armed.
+        pub fn closeAbandoning(io: *ZevIo, socket: Socket) void {
+            if (comptime !simulated) return io.closeNow(socket);
+            const stranded = io.loop.backend.abandon(socket);
+            io.sim.strands_taken += stranded;
+            io.sim.trace.mix(0x4142_444e ^ @as(u64, stranded));
         }
 
         pub fn shutdown(io: *ZevIo, socket: Socket, how: Io.ShutdownHow) void {

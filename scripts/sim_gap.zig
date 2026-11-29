@@ -81,9 +81,8 @@ const placements = [_]Placement{
     .{ .path = "defaults.zig", .bucket = .startup, .reason = "the stock values the JSON front-end applies" },
     .{ .path = "dns/startup.zig", .bucket = .startup, .reason = "the first answer for a name, before Server.init" },
     .{ .path = "main.zig", .bucket = .outside, .reason = "the CLI; the sim builds a Server directly" },
-    .{ .path = "io/zev_io.zig", .bucket = .outside, .reason = "the seam over zev; the sim still runs SimIo (#509)" },
-    .{ .path = "io/sim_process.zig", .bucket = .outside, .reason = "ZevIo's simulated process, over zev's simulator; the sim still runs SimIo (#509)" },
-    .{ .path = "io/process.zig", .bucket = .outside, .reason = "the real backend's process calls; SimIo has its own" },
+    .{ .path = "io/zev_io.zig", .bucket = .outside, .reason = "the seam over zev: the sweep runs it over zev's simulator (#509), and its real backend's paths (unix listeners, signals, the log's reopen, teardown) are zev_contract_test.zig's" },
+    .{ .path = "io/process.zig", .bucket = .outside, .reason = "the real backend's process calls; the sim's are the simulated twin's (#509)" },
     .{
         .path = "tls/libcrypto_heap.zig",
         .bucket = .outside,
@@ -104,7 +103,7 @@ const startup_reason = "named only from startup or outside code, which the sim d
 
 /// Code that exists to test or to simulate, beside the two patterns
 /// `isHarness` matches by name (`*_test.zig`, `Test*.zig`).
-const harness_paths = [_][]const u8{ "testing/", "io/SimIo.zig", "tls_heap_proof.zig" };
+const harness_paths = [_][]const u8{ "testing/", "io/SimIo.zig", "io/sim_process.zig", "io/simulated.zig", "tls_heap_proof.zig" };
 
 /// Name prefixes of the fuzz and check helpers that live outside `test`
 /// blocks; each must be followed by an upper-case letter or `_`.
@@ -952,12 +951,13 @@ test "bucketOf and isHarness: the tables route files where the report says" {
     try std.testing.expectEqual(Bucket.startup, bucketOf("json/loader.zig"));
     try std.testing.expectEqual(Bucket.outside, bucketOf("io/zev_io.zig"));
     try std.testing.expectEqual(Bucket.outside, bucketOf("io/process.zig"));
-    try std.testing.expectEqual(Bucket.outside, bucketOf("io/sim_process.zig"));
     try std.testing.expectEqual(Bucket.serving, bucketOf("net/Conn.zig"));
     try std.testing.expect(isHarness("http/h2/session_test.zig"));
     try std.testing.expect(isHarness("tls/TestClient.zig"));
     try std.testing.expect(isHarness("testing/origin.zig"));
     try std.testing.expect(!isHarness("io/zev_io.zig"));
+    // The simulated process twin simulates; it is not what ships.
+    try std.testing.expect(isHarness("io/sim_process.zig"));
 }
 
 test "isRefusal: a loader line that only returns an error" {
