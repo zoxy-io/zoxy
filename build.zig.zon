@@ -41,7 +41,7 @@
     // internet connectivity.
     .dependencies = .{
         // zev (zoxy-io/zev): the event loop (DESIGN.md §4), behind the Io
-        // seam as `src/io/ZevIo.zig` — io_uring on Linux, kqueue for macOS
+        // seam as `src/io/zev_io.zig` — io_uring on Linux, kqueue for macOS
         // development. It replaced the audited libxev fork, whose pin and
         // audit notes this entry's history holds. Pinned by content hash at
         // zev's main 3102a73 (the library commit 241e26d plus two

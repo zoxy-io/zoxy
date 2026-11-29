@@ -81,7 +81,7 @@ const placements = [_]Placement{
     .{ .path = "defaults.zig", .bucket = .startup, .reason = "the stock values the JSON front-end applies" },
     .{ .path = "dns/startup.zig", .bucket = .startup, .reason = "the first answer for a name, before Server.init" },
     .{ .path = "main.zig", .bucket = .outside, .reason = "the CLI; the sim builds a Server directly" },
-    .{ .path = "io/ZevIo.zig", .bucket = .outside, .reason = "the real backend; the sim runs SimIo" },
+    .{ .path = "io/zev_io.zig", .bucket = .outside, .reason = "the seam over zev; the sim still runs SimIo (#509)" },
     .{ .path = "io/process.zig", .bucket = .outside, .reason = "the real backend's process calls; SimIo has its own" },
     .{
         .path = "tls/libcrypto_heap.zig",
@@ -949,13 +949,13 @@ test "writeRanges: runs collapse, singletons stay" {
 
 test "bucketOf and isHarness: the tables route files where the report says" {
     try std.testing.expectEqual(Bucket.startup, bucketOf("json/loader.zig"));
-    try std.testing.expectEqual(Bucket.outside, bucketOf("io/ZevIo.zig"));
+    try std.testing.expectEqual(Bucket.outside, bucketOf("io/zev_io.zig"));
     try std.testing.expectEqual(Bucket.outside, bucketOf("io/process.zig"));
     try std.testing.expectEqual(Bucket.serving, bucketOf("net/Conn.zig"));
     try std.testing.expect(isHarness("http/h2/session_test.zig"));
     try std.testing.expect(isHarness("tls/TestClient.zig"));
     try std.testing.expect(isHarness("testing/origin.zig"));
-    try std.testing.expect(!isHarness("io/ZevIo.zig"));
+    try std.testing.expect(!isHarness("io/zev_io.zig"));
 }
 
 test "isRefusal: a loader line that only returns an error" {

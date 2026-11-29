@@ -1,5 +1,6 @@
-//! The contract suite over `ZevIo` (§9), the production backend: the
-//! generic scenarios `SimIo` also runs, what this backend
+//! The contract suite over `ZevIo` (§9): the generic scenarios `SimIo`
+//! also runs, on the production backend and again over zev's simulator
+//! (#509), what this backend
 //! synthesizes rather than inherits from zev (timer cancels on both sides
 //! of the race, the posted close callback, listener closes cancelling an
 //! armed accept, the access log across a reopen, the signal wait's
@@ -10,7 +11,7 @@ const std = @import("std");
 
 const contract = @import("contract_test.zig");
 const Io = @import("io.zig");
-const ZevIo = @import("ZevIo.zig");
+const ZevIo = @import("production.zig").Io;
 
 const assert = std.debug.assert;
 const posix = std.posix;
@@ -888,4 +889,102 @@ fn transfer(zev_io: *ZevIo, from: ZevIo.Socket, to: ZevIo.Socket, bytes: []const
     try zev_io.run();
     try testing.expectEqual(@as(u32, @intCast(bytes.len)), try (sent.value orelse return error.SendNeverCompleted));
     try testing.expectEqual(@as(u32, @intCast(bytes.len)), try (received.value orelse return error.RecvNeverCompleted));
+}
+
+// --- The generic scenarios over zev's simulator --------------------------------
+//
+// The same adapter over `zev.Simulator` instead of the platform's ring: the
+// first step of running zoxy's simulation on zev's (#509). Every scenario
+// above that is generic runs here too, with no faults and then under zev's
+// adversary — completions delayed and reordered, transfers cut short.
+
+const zev = @import("zev");
+
+const SimZevIo = @import("zev_io.zig").ZevIoOver(zev.Simulator);
+
+const constants = @import("../constants.zig");
+
+/// The simulator's tables, sized to what the scenarios hold at once, as
+/// zev's own conformance suite sizes them: a handful of stream sockets
+/// (a pair, each dial taking two slots), two UDP sockets with a few
+/// datagrams queued, the largest a 100-byte GSO segment, and payloads
+/// under the receive inbox. Listeners match the adapter's own table.
+const sim_options: zev.Simulator.Options = .{
+    .seed = 0,
+    .sockets_max = 16,
+    .listeners_max = contract.listeners_reserved + constants.admin_listeners,
+    .udp_sockets_max = 4,
+    .socket_buffer_bytes = 256,
+    .datagrams_max = 8,
+    .datagram_bytes_max = 128,
+    .files_max = 1,
+    .file_bytes_max = 256,
+    .notifiers_max = 1,
+    .faults = zev.Simulator.Faults.none,
+};
+
+fn initSimTestIo(sim_io: *SimZevIo, arena: std.mem.Allocator, seed: u64, faults: zev.Simulator.Faults) !void {
+    var options = sim_options;
+    options.seed = seed;
+    options.faults = faults;
+    try sim_io.initOn(arena, 0, contract.listeners_reserved, contract.buffer_group_count, contract.buffer_group_bytes, SimZevIo.log_sink_stdout, null, options);
+    assert(!sim_io.loop.hasWork());
+}
+
+/// zev's own conformance adversary: delays of up to 2 ms that reorder
+/// completions across sockets, time charged per reap, and half of all
+/// transfers cut short.
+const adversary: zev.Simulator.Faults = blk: {
+    var faults = zev.Simulator.Faults.none;
+    faults.delay_ns_max = 2 * std.time.ns_per_ms;
+    faults.tick_ns_max = 100 * std.time.ns_per_us;
+    faults.partial_ppm = 500_000;
+    break :blk faults;
+};
+
+fn runSimScenarios(seed: u64, faults: zev.Simulator.Faults) !void {
+    // Not `fillRandom` yet: under the simulator it still reads the real
+    // entropy source, so it would test nothing of the backend (#509, X2).
+    inline for (.{ "echo", "group", "read_shutdown", "datagram", "segment" }) |name| {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        var sim_io: SimZevIo = undefined;
+        try initSimTestIo(&sim_io, arena_state.allocator(), seed, faults);
+        defer sim_io.deinit();
+        try runSimScenario(name, &sim_io);
+        // Every stream socket the scenario opened is closed again.
+        try testing.expectEqual(@as(u32, 0), sim_io.loop.backend.openSockets());
+    }
+}
+
+fn runSimScenario(comptime name: []const u8, sim_io: *SimZevIo) !void {
+    const address = try std.Io.net.IpAddress.parseLiteral(loopback);
+    if (comptime std.mem.eql(u8, name, "echo")) {
+        var scenario: contract.EchoScenario(SimZevIo) = .{ .io = sim_io };
+        try scenario.start(address);
+        try sim_io.run();
+        return scenario.verify();
+    }
+    if (comptime std.mem.eql(u8, name, "group")) return contract.runGroupContract(SimZevIo, sim_io);
+    if (comptime std.mem.eql(u8, name, "read_shutdown")) return contract.runReadShutdownContract(SimZevIo, sim_io);
+    if (comptime std.mem.eql(u8, name, "datagram")) {
+        var scenario: contract.DatagramScenario(SimZevIo) = .{ .io = sim_io };
+        try scenario.start(address);
+        try sim_io.run();
+        return scenario.verify();
+    }
+    comptime assert(std.mem.eql(u8, name, "segment"));
+    var scenario: contract.SegmentScenario(SimZevIo) = .{ .io = sim_io };
+    // The simulator segments: a skip here would pass without running.
+    try testing.expect(try scenario.start(address));
+    try sim_io.run();
+    try scenario.verify();
+}
+
+test "contract: the generic scenarios on ZevIo over zev's simulator, no faults" {
+    try runSimScenarios(1, zev.Simulator.Faults.none);
+}
+
+test "contract: the generic scenarios on ZevIo over zev's simulator, under its adversary" {
+    for (0..8) |seed| try runSimScenarios(seed, adversary);
 }

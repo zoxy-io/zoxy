@@ -859,6 +859,7 @@ pub fn DatagramScenario(comptime IoType: type) type {
         received: u8 = 0,
         mismatched: u8 = 0,
         server_canceled: bool = false,
+        cancel_issued: bool = false,
         cancel_done: bool = false,
         closed: bool = false,
 
@@ -891,6 +892,21 @@ pub fn DatagramScenario(comptime IoType: type) type {
             const sent = result catch unreachable;
             assert(sent == "datagram-00".len);
             scenario.sent += 1;
+            scenario.maybeSendNext();
+            scenario.maybeCancelServer();
+        }
+
+        /// The next datagram is owed once the last one has both finished
+        /// sending and come back: its send's completion and its echo are
+        /// not ordered, so both callbacks ask, and the second sends. Until
+        /// then the send cell may still be armed.
+        fn maybeSendNext(scenario: *Self) void {
+            // Neither event runs more than one datagram ahead of the other.
+            assert(scenario.sent <= scenario.received + 1);
+            assert(scenario.received <= scenario.sent + 1);
+            if (scenario.sent == datagram_count) return;
+            if (scenario.received != scenario.sent) return;
+            scenario.sendNext();
         }
 
         fn onServerRecv(scenario: *Self, result: Io.RecvFromError!Io.Datagram) void {
@@ -910,6 +926,7 @@ pub fn DatagramScenario(comptime IoType: type) type {
             assert(sent == scenario.echo_len);
             scenario.echoed += 1;
             scenario.io.recvFrom(scenario.server, &scenario.server_buffer, &scenario.server_recv, Self, scenario, onServerRecv);
+            scenario.maybeCancelServer();
         }
 
         fn onClientRecv(scenario: *Self, result: Io.RecvFromError!Io.Datagram) void {
@@ -919,12 +936,25 @@ pub fn DatagramScenario(comptime IoType: type) type {
             if (!std.mem.eql(u8, scenario.client_buffer[0..datagram.len], expected)) scenario.mismatched += 1;
             scenario.received += 1;
             if (scenario.received < datagram_count) {
-                scenario.sendNext();
+                scenario.maybeSendNext();
                 scenario.io.recvFrom(scenario.client, &scenario.client_buffer, &scenario.client_recv, Self, scenario, onClientRecv);
                 return;
             }
-            // Every echo is back: the server's armed receive is the one
-            // op left, and a cancel is what ends it.
+            scenario.maybeCancelServer();
+        }
+
+        /// Once every echo is back, the server's last echo has been sent,
+        /// and the client's last send has completed: then the server's
+        /// re-armed receive is the one op left, and a cancel is what ends
+        /// it. They can come in any order — a send's completion and its
+        /// datagram's arrival at the peer are not ordered — so all three
+        /// callbacks ask, and the last issues the cancel.
+        fn maybeCancelServer(scenario: *Self) void {
+            if (scenario.received < datagram_count) return;
+            if (scenario.echoed < datagram_count) return;
+            if (scenario.sent < datagram_count) return;
+            assert(!scenario.cancel_issued);
+            scenario.cancel_issued = true;
             scenario.io.datagramCancel(&scenario.server_recv, &scenario.cancel_completion, Self, scenario, onCancelDone);
         }
 
