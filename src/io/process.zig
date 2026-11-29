@@ -265,9 +265,9 @@ pub fn fdLimit() error{FdLimitUnreadable}!FdLimit {
 
 /// Key material for the TLS engine (§4): the OS CSPRNG, read here because
 /// `src/io/` is the only place a raw syscall may live. Production
-/// randomness is never derived from the clock or a seed — SimIo alone
-/// substitutes a deterministic stream, and only so the simulator can
-/// replay a handshake byte-for-byte (§9).
+/// randomness is never derived from the clock or a seed — the simulated
+/// twin (`sim_process.zig`) alone substitutes a deterministic stream, and
+/// only so the simulator can replay a handshake byte-for-byte (§9).
 ///
 /// A CSPRNG that cannot answer is not a condition to degrade around, so
 /// this panics rather than hand back weak key material: every caller is a

@@ -1,12 +1,12 @@
 //! The Io seam (DESIGN.md §4): the data path never names zev or an fd —
 //! it is generic over a backend type that satisfies this contract
-//! (`assertIoInterface`). Two backends implement it: `ZevIo`, generic over
-//! zev's backend (the shipped one over io_uring, or kqueue for macOS
-//! development; tests also run it over zev's simulator), and `SimIo`
-//! (deterministic simulation: virtual sockets, virtual clock, seeded
-//! adversarial scheduler — §9), which #509 retires.
+//! (`assertIoInterface`). One adapter implements it: `ZevIo`, generic over
+//! zev's backend — the shipped one over io_uring, or kqueue for macOS
+//! development, and `SimIo`, the same adapter over zev's deterministic
+//! simulator (virtual sockets, virtual clock, seeded adversarial
+//! scheduler — §9), which the tests and the sim harness run (#509).
 //!
-//! Contract shape, mirrored by both backends (callbacks are comptime fn
+//! Contract shape, which every backend of the adapter mirrors (callbacks are comptime fn
 //! parameters in last position and run to completion, §4):
 //!
 //!   Socket, Listener, Completion                        (types)
@@ -401,11 +401,12 @@ pub const Pressure = struct {
 /// The largest buffer one `fillRandom` may ask for. Linux's `getrandom`
 /// promises short-read-free, uninterruptible service only up to 256 bytes;
 /// rather than write a partial-fill loop no caller needs, the promise is a
-/// precondition both backends assert. Key material comes a key at a time.
+/// precondition the adapter asserts on every backend. Key material comes a
+/// key at a time.
 pub const random_bytes_max: u32 = 256;
 
 pub const RunError = error{
-    /// Simulators only (`SimIo`, and `ZevIo` over zev's): pending work
+    /// The simulator only (`SimIo`, ZevIo over zev's): pending work
     /// exists but nothing can ever become ready —
     /// a liveness bug in the scenario or the data path (§9 invariant).
     Deadlock,
@@ -475,7 +476,7 @@ pub fn assertIoInterface(comptime IoType: type) void {
     }
 }
 
-test "assertIoInterface: both backends satisfy the contract" {
+test "assertIoInterface: the adapter over the simulator and over the platform satisfies the contract" {
     comptime assertIoInterface(SimIo);
     comptime assertIoInterface(ZevIo);
 }

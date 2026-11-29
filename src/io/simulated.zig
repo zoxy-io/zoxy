@@ -21,7 +21,7 @@ pub const short_transfers: Faults = blk: {
 };
 
 /// `short_transfers`, with every completion delayed by up to `delay_ns_max`:
-/// SimIo's `connect_delay_ns_max`, though zev's delay is every op's, not
+/// the retired SimIo's `connect_delay_ns_max`, though zev's delay is every op's, not
 /// only a dial's.
 pub fn shortAndDelayed(delay_ns_max: u64) Faults {
     var faults = short_transfers;

@@ -152,7 +152,7 @@ const TlsAlpnOffer = enum {
 const announced_bytes_max: u8 = 32;
 /// The /24 an announcing L4 client's header names it from, and the one
 /// the connection policy refuses (#425): TEST-NET-3 and TEST-NET-1 —
-/// not TEST-NET-2, which SimIo's own peers are observed from.
+/// and neither is loopback, which every peer of the simulator dials from.
 const announced_network = [3]u8{ 203, 0, 113 };
 const denied_network = [3]u8{ 192, 0, 2 };
 /// Virtual time from scenario start after which stuck work is force-ended.
@@ -676,8 +676,8 @@ fn httpOriginAddress() std.Io.net.IpAddress {
 }
 
 /// The #181 second endpoint: an address no origin ever binds, so every
-/// dial to it is refused by `SimIo.finishConnect`'s own listener lookup
-/// rather than by an adversary roll. That is the issue's motivating
+/// dial to it is refused by the simulator's own listener lookup (nothing
+/// listens there) rather than by an adversary roll. That is the issue's motivating
 /// failure modelled exactly — one endpoint of a cluster refusing while
 /// the others are healthy — and it is refused on *clean* seeds too, so
 /// the retry path is reached by the seeds whose oracles demand exact
@@ -1081,15 +1081,16 @@ fn deriveAdversary(random: std.Random, clean: bool) Adversary {
     if (clean) return .{ .faults = .none, .log_write_stall_ns = 0 };
     var faults = simulated.short_transfers;
     // zev delays every completion by up to this, which reorders them across
-    // sockets: where SimIo's delay was a dial's alone, this is the schedule.
+    // sockets: where the old SimIo's delay was a dial's alone, this is the
+    // schedule.
     faults.delay_ns_max = random.uintAtMost(u64, 2_000_000);
     faults.tick_ns_max = random.uintAtMost(u64, 200_000);
-    // Per dial, as SimIo's were.
+    // Per dial, as the old SimIo's were.
     faults.refuse_ppm = 10_000 * random.uintAtMost(u32, 20);
     // A black-holed dial hangs until the connect deadline — the §8
     // dial-timeout 504 path, exercised under schedule fuzz.
     faults.black_hole_ppm = 10_000 * random.uintAtMost(u32, 10);
-    // SimIo drew these per batch, against one random socket; zev draws
+    // The old SimIo drew these per batch, against one random socket; zev draws
     // them per transfer attempt, which a scenario makes many more of, so a
     // tenth of the percentage stands for the same rate.
     faults.reset_ppm = 1_000 * random.uintAtMost(u32, 10);
@@ -1132,7 +1133,7 @@ fn withDatagramFaults(adversary: Adversary, random: std.Random, clean: bool) Adv
     drawn.faults.corrupt_ppm = 10_000 * random.uintAtMost(u32, 5);
     drawn.faults.datagram_delay_ns_max = random.uintAtMost(u64, 3_000_000);
     // An eighth of seeds rebind, at 1-10% a send: zev draws it per send, and
-    // a QUIC client sends a handful in a scenario, so SimIo's 0-3% (once
+    // a QUIC client sends a handful in a scenario, so the old SimIo's 0-3% (once
     // per socket) left a 4096-seed sweep without a single migration drop
     // or refused token (#509).
     drawn.faults.rebind_ppm = if (random.uintLessThan(u8, 8) == 0) 10_000 * (1 + random.uintAtMost(u32, 9)) else 0;

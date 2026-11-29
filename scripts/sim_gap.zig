@@ -103,7 +103,7 @@ const startup_reason = "named only from startup or outside code, which the sim d
 
 /// Code that exists to test or to simulate, beside the two patterns
 /// `isHarness` matches by name (`*_test.zig`, `Test*.zig`).
-const harness_paths = [_][]const u8{ "testing/", "io/SimIo.zig", "io/sim_process.zig", "io/simulated.zig", "tls_heap_proof.zig" };
+const harness_paths = [_][]const u8{ "testing/", "io/sim_process.zig", "io/simulated.zig", "tls_heap_proof.zig" };
 
 /// Name prefixes of the fuzz and check helpers that live outside `test`
 /// blocks; each must be followed by an upper-case letter or `_`.

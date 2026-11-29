@@ -188,7 +188,7 @@ live, stays auditable Zig.
 
 ### The Io seam
 
-- **One contract, two backends.** `Server(runtime)` and everything
+- **One contract, one adapter.** `Server(runtime)` and everything
   under it are generic over an Io contract that `io.assertIoInterface`
   checks:
   - `ZevIo` is the production backend: the contract over zev
@@ -197,13 +197,17 @@ live, stays auditable Zig.
     zoxy's benchmark found no regression against it on the bench host
     (zoxy-io/zev#2) — a run that rules out a large regression, not a
     small one;
-  - `SimIo` is the simulator's (§9);
-  - `io/contract_test.zig` runs one suite against both: `SimIo` directly,
-    `ZevIo` from `io/zev_contract_test.zig`, which also pins, or records a
-    written verdict for, every errno-to-error arm only a real kernel
-    reaches, and what the adapter synthesizes over zev. The generic
-    scenarios also run on `ZevIo` over zev's simulator, the first step of
-    retiring `SimIo` (#509);
+  - `SimIo` is the simulator's (§9): the same `ZevIo`, over zev's
+    deterministic simulator (`io/simulated.zig`), with the process —
+    entropy, the wall clock, signals, the alarm, `abort`, the log sink,
+    unix paths — simulated beside it (`io/sim_process.zig`). It replaced
+    zoxy's own simulator, SimIo of old, so what the tests and the sweep
+    exercise is the adapter that ships (#509);
+  - `io/contract_test.zig` holds one suite, which `io/zev_contract_test.zig`
+    runs over a real backend and over zev's simulator alike, and which
+    also pins, or records a written verdict for, every errno-to-error arm
+    only a real kernel reaches, and what the adapter synthesizes over
+    zev;
   - process utilities that are no loop's — fd limits, the log sink, the
     alarm watchdog, entropy, the wall clock — live in `io/process.zig`,
     which `ZevIo` re-exports.
@@ -1661,8 +1665,10 @@ gates run at merge.
 | other backends | `zig build -Dtarget=aarch64-macos`, `-Dtarget=x86_64-macos` | every change (CI's backends job) | the kqueue builds compile; only release.yml's macOS legs run kqueue |
 | benchmark | `zig build bench` | at merge | bands compared across runs, plus hard RSS and drain gates |
 
-- **Simulation** (`sim/`). `SimIo` runs the real `Server` against
-  virtual sockets and a virtual clock, under a seeded adversary.
+- **Simulation** (`sim/`). `SimIo` — `ZevIo` over zev's simulator — runs
+  the real `Server` against virtual sockets and a virtual clock, under a
+  seeded adversary: zev's faults, drawn per seed, and zoxy's own
+  scenario draws.
   - **The adversary:**
     - partial reads and writes, down to one byte;
     - refused, black-holed and pressure-failed connects;
@@ -2040,7 +2046,8 @@ src/
     zev_io.zig          ZevIoOver(backend): the seam over zev, over any of zev's backends
     production.zig      the shipped instance: ZevIoOver(zev.Platform)
     process.zig         what only a process may do: fd limits, log sink, watchdog, entropy
-    SimIo.zig           simulation backend: virtual sockets, clock, adversary
+    simulated.zig       the tests' and the sim's instance: ZevIoOver(zev.Simulator)
+    sim_process.zig     its simulated process: wall clock, alarm, signals, entropy, sink
   mem/Pool.zig          Pool(T): startup allocation, intrusive free list, generations
   net/
     Conn.zig            connection slot: deadline and its cancel
@@ -2093,7 +2100,7 @@ src/
   tls_heap_proof.zig    the libcrypto heap measurements (zig build tls-heap-proof)
   testing/              shared test helpers: fuzz seeds, an origin, the scripted extensions,
                         and the embedder's bed and zero-allocation gate (zoxy.testing, §13)
-  *_test.zig            directed suites, mostly over SimIo (14 files)
+  *_test.zig            directed suites, mostly over zev's simulator (14 files)
 sim/                    the simulator: Harness, L4 and L7 populations, oracles
 smoke/                  the live gate and the h2spec and h3spec harnesses
 bench/                  zrk loopback harness, profile, micro benches
