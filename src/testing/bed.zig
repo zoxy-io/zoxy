@@ -1,5 +1,5 @@
 //! A test bed for a build on the library (#417): the build's options
-//! resolved, a server over the simulator (`SimIo`, §9) with the build's
+//! resolved, a server over zev's simulator (`SimIo`, §9) with the build's
 //! own extensions, an HTTP origin on every endpoint address the options
 //! name, and HTTP clients a test drives. Exported as `zoxy.testing`, so a
 //! custom build runs its pickers and policies through the same serving
@@ -40,7 +40,7 @@ const config_module = @import("../config.zig");
 const extension = @import("../extension.zig");
 const Options = @import("../Options.zig");
 const Server = @import("../Server.zig").Server;
-const SimIo = @import("../io/SimIo.zig");
+const SimIo = @import("../io/simulated.zig").Io;
 const Io = @import("../io/io.zig");
 const constants = @import("../constants.zig");
 const parser = @import("../http/parser.zig");
@@ -81,7 +81,7 @@ pub fn Bed(comptime extensions: extension.Extensions) type {
         comptime {
             // Every client and every origin connection is a simulated
             // socket, and so is each one the server opens for it.
-            assert(2 * (clients_max + origins_max * origin_conns_max) <= SimIo.sockets_max);
+            assert(2 * (clients_max + origins_max * origin_conns_max) <= SimIo.sim_sockets_max);
         }
 
         /// Resolve `options`, start the server and an origin on every
@@ -95,7 +95,7 @@ pub fn Bed(comptime extensions: extension.Extensions) type {
             const arena = bed.arena_state.allocator();
             bed.config = try config_module.resolve(arena, options);
             const limits = bed.config.limits;
-            try bed.sim_io.init(arena, .{
+            try bed.sim_io.initSim(arena, .{
                 .seed = seed,
                 // One number on both sides (§5): the ring the simulator
                 // registers is the one the server accounts against.
@@ -144,13 +144,16 @@ pub fn Bed(comptime extensions: extension.Extensions) type {
             bed.ran = true;
             try bed.sim_io.run();
             assert(bed.clients_open == 0);
-            for (bed.origins[0..bed.origins_count]) |*origin| {
-                origin.stopListening();
-                origin.closeRemaining();
-            }
+            for (bed.origins[0..bed.origins_count]) |*origin| origin.stopListening();
+            // The listeners' cancels, and what the origins' connections are
+            // still owed, delivered: what is open after has no op armed, so
+            // closing it is legal. The server's signal wait stays armed, and
+            // nothing will answer it, so the run ends in Deadlock, settled.
+            bed.sim_io.run() catch |err| if (err != error.Deadlock) return err;
+            for (bed.origins[0..bed.origins_count]) |*origin| origin.closeRemaining();
             try std.testing.expect(bed.server.isIdle());
             try std.testing.expect(bed.server.reconcile());
-            try std.testing.expect(bed.sim_io.sockets.isFullyReleased());
+            try std.testing.expect(bed.sim_io.socketsReleased());
         }
 
         /// The simulator's trace of every delivery this run made: equal for
@@ -158,7 +161,7 @@ pub fn Bed(comptime extensions: extension.Extensions) type {
         /// was not a function of what it was given (§9).
         pub fn trace(bed: *const Self) u64 {
             assert(bed.ran);
-            return bed.sim_io.trace_hash;
+            return bed.sim_io.traceHash();
         }
 
         /// A build's own counter (#435), summed over every site that
@@ -394,7 +397,11 @@ pub fn Bed(comptime extensions: extension.Extensions) type {
                 assert(origin.answer_len >= label.len);
             }
 
+            /// Again, unless the bed stopped listening: an accept that won its
+            /// race against the listener's cancel delivers a connection, and
+            /// the listener is gone after it.
             fn armAccept(origin: *Origin) void {
+                if (!origin.listening) return;
                 origin.io.accept(origin.listener, &origin.accept_completion, Origin, origin, onAccept);
             }
 

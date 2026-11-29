@@ -586,7 +586,7 @@ const example_options: @import("Options.zig") = .{
 };
 
 test "demandsFor: the effective config sizes both demands, not the ceilings" {
-    const SimIo = @import("io/SimIo.zig");
+    const SimIo = @import("io/simulated.zig").Io;
     const BudgetSim = Budget(.{ .Io = SimIo });
 
     var arena_instance = std.heap.ArenaAllocator.init(testing.allocator);
@@ -605,7 +605,7 @@ test "demandsFor: the effective config sizes both demands, not the ceilings" {
 }
 
 test "totalBytes: the measured arena joins the closed form" {
-    const SimIo = @import("io/SimIo.zig");
+    const SimIo = @import("io/simulated.zig").Io;
     const BudgetSim = Budget(.{ .Io = SimIo });
 
     var arena_instance = std.heap.ArenaAllocator.init(testing.allocator);
@@ -622,7 +622,7 @@ test "totalBytes: the measured arena joins the closed form" {
 }
 
 test "h2 pools: `Server.init` reserves exactly what the budget prices (#275)" {
-    const SimIo = @import("io/SimIo.zig");
+    const SimIo = @import("io/simulated.zig").Io;
     const BudgetSim = Budget(.{ .Io = SimIo });
 
     var arena_instance = std.heap.ArenaAllocator.init(testing.allocator);
@@ -631,7 +631,7 @@ test "h2 pools: `Server.init` reserves exactly what the budget prices (#275)" {
     // An L4 shape is enough: the pools are sized from the limits alone,
     // whatever the listeners speak, and nothing here serves a byte.
     var io: SimIo = undefined;
-    try io.init(arena, .{ .seed = 1, .buffer_group_count = 0 });
+    try io.initSim(arena, .{ .seed = 1, .buffer_group_count = 0 });
     const endpoints = [_]Io.Address{.{ .ip = std.Io.net.IpAddress.parseLiteral("127.0.0.1:19401") catch unreachable }};
     const clusters = [_]config_module.Config.Cluster{.{ .name = "origin", .endpoints = &endpoints }};
     const routes = [_]@import("http/router.zig").Route{.{ .prefix = "/", .cluster_index = 0 }};
