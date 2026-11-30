@@ -139,9 +139,6 @@ const muxed_backlog = "a multiplexed session backed up: a head or held DATA with
     "as they go and its origins answer once a body is in, so no seed of 1..4096 runs these " ++
     "lines (probed); kcov once counted some as run by attribution. http_proxy_test.zig's " ++
     "interim-under-deadline test and the h2c tests drive them";
-const h3_server_close = "an HTTP/3 connection told GOAWAY that the server itself closes once it " ++
-    "is drained or past its linger: no seed of 1..4096 runs it (probed), and kcov once counted " ++
-    "it run by attribution; h3/server_test.zig drives it";
 const test_teardown = "freeing the QUIC cipher contexts, which only tests do: a process keeps them " ++
     "for its life";
 const pump_policy = "the pump's own `sendSlice`, compiled only for a policy that brings none: the " ++
@@ -318,7 +315,6 @@ pub const exemptions = [_]Exemption{
     .{ .path = "http/h2/origin_pool.zig", .owner = "stepEvents", .lines = 3, .reason = rare },
     .{ .path = "http/h2/response.zig", .owner = "carried", .lines = 2, .reason = origin_answer },
     .{ .path = "http/h2/response.zig", .owner = "nominated", .lines = 7, .reason = origin_answer },
-    .{ .path = "http/h3/driver.zig", .owner = "closeIfDrained", .lines = 2, .reason = h3_server_close },
     .{ .path = "http/h3/exchange.zig", .owner = "capRequests", .lines = 6, .reason = h3_peer },
     .{ .path = "http/parser.zig", .owner = "appendNameByte", .lines = 1, .reason = rare },
     .{ .path = "http/parser.zig", .owner = "authorityIsWellFormed", .lines = 2, .reason = head_shape },

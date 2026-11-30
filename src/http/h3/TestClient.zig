@@ -163,6 +163,13 @@ pub fn TestClient(comptime IoType: type) type {
         receive_cancel: IoType.Completion,
         receiving: bool,
         cancel_armed: bool,
+        /// The receive armed now has had its cancel. One is all it takes:
+        /// a cancelled receive delivers once, as `Canceled` or with what it
+        /// already held. One stranded for good delivers nothing, and a
+        /// cancel re-armed on every cancel's delivery then kept the loop
+        /// busy forever at one instant, where the run should end in the
+        /// deadlock the sweep's strand check expects (seed 624326275).
+        receive_cancelled: bool,
         send_buffer: [ClientQuic.datagram_octets]u8,
         send_completion: IoType.DatagramCompletion,
         sending: bool,
@@ -266,6 +273,7 @@ pub fn TestClient(comptime IoType: type) type {
             client.receive_cancel = .{};
             client.receiving = false;
             client.cancel_armed = false;
+            client.receive_cancelled = false;
             client.send_completion = .{};
             client.sending = false;
             client.timer_completion = .{};
@@ -575,6 +583,7 @@ pub fn TestClient(comptime IoType: type) type {
         fn armReceive(client: *Self) void {
             assert(!client.receiving);
             client.receiving = true;
+            client.receive_cancelled = false;
             client.io.recvFrom(client.socket, &client.receive_buffer, &client.receive_completion, Self, client, onReceive);
         }
 
@@ -617,8 +626,10 @@ pub fn TestClient(comptime IoType: type) type {
             if (client.sending) return;
             if (client.quic.wantsSend() and !client.vanishes) return client.flush();
             if (client.receiving) {
-                if (!client.cancel_armed) {
+                // Its delivery, `Canceled` or not, comes back here.
+                if (!client.cancel_armed and !client.receive_cancelled) {
                     client.cancel_armed = true;
+                    client.receive_cancelled = true;
                     client.io.datagramCancel(&client.receive_completion, &client.receive_cancel, Self, client, onReceiveCancel);
                 }
                 return;
