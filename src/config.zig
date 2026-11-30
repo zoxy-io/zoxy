@@ -3696,7 +3696,7 @@ fn resolveMatch(
         resolved.host = try validateRouteHost(host);
     }
     if (match.path_prefix) |prefix| {
-        try validateRoutePrefix(prefix, head_buffer_bytes);
+        try validateRoutePrefix(arena, prefix, head_buffer_bytes);
         resolved.path_prefix = prefix;
     }
     if (match.methods) |methods| {
@@ -3903,8 +3903,8 @@ fn resolveAction(
             return .{ .header_remove = name };
         },
         .rewrite_prefix => |rewrite| {
-            try validateRoutePrefix(rewrite.from, head_buffer_bytes);
-            try validateRoutePrefix(rewrite.to, head_buffer_bytes);
+            try validateRoutePrefix(arena, rewrite.from, head_buffer_bytes);
+            try validateRoutePrefix(arena, rewrite.to, head_buffer_bytes);
             return .{ .rewrite_prefix = rewrite };
         },
     }
@@ -4030,7 +4030,7 @@ fn resolveRoutes(
     }
     const routes = try arena.alloc(router.Route, stated.len);
     for (stated, 0..) |route_stated, index| {
-        try validateRoutePrefix(route_stated.prefix, head_buffer_bytes);
+        try validateRoutePrefix(arena, route_stated.prefix, head_buffer_bytes);
         const host = if (route_stated.host) |raw| try validateRouteHost(raw) else null;
         const header = if (route_stated.header) |*raw|
             try resolveRouteHeader(raw)
@@ -4200,7 +4200,21 @@ fn validateRouteHost(host: []const u8) ResolveError![]const u8 {
 /// prefix that canonicalization would change (dot-segments, decodable or
 /// structure-changing escapes, a missing leading slash, a query) is
 /// rejected at load, not silently mismatched at request time.
-fn validateRoutePrefix(prefix: []const u8, head_buffer_bytes: u32) ResolveError!void {
+fn validateRoutePrefix(arena: std.mem.Allocator, prefix: []const u8, head_buffer_bytes: u32) ResolveError!void {
+    // Canonicalization only ever shrinks, so the prefix's own length bounds
+    // the scratch (one past the gate is refused before it is used). From
+    // the arena, not a stack array of the ceiling's size: a safe build
+    // fills a stack array declared `undefined` on every call, and a
+    // megabyte a prefix was most of the simulation's per-seed setup.
+    assert(head_buffer_bytes >= constants.head_buffer_bytes_min);
+    assert(head_buffer_bytes <= constants.head_buffer_bytes_max);
+    const out = try arena.alloc(u8, @min(prefix.len, head_buffer_bytes));
+    return validateRoutePrefixInto(prefix, head_buffer_bytes, out);
+}
+
+/// `validateRoutePrefix` over a scratch the caller owns, at least as wide
+/// as any prefix the gate lets through.
+fn validateRoutePrefixInto(prefix: []const u8, head_buffer_bytes: u32, out: []u8) ResolveError!void {
     assert(head_buffer_bytes >= constants.head_buffer_bytes_min);
     assert(head_buffer_bytes <= constants.head_buffer_bytes_max);
     if (prefix.len == 0 or prefix[0] != '/') {
@@ -4213,11 +4227,8 @@ fn validateRoutePrefix(prefix: []const u8, head_buffer_bytes: u32) ResolveError!
     if (prefix.len > head_buffer_bytes) {
         return error.RoutePrefixNotCanonical;
     }
-    // Canonicalization only ever shrinks, so the compile-time ceiling on
-    // the runtime gate above bounds the scratch. Stack is fine here:
-    // this is the loader, not the serving path §5 constrains.
-    var out: [constants.head_buffer_bytes_max]u8 = undefined;
-    const canonical = parser.canonicalTarget(prefix, out[0..]) catch {
+    assert(out.len >= prefix.len);
+    const canonical = parser.canonicalTarget(prefix, out) catch {
         return error.RoutePrefixNotCanonical;
     };
     if (canonical.query.len != 0 or !std.mem.eql(u8, canonical.path, prefix)) {
@@ -4320,7 +4331,9 @@ fn resolveHttpCheck(http: *const Options.Cluster.Check.Http) ResolveError!Config
     // smallest head buffer any config can choose (the comptime relation
     // in constants.zig), so the tighter runtime gate can never bind.
     comptime assert(constants.health_check_path_bytes_max < constants.head_buffer_bytes_min);
-    validateRoutePrefix(path, constants.head_buffer_bytes_min) catch
+    // Capped above, so a stack scratch of the cap holds it.
+    var out: [constants.health_check_path_bytes_max]u8 = undefined;
+    validateRoutePrefixInto(path, constants.head_buffer_bytes_min, &out) catch
         return error.ClusterCheckPathNotCanonical;
     if (http.host) |host| {
         if (host.len == 0 or host.len > constants.health_check_host_bytes_max) {
