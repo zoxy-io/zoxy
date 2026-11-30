@@ -254,6 +254,7 @@ jobs:
       - name: Resolve version
         id: ver
         run: |
+          set -euo pipefail
           ref="${{ github.event.inputs.tag || github.ref_name }}"
           echo "tag=$ref" >> "$GITHUB_OUTPUT"
           echo "version=${ref#v}" >> "$GITHUB_OUTPUT"
@@ -269,6 +270,33 @@ jobs:
             echo "::notice::dry run — building $ref, publishing nothing"
           else
             echo "dry=false" >> "$GITHUB_OUTPUT"
+          fi
+          # A release is the latest only when no higher version is tagged.
+          # A maintenance release on an older line (1.3.3 after 2.0.0) must
+          # leave GitHub's "Latest" and the Homebrew formula on the newer
+          # line: either would otherwise hand its users the older binary.
+          #
+          # Only plain X.Y.Z tags count: `sort -V` ranks a pre-release such
+          # as 2.0.0-rc.1, or any tag not a number, above 2.0.0, and one such
+          # tag would keep every later release from being Latest. A tag that
+          # is not plain X.Y.Z is never Latest itself.
+          version="${ref#v}"
+          plain='^[0-9]+\.[0-9]+\.[0-9]+$'
+          newest=$(git ls-remote --tags --refs origin 'refs/tags/v*' \
+            | sed 's#.*refs/tags/v##' | { grep -E "$plain" || true; } | sort -V | tail -1)
+          if [ -z "$newest" ]; then
+            echo "::error::no X.Y.Z version tag found on origin"
+            exit 1
+          fi
+          highest=$(printf '%s\n%s\n' "$newest" "$version" | sort -V | tail -1)
+          if ! printf '%s\n' "$version" | grep -qE "$plain"; then
+            echo "latest=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::$ref is not a plain X.Y.Z version: not the latest release, no Homebrew update"
+          elif [ "$highest" = "$version" ]; then
+            echo "latest=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "latest=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::$ref is below v$newest: not the latest release, no Homebrew update"
           fi
 
       - uses: actions/download-artifact@v8
@@ -332,6 +360,9 @@ jobs:
           files: dist/*
           body_path: ${{ steps.notes.outputs.path }}
           generate_release_notes: ${{ steps.notes.outputs.generate }}
+          # Spelled out, so a missing output cannot fall to the API's
+          # default, which is Latest.
+          make_latest: ${{ steps.ver.outputs.latest == 'true' && 'true' || 'false' }}
 
       # A guard that fails closed can fail *silently*: if `dry` were ever
       # anything but the 'false' those two steps test for, a real release would
@@ -357,10 +388,20 @@ jobs:
             || { echo "::error::$tag has no SHA256SUMS.txt"; exit 1; }
           grep -qx "zoxy-$version-config.schema.json" assets.txt \
             || { echo "::error::$tag has no config schema"; exit 1; }
-          echo "$tag published complete"
+          # And "Latest" is where the version resolution put it.
+          latest=$(gh api "repos/${{ github.repository }}/releases/latest" --jq .tag_name)
+          if [ "${{ steps.ver.outputs.latest }}" = "true" ]; then
+            [ "$latest" = "$tag" ] \
+              || { echo "::error::Latest is $latest, not $tag"; exit 1; }
+          else
+            [ "$latest" != "$tag" ] \
+              || { echo "::error::$tag became Latest, though a higher version is tagged"; exit 1; }
+          fi
+          echo "$tag published complete; Latest is $latest"
 
       - name: Update Homebrew formula
-        if: steps.ver.outputs.dry == 'false'
+        # Only for the newest line; see `latest` in Resolve version.
+        if: steps.ver.outputs.dry == 'false' && steps.ver.outputs.latest == 'true'
         env:
           HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
         run: |
@@ -449,7 +490,10 @@ jobs:
       # reason — a red step is how an expired token gets noticed, and the site's
       # weekly refresh catches the page up in the meantime.
       - name: Notify zoxy-io/site
-        if: steps.ver.outputs.dry == 'false'
+        # Only for the newest line, as Homebrew: the site syncs its manual
+        # and config reference from the tag it is sent, so 1.3.3's notice
+        # put 1.3's documents over 2.0.0's.
+        if: steps.ver.outputs.dry == 'false' && steps.ver.outputs.latest == 'true'
         env:
           GH_TOKEN: ${{ secrets.SITE_DISPATCH_TOKEN }}
           TAG: ${{ steps.ver.outputs.tag }}
