@@ -208,8 +208,18 @@ pub fn Endpoint(comptime runtime: Runtime) type {
                 return endpoint.armReceive(receive);
             };
             assert(datagram.len <= receive.buffer.len);
-            // A zero-length datagram carries no packet.
-            if (datagram.len >= 1) endpoint.dispatch(receive.buffer[0..datagram.len], &datagram.peer);
+            // A zero-length datagram carries no packet. One from source port
+            // 0 names no port to answer (RFC 768), so no reply `dispatch`
+            // might send — Version Negotiation, a stateless reset, a
+            // handshake — has anywhere to go, and the seam asserts a port
+            // on every send.
+            if (datagram.len >= 1) {
+                if (datagram.peer.getPort() == 0) {
+                    endpoint.server.counters.increment("h3_datagrams_dropped");
+                } else {
+                    endpoint.dispatch(receive.buffer[0..datagram.len], &datagram.peer);
+                }
+            }
             // The datagram may have ended the last connection of a drain.
             if (endpoint.closing) return endpoint.finishClose();
             endpoint.armReceive(receive);

@@ -472,8 +472,8 @@ pub const Counters = struct {
     /// polled them: each pass then reads every request stream again.
     h3_events_overflowed: Value = Value.init(0),
     /// Datagrams no connection holds and nothing answers: too short, an
-    /// Initial that may not start one, one arriving during a drain, or one
-    /// with no send buffer free to answer.
+    /// Initial that may not start one, one arriving during a drain, one
+    /// from source port 0, or one with no send buffer free to answer.
     h3_datagrams_dropped: Value = Value.init(0),
     /// Version Negotiation packets sent for a version this side does not
     /// speak (RFC 9000 §6).
