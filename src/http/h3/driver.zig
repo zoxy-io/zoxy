@@ -268,12 +268,18 @@ pub fn Driver(comptime runtime: Runtime) type {
 
         /// A connection told to go away closes once its last exchange is
         /// done (RFC 9114 §5.2), with H3_NO_ERROR — and once the client has
-        /// heard everything this side said (`Slot.allHeard`), its probes go
-        /// unanswered (`Slot.unanswered`), or an idle window after the
-        /// GOAWAY passes, whichever is first. A request stream
-        /// whose HEADERS had not yet arrived whole has no exchange, and is
-        /// cut with it, which §5.2 allows: the client retries what it never
-        /// heard an answer to.
+        /// heard everything this side said (`Slot.allHeard`) and no request
+        /// below the GOAWAY is still arriving (`Slot.requestArriving`), its
+        /// probes go unanswered (`Slot.unanswered`), or an idle window after
+        /// the GOAWAY passes, whichever is first.
+        ///
+        /// A request below the GOAWAY's identifier "might have been
+        /// processed" (§5.2), so its client may not send it again elsewhere.
+        /// Under loss one can still be arriving when the rest are done: its
+        /// packets lost, a later request's arrived, and the identifier set
+        /// past it. Closing then cut it with no exchange ever begun, and it
+        /// was lost (#472). The wait lets its packets come again and its
+        /// exchange answer it.
         ///
         /// A closing endpoint sends CONNECTION_CLOSE and nothing else (RFC
         /// 9000 §10.2.1). Closing as soon as the last exchange was done
@@ -292,15 +298,19 @@ pub fn Driver(comptime runtime: Runtime) type {
         /// out the idle window held the whole slot a minute: on the
         /// benchmark's c1k-h3, enough of them to fill the pool at the
         /// request cap and refuse the clients replacing them. The idle
-        /// window still bounds a client that withholds the credit an answer
-        /// needs, which leaves nothing in flight to probe with.
+        /// window still bounds what leaves nothing in flight to probe with:
+        /// a client that withholds the credit an answer needs, and one that
+        /// went with a request below the GOAWAY never sent whole, or never
+        /// sent at all on a stream it opened only by opening a later one.
+        /// A client still there sends that request again, or resets it.
         fn closeIfDrained(server: *ServerType, conn: *ConnType) void {
             const slot = conn.h3.?;
             if (slot.session.goaway_sent == null) return;
             if (conn.h2_streams != null) return;
             if (Half.over(conn)) return;
             assert(slot.goaway_ns != 0);
-            const waiting = !slot.allHeard() and !slot.unanswered();
+            const owed = slot.requestArriving() or !slot.allHeard();
+            const waiting = owed and !slot.unanswered();
             if (waiting and server.io.nowNs() < lingerDeadline(server, slot)) return;
             slot.quic.closeApplication(@backingInt(ApplicationCode.no_error));
             assert(Half.over(conn));

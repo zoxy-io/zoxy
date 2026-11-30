@@ -7,6 +7,7 @@
 //! pool given back.
 
 const std = @import("std");
+const h3 = @import("h3");
 
 const config_module = @import("../../config.zig");
 const extension = @import("../../extension.zig");
@@ -553,6 +554,84 @@ test "h3 server: a connection the request cap ends closes only once the client h
         try std.testing.expect(!bed.client.answers[1].finished);
         try std.testing.expectEqual(@as(u32, 1), bed.origin.answered);
     }
+}
+
+test "h3 server: under loss, a request still arriving below the cap's GOAWAY is answered before the close" {
+    // Datagrams are lost, so the second request can arrive before the
+    // first. It reaches the cap of one, and the GOAWAY names the stream
+    // after it, with the first still arriving below. A request below the
+    // identifier "might have been processed" (RFC 9114 §5.2), so the client
+    // may not send it again elsewhere: the connection must wait for it and
+    // answer it, rather than close with it never begun (#472).
+    var below_late: u32 = 0;
+    var unheard: u32 = 0;
+    for (1..33) |seed| {
+        var faults = simulated.Faults.none;
+        faults.drop_ppm = 250_000;
+        const bed = try Bed.createWith(seed, faults, &capped_options);
+        defer bed.destroy();
+        try bed.run(&.{ .{ .path = "/one" }, .{ .path = "/two" } });
+        try std.testing.expectEqual(@as(u64, 1), bed.server.counters.get("l7_keepalive_requests_capped"));
+        // Loss can take every probe of a few rounds, or its acknowledgement:
+        // the server then takes the client for gone (`h3_unanswered_probes_max`,
+        // #475) and its GOAWAY is never heard. That trade-off is the idle
+        // window's, sooner, and not this test's.
+        const goaway = bed.client.goaway orelse {
+            unheard += 1;
+            // Whatever it did hear was answered whole.
+            try std.testing.expect(bed.origin.answered <= 2);
+            for (bed.client.answers[0..2]) |*answer| {
+                if (answer.finished) try std.testing.expectEqualStrings("hello", answer.bodyBytes());
+            }
+            continue;
+        };
+        var below: u32 = 0;
+        for (bed.client.answers[0..2], 0..) |*answer, index| {
+            if (h3.quic.stream_id.make(.client_bidirectional, index) < goaway) {
+                below += 1;
+                try std.testing.expect(answer.finished);
+                try std.testing.expectEqualStrings("hello", answer.bodyBytes());
+            } else {
+                // Not processed, as the GOAWAY says: refused if it reached
+                // this side, and never answered, so the client may send it
+                // again elsewhere.
+                try std.testing.expect(!answer.finished);
+            }
+        }
+        try std.testing.expectEqual(below, bed.origin.answered);
+        if (goaway == 8) below_late += 1;
+    }
+    // The case needs the second request in first: some seeds have it.
+    try std.testing.expect(below_late >= 1);
+    try std.testing.expect(unheard <= 4);
+}
+
+test "h3 server: a request below the GOAWAY with only a reserved frame read holds the close" {
+    // RFC 9114 §4.1 lets a reserved frame come ahead of the HEADERS, and the
+    // session reads past it on its own: some of the request is read, and it
+    // has no exchange. Below the cap's GOAWAY it is still arriving, so the
+    // close waits for its HEADERS (#472) — which never come here, so the
+    // idle window ends the wait. Closing at once would cut it.
+    const reserved_only = [_]u8{ 0x21, 0x00 }; // §7.2.8's first reserved type, empty.
+    const requests = [_]TestClient.Request{
+        .{ .raw_stream = &reserved_only, .raw_open = true },
+        .{ .path = "/two" },
+    };
+    const bed = try Bed.createWith(3, .none, &capped_options);
+    defer bed.destroy();
+    try bed.run(&requests);
+    // The second reached the cap, so the GOAWAY names the stream after it.
+    try std.testing.expectEqual(@as(?u64, 8), bed.client.goaway);
+    try std.testing.expect(bed.client.answers[1].finished);
+    try std.testing.expect(!bed.client.answers[0].finished);
+    try std.testing.expectEqual(@as(u32, 1), bed.origin.answered);
+    // No close from the server came before an idle window: the client's
+    // own idle timeout, about as long, may end it first, and then none came.
+    const idle_ns = @as(u64, bed.config.idle_timeout_ms) * std.time.ns_per_ms;
+    if (bed.client.peer_closed_ns != 0) {
+        try std.testing.expect(bed.client.peer_closed_ns - bed.client.started_ns >= idle_ns);
+    }
+    try std.testing.expect(bed.server.io.nowNs() - bed.client.started_ns >= idle_ns);
 }
 
 /// A client of the capped bed that goes once its answers are in

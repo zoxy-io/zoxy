@@ -67,6 +67,9 @@ pub const Request = struct {
     /// The request stream's octets as given, frames and all, in place of
     /// everything above: what a test of the server's frame rules sends.
     raw_stream: ?[]const u8 = null,
+    /// Leave `raw_stream` open, with no FIN: a request whose rest never
+    /// comes.
+    raw_open: bool = false,
 };
 
 /// The application codes a test judges a server's refusals by (RFC 9114
@@ -379,7 +382,7 @@ pub fn TestClient(comptime IoType: type) type {
                     // As a request's own write below: a stream that takes
                     // nothing is ended for its caller, with no code, since
                     // no peer reset it.
-                    _ = client.quic.write(raw_id, raw, true) catch {
+                    _ = client.quic.write(raw_id, raw, !request.raw_open) catch {
                         client.answers[index].reset = true;
                     };
                     continue;
