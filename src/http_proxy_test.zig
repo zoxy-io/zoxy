@@ -81,6 +81,7 @@ const HttpClient = struct {
     send_completion: SimIo.Completion = .{},
     recv_completion: SimIo.Completion = .{},
     delay_completion: SimIo.Completion = .{},
+    read_delay_completion: SimIo.Completion = .{},
     socket: SimIo.Socket = undefined,
     address: std.Io.net.IpAddress = undefined,
     request: []const u8 = undefined,
@@ -106,6 +107,9 @@ const HttpClient = struct {
     /// Never read: a client whose socket fills and stays full, so what the
     /// proxy sends it waits on room that never comes.
     reads: bool = true,
+    /// A client that does not read at first (`reads` false) starts this
+    /// long after connecting, once what it held back has backed up.
+    reads_after_ms: u32 = 0,
     sent_len: u32 = 0,
     send_in_flight: bool = false,
     /// Past twice the proxy's head buffer: a response that fills that
@@ -140,6 +144,15 @@ const HttpClient = struct {
     fn onConnect(client: *HttpClient, result: Io.ConnectError!SimIo.Socket) void {
         client.socket = result catch unreachable;
         if (client.reads) client.armRecv();
+        if (!client.reads and client.reads_after_ms != 0) {
+            client.io.timerStart(
+                &client.read_delay_completion,
+                @as(u64, client.reads_after_ms) * std.time.ns_per_ms,
+                HttpClient,
+                client,
+                onReadDelay,
+            );
+        }
         // An empty request is a client that connects and says nothing —
         // a legal shape the proxy has its own answer for (the idle
         // window, never the #235 head budget), and one the simulator's
@@ -165,6 +178,13 @@ const HttpClient = struct {
         // ran; its socket is already closed, so there is nothing to send.
         if (client.outcome != .pending) return;
         client.armSend();
+    }
+
+    fn onReadDelay(client: *HttpClient, result: Io.TimerError!void) void {
+        result catch unreachable; // Nothing cancels the client's timer.
+        if (client.outcome != .pending) return;
+        client.reads = true;
+        client.armRecv();
     }
 
     fn armSend(client: *HttpClient) void {
@@ -9135,6 +9155,40 @@ test "l7: a 103 does not settle the exchange, so no answer is left unread" {
     try std.testing.expectEqual(@as(u64, 2), bed.server.counters.get("l7_interim_forwarded"));
     try std.testing.expectEqual(@as(u32, 2), bed.origin.requests_served);
     try bed.expectDrained();
+}
+
+test "l7: a deadline that expires while an interim is on its way to the client still answers (#232)" {
+    // The request's own deadline can fire while a `100 Continue` is being
+    // written to the client: nothing is committed as the response yet, so
+    // the exchange is still answerable and the verdict goes pending. The
+    // interim's write then completes with it pending, and must settle it
+    // rather than carry on as though no verdict were owed: an assertion
+    // that failed, and panicked a release build. Here the client reads
+    // nothing until long past the deadline, and its socket holds less
+    // than the interim, so the deadline lands inside the interim's write.
+    var seed: u64 = 1;
+    while (seed <= 16) : (seed += 1) {
+        var bed: Http1Bed = undefined;
+        try bed.setUp(std.testing.allocator, .{
+            .seed = seed,
+            .inbox_bytes = 8,
+            .origin_response = "HTTP/1.1 100 Continue\r\n\r\n",
+            .request_timeout_ms = 20,
+        });
+        defer bed.tearDown();
+        bed.client.reads = false;
+        bed.client.reads_after_ms = 100;
+
+        try bed.exchange("POST /upload HTTP/1.1\r\nHost: o\r\n" ++
+            "Expect: 100-continue\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody");
+
+        // The interim, whole, and then the 504 the deadline owed.
+        const response = bed.client.response();
+        try std.testing.expect(std.mem.startsWith(u8, response, "HTTP/1.1 100 Continue\r\n\r\n" ++
+            "HTTP/1.1 504 Gateway Timeout\r\n"));
+        try std.testing.expectEqual(@as(u64, 1), bed.server.counters.get("l7_gateway_timeout"));
+        try bed.expectDrained();
+    }
 }
 
 test "l7: an origin that only ever sends interims is cut at the bound" {
