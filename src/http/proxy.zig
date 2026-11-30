@@ -3045,7 +3045,24 @@ pub fn Proxy(comptime runtime: Runtime) type {
             // Nothing between the deferral and here could end it: under the
             // borrow its driver stepped nothing (`Driver.kick`).
             assert(!ServerType.exchangeEnding(owed));
-            resumeAfterInterim(server, owed);
+            afterInterimDelivered(server, owed);
+        }
+
+        /// A multiplexed stream's interim is in its session. The exchange
+        /// goes on, unless the §8 deadline's verdict went pending while the
+        /// interim waited for room: then the verdict settles, once the ops it
+        /// forced have drained, as `onClientWritten` settles an HTTP/1.1
+        /// one (#232, #509).
+        fn afterInterimDelivered(server: *ServerType, stream: *StreamType) void {
+            assert(stream.muxed());
+            assert(stream.client_write.pending.len == 0);
+            if (stream.l7.pending_verdict != .none) {
+                // What made the exchange answerable still holds.
+                assert(stream.phase == .exchanging);
+                assert(!stream.l7.response_started);
+                return settlePendingVerdict(server, stream);
+            }
+            resumeAfterInterim(server, stream);
         }
 
         fn parseResponseUnderBorrow(server: *ServerType, stream: *StreamType) void {
@@ -4791,6 +4808,16 @@ pub fn Proxy(comptime runtime: Runtime) type {
             {
                 return; // The sibling's forced completion re-enters here.
             }
+            // A multiplexed stream's interim still waiting for room in its
+            // session: no op of the stream's carries it, as one carries an
+            // HTTP/1.1 interim's write, so it is waited for here. The answer
+            // must follow it, and `armClientWrite` takes an empty write. Its
+            // delivery settles the verdict (`afterInterimDelivered`).
+            if (stream.muxed() and stream.client_write.then == .interim_sent and
+                stream.client_write.pending.len != 0)
+            {
+                return;
+            }
             const verdict = stream.l7.pending_verdict;
             stream.l7.pending_verdict = .none;
             switch (verdict) {
@@ -5172,7 +5199,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
                 // Under a parse's borrow, the next parse is owed to it
                 // (`resumeOwedInterim`); from `.writable`, it runs now.
                 .interim_sent => {
-                    if (!server.headerScratchLent()) return resumeAfterInterim(server, stream);
+                    if (!server.headerScratchLent()) return afterInterimDelivered(server, stream);
                     assert(server.h2_interim_owed == null);
                     server.h2_interim_owed = stream;
                     return;
