@@ -292,7 +292,7 @@ pub fn build(b: *std.Build) void {
     });
     const sim_run = b.addRunArtifact(sim_exe);
     sim_run.addPassthruArgs();
-    const sim_step = b.step("sim", "Deterministic simulation: -- [seed] [iterations] | fuzz");
+    const sim_step = b.step("sim", "Deterministic simulation: -- [seed] [iterations] [keep-going] [jobs=N] | fuzz");
     sim_step.dependOn(&sim_run.step);
 
     // §5 config schema: a standalone tool renders the JSON Schema derived
