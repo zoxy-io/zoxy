@@ -21,6 +21,7 @@
 //! h3's own CRYPTO_BUFFER_EXCEEDED, raised before any of them reach here.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const h3 = @import("h3");
 
 const constants = @import("../../constants.zig");
@@ -109,6 +110,12 @@ pub const Slot = struct {
     /// A driver pass is running: what an exchange stages now goes out when
     /// it ends, and a teardown it decides on waits for it.
     driving: bool,
+    /// Tests only (#522): every `stream_readable` a pass polls is taken as
+    /// dropped, as a full event queue drops what comes after it, so the
+    /// driver's overflow path can be driven. A crafted datagram of many
+    /// small STREAM frames overflows the real queue; a test cannot build
+    /// one. No field at all outside tests.
+    drop_readable: if (builtin.is_test) bool else void,
     /// Request streams released from the session while their request was
     /// still arriving or unread: whatever arrives on them is consumed and
     /// dropped at the transport, since the session would read it as a new
@@ -179,6 +186,7 @@ pub const Slot = struct {
         slot.peer = start.peer;
         slot.local = start.source;
         slot.driving = false;
+        if (builtin.is_test) slot.drop_readable = false;
         slot.drains_len = 0;
         slot.goaway_ns = 0;
         slot.close_datagram_len = 0;

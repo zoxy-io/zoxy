@@ -19,6 +19,7 @@
 //! credit or an acknowledgement opens room.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const h3 = @import("h3");
 
 const Runtime = @import("../../extension.zig").Runtime;
@@ -408,23 +409,48 @@ pub fn Driver(comptime runtime: Runtime) type {
         fn pollEvents(server: *ServerType, conn: *ConnType) void {
             const slot = conn.h3.?;
             var polled: u32 = 0;
+            var dropped: u32 = 0;
             while (slot.quic.poll()) |event| : (polled += 1) {
                 assert(polled < polls_max);
                 switch (event) {
                     .handshake_confirmed => onConfirmed(server, conn),
-                    .stream_readable => |id| readStream(server, conn, id),
+                    .stream_readable => |id| {
+                        if (dropsReadable(slot)) {
+                            dropped += 1;
+                        } else {
+                            readStream(server, conn, id);
+                        }
+                    },
                     .stream_reset => |reset| onReset(server, conn, reset.stream),
                     .stream_stopped => |stopped| onStopped(server, conn, stopped.stream),
                     .packets_lost => |count| server.counters.incrementBy("h3_packets_lost", count),
                     .closed => |closed| onClosed(server, conn, closed.idle),
-                    .overflowed => {
-                        server.counters.increment("h3_events_overflowed");
-                        rereadAll(conn);
-                        readNewRequests(server, conn);
-                    },
+                    .overflowed => onOverflowed(server, conn),
                     .stream_delivered, .key_updated => {},
                 }
             }
+            assert(dropped <= polled);
+            // After the pass's events, where the transport reports its own
+            // overflow before them (`poll`): the reads are idempotent, so the
+            // order changes nothing a test can see.
+            if (dropped != 0) onOverflowed(server, conn);
+        }
+
+        /// Events were dropped: every request stream is read again for what
+        /// they would have said, the new ones and the late ones too.
+        fn onOverflowed(server: *ServerType, conn: *ConnType) void {
+            assert(conn.state == .h3);
+            assert(conn.h3.?.driving);
+            server.counters.increment("h3_events_overflowed");
+            rereadAll(conn);
+            readLateRequests(server, conn);
+            readNewRequests(server, conn);
+        }
+
+        /// Whether a test has the pass drop its `stream_readable` events
+        /// (`Slot.drop_readable`): never outside tests.
+        fn dropsReadable(slot: *const Connection.Slot) bool {
+            return if (builtin.is_test) slot.drop_readable else false;
         }
 
         /// The QUIC handshake is confirmed (RFC 9001 §4.1.2): counted, a
@@ -657,6 +683,44 @@ pub fn Driver(comptime runtime: Runtime) type {
             while (index < constants.h3_requests_max) : (index += 1) {
                 if (Half.over(conn)) return;
                 readStream(server, conn, first + index * stream_id.kind_count);
+            }
+        }
+
+        /// The request streams below `next_request` the transport holds with
+        /// no exchange (#522): a request whose packets came after a later
+        /// one's had moved `next_request` past it, and whose event was among
+        /// those dropped. Nothing else would ever read it; its octets are all
+        /// in, so no new event comes. `rereadAll` has every one an exchange
+        /// holds. One whose request was read whole or reset is over; one
+        /// whose exchange ended and is still draining is the drain's.
+        fn readLateRequests(server: *ServerType, conn: *ConnType) void {
+            const slot = conn.h3.?;
+            const streams = &slot.quic.streams;
+            assert(streams.count <= Connection.streams_max);
+            // Their ids first: a read can retire a stream, and the table
+            // moves when one does (`Streams.sweep`).
+            var late: [Connection.requests_max]u64 = undefined;
+            var late_len: usize = 0;
+            for (streams.streams[0..streams.count]) |*stream| {
+                if (stream_id.kindOf(stream.id) != .client_bidirectional) continue;
+                if (stream.id >= slot.session.next_request) continue;
+                if (Shared.findH3(conn, @intCast(stream.id)) != null) continue;
+                if (slot.draining(stream.id)) continue;
+                switch (stream.receive_state) {
+                    .receiving, .size_known => {},
+                    .data_read, .reset => continue,
+                }
+                // This side advertises `requests_max` client request streams
+                // and raises the limit one per retirement, so the table holds
+                // no more, implicit openings included.
+                assert(late_len < late.len);
+                late[late_len] = stream.id;
+                late_len += 1;
+            }
+            assert(late_len <= streams.count);
+            for (late[0..late_len]) |id| {
+                if (Half.over(conn)) return;
+                readStream(server, conn, id);
             }
         }
 
