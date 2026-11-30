@@ -16,6 +16,10 @@ const zssl = @import("zssl");
 
 const Engine = @import("Engine.zig");
 
+/// A ticket held between two connections, as the TCP test client holds
+/// one: the bytes and the PSK, outliving the session that issued them.
+pub const SessionTicket = @import("TestClient.zig").SessionTicket;
+
 const assert = std.debug.assert;
 
 const QuicClient = @This();
@@ -26,9 +30,16 @@ reassembly: [reassembly_bytes]u8,
 /// The handshake completed: the server's Finished verified, the client's
 /// own sent.
 connected: bool,
-/// NewSessionTickets the server sent, counted and otherwise dropped:
-/// nothing here resumes.
+/// NewSessionTickets the server sent (#455).
 tickets: u32,
+/// The first of them, with the PSK derived while this session was alive:
+/// what a later client offers back to resume. Meaningful once
+/// `ticket.identity_bytes` is non-zero.
+ticket: SessionTicket,
+/// The handshake resumed the session the offered ticket named, rather
+/// than running a full one: set once it connects, readable after
+/// `deinit`.
+resumed: bool,
 /// The leaf's public key, copied out once the handshake connects (#297):
 /// the transport deinits `hs` when it ends, and a gate reads this after.
 server_key: [zssl.peer_certificate.public_key_bytes_max]u8,
@@ -59,6 +70,10 @@ pub const Config = struct {
     /// a gate sweeps ChaCha20-Poly1305 and AES-256-GCM through, which the
     /// server's own preference never picks over AES-128-GCM.
     cipher_suites: []const CipherSuite = &zssl.cipher_suite.offer_default,
+    /// Offer this ticket in the hello (#455): the server resumes the
+    /// session it names, or ignores it and runs a full handshake. Must
+    /// outlive the handshake.
+    resume_with: ?*const SessionTicket = null,
 };
 
 /// In place — the handshake borrows `reassembly` — and the ClientHello
@@ -68,6 +83,8 @@ pub fn init(client: *QuicClient, config: *const Config, sink: *const Engine.Quic
     assert(config.server_name.len >= 1);
     client.connected = false;
     client.tickets = 0;
+    client.ticket = .empty;
+    client.resumed = false;
     client.server_key_bytes = 0;
     client.suite = null;
     client.hs = zssl.ClientHandshake.init(&.{
@@ -78,6 +95,7 @@ pub fn init(client: *QuicClient, config: *const Config, sink: *const Engine.Quic
         .certificate_policy = .leaf_signature,
         .reassembly = &client.reassembly,
         .cipher_suites = config.cipher_suites,
+        .resume_session = if (config.resume_with) |ticket| ticket.resumption() else null,
         .quic = .{ .transport_parameters = config.transport_parameters },
     });
     const hello = client.hs.startCrypto();
@@ -87,10 +105,11 @@ pub fn init(client: *QuicClient, config: *const Config, sink: *const Engine.Quic
 
 /// The public key the server's leaf carried (#297), as
 /// `std.crypto.Certificate` reads one out of a leaf; null for a handshake
-/// that never connected. Readable after `deinit`.
+/// that never connected, or resumed without one. Readable after `deinit`.
 pub fn serverPublicKey(client: *const QuicClient) ?[]const u8 {
     if (client.server_key_bytes == 0) return null;
     assert(client.connected);
+    assert(!client.resumed);
     return client.server_key[0..client.server_key_bytes];
 }
 
@@ -104,6 +123,25 @@ fn keepServerKey(client: *QuicClient) void {
     assert(key.len <= client.server_key.len);
     @memcpy(client.server_key[0..key.len], key);
     client.server_key_bytes = @intCast(key.len);
+}
+
+/// Copy a NewSessionTicket out, with the PSK it opens to (RFC 8446
+/// §4.6.1), derived now while the session that issued it is alive. One
+/// past the identity's room is not kept, as the TCP test client keeps
+/// none.
+fn keepTicket(client: *QuicClient, issued: *const zssl.ClientHandshake.Ticket) void {
+    assert(client.ticket.identity_bytes == 0);
+    if (issued.ticket.len > client.ticket.identity.len) return;
+    assert(issued.ticket.len >= 1);
+    var psk_buffer: [zssl.cipher_suite.hash_bytes_max]u8 = undefined;
+    const psk = client.hs.resumptionPsk(issued.nonce, &psk_buffer);
+    assert(psk.len == 32 or psk.len == 48);
+    @memcpy(client.ticket.identity[0..issued.ticket.len], issued.ticket);
+    client.ticket.identity_bytes = @intCast(issued.ticket.len);
+    @memset(&client.ticket.psk, 0);
+    @memcpy(client.ticket.psk[0..psk.len], psk);
+    client.ticket.psk_bytes = @intCast(psk.len);
+    client.ticket.obfuscated_age = issued.age_add;
 }
 
 pub fn deinit(client: *QuicClient) void {
@@ -121,11 +159,20 @@ pub fn deliver(client: *QuicClient, level: Engine.QuicLevel, bytes: []const u8, 
             .crypto => |crypto| try sink.crypto(sink.ctx, crypto.level, crypto.bytes),
             .secret => |secret| try sink.secret(sink.ctx, &secret),
             .transport_parameters => |parameters| try sink.transportParameters(sink.ctx, parameters),
-            .ticket => client.tickets += 1,
+            .ticket => |issued| {
+                client.tickets += 1;
+                // The first only: a server issues several, and they are
+                // interchangeable.
+                if (client.ticket.identity_bytes == 0) client.keepTicket(&issued);
+            },
             .connected => {
                 assert(!client.connected);
                 client.connected = true;
-                client.keepServerKey();
+                client.resumed = client.hs.resumed;
+                if (client.resumed) assert(client.hs.config.resume_session != null);
+                // A resumed handshake sends no certificate (RFC 8446 §2.2):
+                // there is no leaf's key to keep.
+                if (!client.resumed) client.keepServerKey();
                 client.suite = std.meta.activeTag(client.hs.ladder.?);
                 // zssl refuses a ServerHello naming a suite it did not offer.
                 assert(std.mem.indexOfScalar(CipherSuite, client.hs.config.cipher_suites, client.suite.?) != null);

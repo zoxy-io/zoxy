@@ -46,6 +46,7 @@ pub const Quic = quic.Connection(.{
     .streams_max = streams_max,
     .stream_receive_octets = constants.h3_stream_receive_bytes,
     .stream_send_octets = constants.h3_stream_send_bytes,
+    .crypto_octets = constants.h3_crypto_bytes,
 });
 
 /// HTTP/3 over it. The field section a client may send is held to what one
@@ -68,6 +69,10 @@ comptime {
     assert(connection_id_bytes <= ConnectionId.octets_max);
     // A record keeps a close, never a datagram of any size.
     assert(constants.h3_close_datagram_bytes_max < Quic.datagram_octets);
+    // A connection's tickets are all the 1-RTT level's CRYPTO this side
+    // sends, and they go into it together (#455).
+    assert(constants.tls_tickets_per_handshake * TlsEngine.session_ticket_bytes_max <=
+        constants.h3_crypto_bytes);
 }
 
 /// The connection pool's element (§5): a transport and its session, laid

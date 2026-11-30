@@ -24,6 +24,8 @@ const h3 = @import("h3");
 const Runtime = @import("../../extension.zig").Runtime;
 const constants = @import("../../constants.zig");
 const Connection = @import("Connection.zig");
+const Tickets = @import("../../tls/Tickets.zig");
+const TlsEngine = @import("../../tls/Engine.zig");
 
 const assert = std.debug.assert;
 const stream_id = h3.quic.stream_id;
@@ -409,7 +411,7 @@ pub fn Driver(comptime runtime: Runtime) type {
             while (slot.quic.poll()) |event| : (polled += 1) {
                 assert(polled < polls_max);
                 switch (event) {
-                    .handshake_confirmed => server.counters.increment("h3_handshakes"),
+                    .handshake_confirmed => onConfirmed(server, conn),
                     .stream_readable => |id| readStream(server, conn, id),
                     .stream_reset => |reset| onReset(server, conn, reset.stream),
                     .stream_stopped => |stopped| onStopped(server, conn, stopped.stream),
@@ -422,6 +424,58 @@ pub fn Driver(comptime runtime: Runtime) type {
                     },
                     .stream_delivered, .key_updated => {},
                 }
+            }
+        }
+
+        /// The QUIC handshake is confirmed (RFC 9001 §4.1.2): counted, a
+        /// resumed one apart, and the client issued its tickets (#455).
+        fn onConfirmed(server: *ServerType, conn: *ConnType) void {
+            const engine = conn.tls.?;
+            assert(engine.isQuic());
+            assert(engine.isConnected());
+            server.counters.increment("h3_handshakes");
+            if (engine.isResumed()) server.counters.increment("h3_resumed");
+            issueTickets(server, conn);
+        }
+
+        /// RFC 8446 §4.6.1's tickets for a QUIC client (#455), as a TCP one
+        /// is issued them (`Server.stageTlsTickets`): sealed under the
+        /// listener's keys, each a NewSessionTicket on the application
+        /// level's CRYPTO stream (RFC 9001 §4.1.3), and never with early
+        /// data. A returning client then skips the certificate and the
+        /// signature. Best-effort, as over TCP: a listener with no key, or
+        /// that asks for client certificates, issues none, and a client
+        /// whose hello allowed no `psk_dhe_ke` is refused one
+        /// (`TicketNotPermitted`); its next handshake is a full one.
+        fn issueTickets(server: *ServerType, conn: *ConnType) void {
+            const slot = conn.h3.?;
+            const engine = conn.tls.?;
+            assert(engine.isConnected());
+            assert(slot.quic.handshakeConfirmed() or Half.over(conn));
+            if (engine.tickets == null) return;
+            if (Half.over(conn)) return;
+            // Before the first seal, so no ticket is sealed under a key
+            // older than its interval.
+            server.maybeRotateTicketKey();
+            var issued: u8 = 0;
+            while (issued < constants.tls_tickets_per_handshake) : (issued += 1) {
+                // Drawn through the seam, so a seeded run replays them (§9).
+                // The sealing nonce never repeats under one key; the ticket
+                // nonce is unique within the connection (§4.6.1).
+                var material: [Tickets.nonce_bytes + 4]u8 = undefined;
+                server.io.fillRandom(&material);
+                const ticket_nonce = [_]u8{issued};
+                const message = engine.quicSessionTicket(
+                    &ticket_nonce,
+                    std.mem.readInt(u32, material[Tickets.nonce_bytes..][0..4], .big),
+                    material[0..Tickets.nonce_bytes].*,
+                ) catch return;
+                assert(message.len >= 1);
+                assert(message.len <= TlsEngine.session_ticket_bytes_max);
+                // Room for every ticket, by the comptime bound in
+                // Connection.zig: nothing else goes out at this level.
+                slot.quic.cryptoIn(.one_rtt, message) catch unreachable;
+                server.counters.increment("h3_tickets_issued");
             }
         }
 

@@ -10,6 +10,7 @@ const std = @import("std");
 const h3 = @import("h3");
 
 const config_module = @import("../../config.zig");
+const constants = @import("../../constants.zig");
 const extension = @import("../../extension.zig");
 const Options = @import("../../Options.zig");
 const Server = @import("../../Server.zig").Server;
@@ -24,6 +25,7 @@ const assert = std.debug.assert;
 
 const cert_pem = @embedFile("../../tls/testdata/cert.pem");
 const key_pem = @embedFile("../../tls/testdata/key.pem");
+const client_ca_pem = @embedFile("../../tls/testdata/client-ca.pem");
 
 /// Every datagram arrives twice, and no transfer is cut short.
 const every_datagram_twice: simulated.Faults = blk: {
@@ -80,6 +82,29 @@ const capped_options: Options = .{
             .target = .{ .cluster = "origin" },
             .max_body_bytes = defaults.max_body_bytes,
             .keepalive_requests = 1,
+            .quic = .{ .bind = .{ .ip = loopback(listen_port) } },
+        } },
+    }},
+    .clusters = options.clusters,
+    .timeouts = options.timeouts,
+    .limits = options.limits,
+};
+
+/// The bed's options on a listener that asks clients for a certificate,
+/// and lets on one that has none (#304).
+const client_ca_options: Options = .{
+    .listeners = &.{.{
+        .bind = .{ .ip = loopback(listen_port) },
+        .tls = .{
+            .cert_pem = cert_pem,
+            .key_pem = key_pem,
+            .label = "the test's fixture",
+            .client_ca = .{ .ca_pem = client_ca_pem, .verify = .optional },
+        },
+        .protocol = .{ .http = .{
+            .target = .{ .cluster = "origin" },
+            .max_body_bytes = defaults.max_body_bytes,
+            .keepalive_requests = defaults.keepalive_requests,
             .quic = .{ .bind = .{ .ip = loopback(listen_port) } },
         } },
     }},
@@ -252,6 +277,28 @@ const Bed = struct {
         try std.testing.expect(bed.server.reconcile());
     }
 
+    /// The first client is done: the second starts, offering the ticket
+    /// the first was issued (#455).
+    fn onFirstDoneResuming(context: *anyopaque) void {
+        const bed: *Bed = @ptrCast(@alignCast(context));
+        var seed: [64]u8 = undefined;
+        for (&seed, 0..) |*octet, index| octet.* = @intCast(index + 101);
+        const ticket = &bed.client.tls.ticket;
+        bed.second.startResuming(&bed.sim_io, loopback(listen_port), bed.second_requests, seed, ticket, onClientDone, bed) catch unreachable;
+    }
+
+    /// Two clients, the second after the first and resuming its session.
+    fn runResumed(bed: *Bed, first: []const TestClient.Request, second: []const TestClient.Request) !void {
+        bed.second_requests = second;
+        var seed: [64]u8 = undefined;
+        for (&seed, 0..) |*octet, index| octet.* = @intCast(index + 1);
+        try bed.client.start(&bed.sim_io, loopback(listen_port), first, seed, onFirstDoneResuming, bed);
+        try bed.sim_io.run();
+        try std.testing.expect(bed.second.done);
+        try std.testing.expect(bed.server.isIdle());
+        try std.testing.expect(bed.server.reconcile());
+    }
+
     fn onEitherDone(context: *anyopaque) void {
         const bed: *Bed = @ptrCast(@alignCast(context));
         assert(bed.both_done < 2);
@@ -285,6 +332,42 @@ const Bed = struct {
         try std.testing.expect(bed.server.reconcile());
     }
 };
+
+test "h3 server: a QUIC client is issued tickets, and its next connection resumes with one" {
+    // RFC 8446 §4.6.1 over QUIC (RFC 9001 §4.1.3, #455): the first
+    // handshake is a full one and leaves the client its tickets; a second
+    // connection offering one skips the certificate and the signature,
+    // and is served as the first was.
+    const bed = try Bed.create(8);
+    defer bed.destroy();
+    try bed.runResumed(&.{.{ .path = "/hello" }}, &.{.{ .path = "/hello" }});
+    try std.testing.expect(!bed.client.tls.resumed);
+    try std.testing.expectEqual(@as(u32, constants.tls_tickets_per_handshake), bed.client.tls.tickets);
+    try std.testing.expect(bed.second.tls.resumed);
+    try std.testing.expectEqualStrings("hello", bed.second.answers[0].bodyBytes());
+    try std.testing.expectEqual(@as(u64, 2), bed.server.counters.get("h3_handshakes"));
+    try std.testing.expectEqual(@as(u64, 1), bed.server.counters.get("h3_resumed"));
+    try std.testing.expectEqual(
+        @as(u64, 2 * constants.tls_tickets_per_handshake),
+        bed.server.counters.get("h3_tickets_issued"),
+    );
+    // QUIC's own counters: TCP's stay where they were.
+    try std.testing.expectEqual(@as(u64, 0), bed.server.counters.get("tls_resumed"));
+    try std.testing.expectEqual(@as(u64, 0), bed.server.counters.get("tls_tickets_issued"));
+}
+
+test "h3 server: a listener that asks for client certificates issues QUIC clients no tickets" {
+    // A ticket seals the PSK alone, and a resumed handshake asks for no
+    // certificate (RFC 8446 §4.3.2): a resumed session would carry no
+    // identity. Over QUIC as over TCP, such a listener seals none (#455).
+    const bed = try Bed.createWith(9, .none, &client_ca_options);
+    defer bed.destroy();
+    try bed.run(&.{.{ .path = "/hello" }});
+    try std.testing.expectEqualStrings("hello", bed.client.answers[0].bodyBytes());
+    try std.testing.expectEqual(@as(u64, 1), bed.server.counters.get("h3_handshakes"));
+    try std.testing.expectEqual(@as(u64, 0), bed.server.counters.get("h3_tickets_issued"));
+    try std.testing.expectEqual(@as(u32, 0), bed.client.tls.tickets);
+}
 
 test "h3 server: a request over QUIC reaches the origin, and its answer comes back" {
     const bed = try Bed.create(1);

@@ -431,6 +431,14 @@ pub const Counters = struct {
     /// QUIC handshakes confirmed: the client's Finished verified (RFC 9001
     /// §4.1.2).
     h3_handshakes: Value = Value.init(0),
+    /// QUIC handshakes that resumed a session with a ticket this server
+    /// sealed, rather than running a full one (#455): no certificate sent
+    /// and no signature made. `tls_resumed` counts TCP's.
+    h3_resumed: Value = Value.init(0),
+    /// NewSessionTickets issued to QUIC clients, on the application level's
+    /// CRYPTO stream (#455), never with early data. `tls_tickets_issued`
+    /// counts TCP's.
+    h3_tickets_issued: Value = Value.init(0),
     /// First Initials shed because a conn slot or an HTTP/3 slot was free
     /// for neither, each refused (`h3_refused`). Outside the accept gate's
     /// shed sum, as no socket was accepted.
@@ -1330,6 +1338,7 @@ pub const Counters = struct {
         // handover, the resumption from the engine's own view of what it
         // negotiated.
         assert(counters.get("tls_resumed") <= counters.get("tls_handshakes_completed"));
+        assert(counters.get("h3_resumed") <= counters.get("h3_handshakes"));
         // A resumed handshake signs nothing, so the RSA-signed ones are
         // the full ones' subset, disjoint from the resumed (#411).
         assert(counters.get("tls_rsa_signed") <= counters.get("tls_handshakes_completed"));

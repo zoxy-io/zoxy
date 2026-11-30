@@ -54,8 +54,9 @@ const deviations = [_][]const u8{};
 /// The cases h3spec reports pending: ones it cannot run against this
 /// server at all. §12 records why.
 const pendings = [_][]const u8{
-    // §12: 0-RTT is out of scope (#449), so no session ticket is offered
-    // and no early-data key ever exists for h3spec to send CRYPTO under.
+    // §12: 0-RTT is out of scope (#449): no ticket allows early data
+    // (#455), so no early-data key ever exists for h3spec to send CRYPTO
+    // under.
     "MUST send PROTOCOL_VIOLATION if CRYPTO in 0-RTT is received [TLS 8.3]",
 };
 

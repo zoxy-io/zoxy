@@ -333,6 +333,8 @@ listener parses it.
     traffic.
   - Only on a listener that asks for no client certificate (see Mutual
     TLS).
+  - The same over QUIC (#455): two tickets once the handshake is
+    confirmed, on the 1-RTT level's CRYPTO stream.
   - A key seals for six hours; a ticket lives one hour.
   - Rotation is driven by sealing, not by a timer.
   - Keys never reach disk, so a restart costs each returning client one
@@ -2191,12 +2193,12 @@ chosen.
   field values inside the advertised size (`--max-header-length 3000`),
   so this bound is never what it tests.
 
-- **0-RTT is not offered** (RFC 9001 §4.6). No session ticket is issued
-  over QUIC — a ticket a TCP connection issued still resumes a QUIC
-  handshake, without early data — and the engine is configured for no
-  early data at all, so no client has an early-data key, and h3spec's one
-  0-RTT case is pending rather than run. Replay protection is a policy
-  question this release does not answer. `smoke/h3spec.zig` records it
+- **0-RTT is not offered** (RFC 9001 §4.6). A QUIC client is issued
+  session tickets once its handshake is confirmed, as a TCP client is
+  (#455), and resumes with one, but no ticket allows early data and the
+  engine is configured for none at all, so no client has an early-data
+  key, and h3spec's one 0-RTT case is pending rather than run. Replay
+  protection is a policy question this release does not answer. `smoke/h3spec.zig` records it
   as its one pending case.
 - **A QUIC connection is not migrated** (RFC 9000 §9). The server
   advertises `disable_active_migration` and drops a connection's
