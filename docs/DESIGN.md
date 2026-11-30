@@ -1352,7 +1352,10 @@ gates startup.
   timeout), its exchanges' deadlines and its age cap.
 - **Draining.** GOAWAY naming the next request stream, the requests below
   it finished, and the connection closed with `H3_NO_ERROR` once the
-  last is and the client has acknowledged all of it. The wait ends
+  last is and the client has acknowledged all of it. A request below the
+  GOAWAY still arriving, its packets lost while a later one's came, is
+  waited for and answered too (#472): RFC 9114 §5.2 lets the client take
+  it as maybe processed, so it could not be sent again. The wait ends
   sooner if three probe timeouts in a row go unanswered (#475): a client
   whose last acknowledgement and close were lost has gone. At most it
   lasts one idle window from the GOAWAY. The same close ends a

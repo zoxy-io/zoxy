@@ -187,14 +187,50 @@ pub const Slot = struct {
     /// Whether the transport holds nothing of this side's the client has
     /// yet to acknowledge: no ack-eliciting packet in flight, no stream
     /// octets or FIN waiting to be framed, no RESET_STREAM owed. With
-    /// `unanswered`, the only places in zoxy that read the transport's
-    /// recovery and stream state, both for the close after a GOAWAY.
+    /// `unanswered` and `requestArriving`, what the close after a GOAWAY
+    /// asks of the transport's recovery and stream state.
     pub fn allHeard(slot: *const Slot) bool {
         assert(slot.quic.streams.count <= streams_max);
         assert(slot.drains_len <= slot.drains.len);
         if (slot.quic.recovery.bytes_in_flight > 0) return false;
         if (slot.quic.streams.wantsSend()) return false;
         return !slot.quic.streams.owesReset();
+    }
+
+    /// Whether a request below the GOAWAY's identifier is still arriving,
+    /// its HEADERS not yet read: a stream the client opened, implicitly or
+    /// not, whose HEADERS have not all come — lost or late, while a later
+    /// request's arrived and set the identifier past it. RFC 9114 §5.2
+    /// says such a request "might have been processed", so the client may
+    /// not send it again elsewhere, and the connection waits to answer it
+    /// (#472). Asked only once no exchange is left.
+    ///
+    /// Nothing consumed is one such stream. One the session still tracks
+    /// is another: a reserved frame ahead of the HEADERS (RFC 9114 §4.1
+    /// allows it) is consumed on its own, and every exchange's end and
+    /// every refusal releases its stream (`drain`). One either side reset
+    /// is over.
+    pub fn requestArriving(slot: *const Slot) bool {
+        assert(slot.goaway_ns != 0);
+        const goaway_id = slot.session.goaway_sent.?;
+        assert(quic.stream_id.kindOf(goaway_id) == .client_bidirectional);
+        const streams = &slot.quic.streams;
+        assert(streams.count <= streams_max);
+        for (streams.streams[0..streams.count]) |*stream| {
+            if (quic.stream_id.kindOf(stream.id) != .client_bidirectional) continue;
+            if (stream.id >= goaway_id) continue;
+            if (stream.consumed != 0 and !slot.session.sequencer.tracks(stream.id)) continue;
+            switch (stream.receive_state) {
+                .receiving, .size_known => {},
+                .data_read, .reset => continue,
+            }
+            switch (stream.send_state) {
+                .sending, .data_sent, .data_recvd => {},
+                .reset, .reset_recvd => continue,
+            }
+            return true;
+        }
+        return false;
     }
 
     /// Whether the client has let `h3_unanswered_probes_max` probe
