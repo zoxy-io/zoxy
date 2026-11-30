@@ -133,6 +133,15 @@ const kcov_line = "a statement the sweep does run that kcov reports unrun: its i
 const kcov_line_x86 = "a statement the sweep runs on every architecture — arm64's kcov sees it " ++
     "run, and a seed's schedule is the same on both — that x86_64's kcov reports unrun, its " ++
     "instructions attributed to the lines around it";
+const muxed_backlog = "a multiplexed session backed up: a head or held DATA with no room for it, " ++
+    "or a §8 deadline on a stream still sending its body upstream, which needs an origin that " ++
+    "answers `Expect: 100-continue` before the body. The sweep's HTTP/2 and HTTP/3 clients read " ++
+    "as they go and its origins answer once a body is in, so no seed of 1..4096 runs these " ++
+    "lines (probed); kcov once counted some as run by attribution. http_proxy_test.zig's " ++
+    "interim-under-deadline test and the h2c tests drive them";
+const h3_server_close = "an HTTP/3 connection told GOAWAY that the server itself closes once it " ++
+    "is drained or past its linger: no seed of 1..4096 runs it (probed), and kcov once counted " ++
+    "it run by attribution; h3/server_test.zig drives it";
 const test_teardown = "freeing the QUIC cipher contexts, which only tests do: a process keeps them " ++
     "for its life";
 const pump_policy = "the pump's own `sendSlice`, compiled only for a policy that brings none: the " ++
@@ -229,7 +238,6 @@ pub const exemptions = [_]Exemption{
     .{ .path = "constants.zig", .owner = "completionQueueDepthFor", .lines = 11, .reason = startup },
     .{ .path = "constants.zig", .owner = "resolverOps", .lines = 2, .reason = startup },
     .{ .path = "counters.zig", .owner = "labeledTestAddress", .lines = 2, .reason = test_support },
-    .{ .path = "counters.zig", .owner = "render", .lines = 2, .reason = kcov_line },
     .{ .path = "counters.zig", .owner = "set", .lines = 2, .reason = test_support },
     .{ .path = "counters.zig", .owner = "tableBytes", .lines = 27, .reason = startup },
     .{ .path = "counters.zig", .owner = "writeEscaped", .lines = 2, .reason = head_shape },
@@ -273,6 +281,8 @@ pub const exemptions = [_]Exemption{
     .{ .path = "http/filter.zig", .owner = "rewritePath", .lines = 14, .reason = config_shape },
     .{ .path = "http/grpc.zig", .owner = "isGrpc", .lines = 2, .reason = grpc_timeout },
     .{ .path = "http/grpc.zig", .owner = "timeoutNs", .lines = 4, .reason = grpc_timeout },
+    .{ .path = "http/h2/Connection.zig", .owner = "drive", .lines = 2, .reason = muxed_backlog },
+    .{ .path = "http/h2/Connection.zig", .owner = "offerHeld", .lines = 3, .reason = muxed_backlog },
     .{ .path = "http/h2/Session.zig", .owner = "canSend", .lines = 1, .reason = rare },
     .{ .path = "http/h2/Session.zig", .owner = "creditConnection", .lines = 4, .reason = rare },
     .{ .path = "http/h2/Session.zig", .owner = "creditStream", .lines = 4, .reason = h2_peer },
@@ -298,6 +308,7 @@ pub const exemptions = [_]Exemption{
     .{ .path = "http/h2/downgrade.zig", .owner = "requestHead", .lines = 1, .reason = h2_request },
     .{ .path = "http/h2/downgrade.zig", .owner = "string", .lines = 4, .reason = test_support },
     .{ .path = "http/h2/downgrade.zig", .owner = "validated", .lines = 5, .reason = test_support },
+    .{ .path = "http/h2/exchange.zig", .owner = "stageHead", .lines = 1, .reason = muxed_backlog },
     .{ .path = "http/h2/origin.zig", .owner = "noBody", .lines = 6, .reason = origin_answer },
     .{ .path = "http/h2/origin.zig", .owner = "nominated", .lines = 7, .reason = origin_answer },
     .{ .path = "http/h2/origin.zig", .owner = "path", .lines = 10, .reason = origin_answer },
@@ -305,9 +316,9 @@ pub const exemptions = [_]Exemption{
     .{ .path = "http/h2/origin.zig", .owner = "requestCarries", .lines = 2, .reason = origin_answer },
     .{ .path = "http/h2/origin_pool.zig", .owner = "compose", .lines = 2, .reason = grpc_service },
     .{ .path = "http/h2/origin_pool.zig", .owner = "stepEvents", .lines = 3, .reason = rare },
-    .{ .path = "http/h2/origin_pool.zig", .owner = "streamWindow", .lines = 1, .reason = kcov_line },
     .{ .path = "http/h2/response.zig", .owner = "carried", .lines = 2, .reason = origin_answer },
     .{ .path = "http/h2/response.zig", .owner = "nominated", .lines = 7, .reason = origin_answer },
+    .{ .path = "http/h3/driver.zig", .owner = "closeIfDrained", .lines = 2, .reason = h3_server_close },
     .{ .path = "http/h3/exchange.zig", .owner = "capRequests", .lines = 6, .reason = h3_peer },
     .{ .path = "http/parser.zig", .owner = "appendNameByte", .lines = 1, .reason = rare },
     .{ .path = "http/parser.zig", .owner = "authorityIsWellFormed", .lines = 2, .reason = head_shape },
@@ -333,6 +344,7 @@ pub const exemptions = [_]Exemption{
     .{ .path = "http/parser.zig", .owner = "stepTrailer", .lines = 3, .reason = rare },
     .{ .path = "http/parser.zig", .owner = "upperHexDigit", .lines = 5, .reason = head_shape },
     .{ .path = "http/proxy.zig", .owner = "admitRequest", .lines = 2, .reason = head_shape },
+    .{ .path = "http/proxy.zig", .owner = "afterInterimDelivered", .lines = 3, .reason = muxed_backlog },
     .{ .path = "http/proxy.zig", .owner = "answerHeadOverflow", .lines = 1, .reason = census },
     .{ .path = "http/proxy.zig", .owner = "beginHandler", .lines = 1, .reason = head_shape },
     .{ .path = "http/proxy.zig", .owner = "clientAddressOf", .lines = 1, .reason = unix },
@@ -355,6 +367,8 @@ pub const exemptions = [_]Exemption{
     .{ .path = "http/proxy.zig", .owner = "respondPolicy", .lines = 2, .reason = extension },
     .{ .path = "http/proxy.zig", .owner = "respondRedirect", .lines = 1, .reason = head_shape },
     .{ .path = "http/proxy.zig", .owner = "sendResponseExcess", .lines = 6, .reason = origin_answer },
+    .{ .path = "http/proxy.zig", .owner = "settlePendingVerdict", .lines = 1, .reason = muxed_backlog },
+    .{ .path = "http/proxy.zig", .owner = "settleVerdict", .lines = 3, .reason = muxed_backlog },
     .{ .path = "http/proxy.zig", .owner = "targetViews", .lines = 2, .reason = head_shape },
     .{ .path = "http/render.zig", .owner = "append", .lines = 1, .reason = kcov_line_x86 },
     .{ .path = "http/render.zig", .owner = "claims", .lines = 1, .reason = tls_shape },
@@ -375,7 +389,6 @@ pub const exemptions = [_]Exemption{
     .{ .path = "net/client_hello.zig", .owner = "parseServerName", .lines = 2, .reason = hello_shape },
     .{ .path = "net/client_hello.zig", .owner = "slice", .lines = 3, .reason = test_support },
     .{ .path = "net/client_hello.zig", .owner = "takeVector", .lines = 2, .reason = hello_shape },
-    .{ .path = "net/health.zig", .owner = "beginCall", .lines = 1, .reason = kcov_line },
     .{ .path = "net/health.zig", .owner = "beginRequest", .lines = 4, .reason = health_shape },
     .{ .path = "net/health.zig", .owner = "beginRound", .lines = 3, .reason = census },
     .{ .path = "net/health.zig", .owner = "onProbeRecv", .lines = 1, .reason = health_shape },
