@@ -44,26 +44,29 @@
         // seam as `src/io/zev_io.zig` — io_uring on Linux, kqueue for macOS
         // development. It replaced the audited libxev fork, whose pin and
         // audit notes this entry's history holds. Pinned by content hash at
-        // zev's main 0e11b81. Re-audited from 4234b91: the one commit between
-        // changes zev's simulator, its tests and its docs (the teardown hook
-        // releases the sockets a strand took and the backlogs left waiting,
-        // which the nightly's four SocketLeak seeds needed), and no
-        // production path: loop.zig, the io_uring and kqueue backends, types
-        // and contract are source-identical, and the cost table is unchanged.
-        // 4234b91's own re-audit, from 3102a73, said the same, and that was
-        // wrong: the range carried d468fc7, the timer heap's hole sift
-        // (zoxy-io/zev#7), a production path. zev's benchmark guard passed
-        // it (timer churn -3.4%), and zoxy's A/B on the bench host (Linux
-        // 7.2.15) found no band where 6060e87, on 4234b91, regresses against
-        // 1.3.2 on the libxev fork. What vouches for it: zev's own gates at
-        // that commit (its CLAUDE.md: the conformance suite on io_uring and
-        // the simulator, 4096 seeded simulation runs, the exact cost table),
-        // zoxy's contract suite and live gate on it, and those A/Bs
-        // (zoxy-io/zev#2 and the one above). It moves only after re-audit,
-        // as every pin here does.
+        // zev's main bad3ba4. Re-audited from 0e11b81, two commits:
+        // - 7200916 changes a production path, the errno a failed op is
+        //   classified by. EINVAL gets its own class (`ErrorClass.invalid`,
+        //   where it was `other`), and a segmented send refused with it
+        //   delivers `Unsupported`, as one refused with EIO does. Linux
+        //   answers EINVAL for a segment the path's MTU cannot carry, and
+        //   on 0e11b81 HTTP/3 kept segmenting into such a path. libxev-era
+        //   zoxy stopped, so this restores 1.3.2's behaviour. ZevIo's
+        //   `notePressure` switches on the class with an `else`, so EINVAL
+        //   is still `.other` pressure there. zev's benchmark guard, pinned
+        //   on the bench host (Core Ultra 7 258V, Linux 7.2.15), passed
+        //   every scenario, and its cost table is unchanged.
+        // - bad3ba4 is the simulator alone: a datagram fault that delivers
+        //   from source port 0 (`zero_source_ppm`, off unless set).
+        // What vouches for it: zev's own gates at that commit (its
+        // CLAUDE.md: the conformance suite on io_uring and the simulator,
+        // 256 seeded simulation runs, the exact cost table, and a test
+        // that gets the EINVAL from the running kernel), zoxy's contract
+        // suite and live gate on it, and the A/Bs on zoxy-io/zev#2 against
+        // 1.3.2. It moves only after re-audit, as every pin here does.
         .zev = .{
-            .url = "git+https://github.com/zoxy-io/zev#0e11b8111f4bda750d88375ced48f73739e3c8b6",
-            .hash = "zev-0.1.0-HmZpdwZJBQBHdfYmesw9QxWVut5K4xccvYEpMafQtbKA",
+            .url = "git+https://github.com/zoxy-io/zev#bad3ba40fdf3ab3d65a88ece5d9e1baf13d7f72e",
+            .hash = "zev-0.1.0-HmZpdxFdBQD01_obe4abI3o7IUtwVDErricdnpjulrSj",
         },
         // Load generator, §9 Tier 0/1 only — never linked into the proxy
         // (no `src/` file imports it), so a bump moves what the benchmark
