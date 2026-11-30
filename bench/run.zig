@@ -9,9 +9,9 @@
 //! By default an nginx origin is spawned with a generated config (the dev
 //! shell provides nginx and haproxy); pass `--origin host:port` to reuse
 //! any live HTTP origin instead. zoxy is drained with SIGTERM at the end,
-//! so every run also exercises the drain path. Core pinning is
-//! deliberately left to the caller (taskset) until the CI band policy
-//! needs it.
+//! so every run also exercises the drain path. The proxy under test
+//! gets a core to itself, and the load and origin the other cores of
+//! its type (affinity.zig).
 //!
 //! zrk's runner calls io.net.connect with a timeout; the default
 //! std.Io.Threaded backend (init.io) still stubs that path with a TODO
@@ -158,10 +158,11 @@ pub fn main(init: std.process.Init) !u8 {
     try Io.Dir.cwd().createDirPath(io, work_directory);
 
     // Dedicate one core to the proxy under test and pin this process (its
-    // zrk load threads) and the inherited origin off it, so bands measure
-    // the proxy, not contention with the generator (§3). Both proxies
-    // share that core since scenarios run sequentially; pinning happens
-    // before spawning so children inherit the mask.
+    // zrk load threads) and the inherited origin to the other cores of its
+    // type, so bands measure the proxy, not contention with the generator
+    // or where the generator ran (§3). Both proxies share that core since
+    // scenarios run sequentially; pinning happens before spawning so
+    // children inherit the mask.
     const proxy_cpu = affinity.dedicate(io, null);
 
     var origin_child: ?std.process.Child = null;
@@ -189,7 +190,11 @@ pub fn main(init: std.process.Init) !u8 {
     if (proxy_cpu) |cpu| {
         affinity.pinChildTo(zoxy_child.id.?, cpu);
         affinity.pinChildTo(haproxy_child.id.?, cpu);
-        std.debug.print("bench: proxy under test pinned to cpu {d}; origin + load off it\n", .{cpu});
+        var cpus_buffer: [128]u8 = undefined;
+        std.debug.print(
+            "bench: proxy under test pinned to cpu {d}; origin + load on cpus {s}\n",
+            .{ cpu, affinity.ownCpus(&cpus_buffer) },
+        );
     }
 
     const direct_port = originPortOf(origin_address);
