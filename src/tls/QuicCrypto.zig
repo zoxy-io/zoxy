@@ -7,11 +7,12 @@
 //! every call and keeps nothing between calls. libcrypto keys a context
 //! once and runs it many times, and making one per call would reach the
 //! libcrypto heap per packet. So this keeps one context per suite and
-//! direction, and one per header-protection cipher, for the whole process
+//! direction, and one per header-protection cipher, for the thread's life
 //! — made at `init`, at startup, and rekeyed in place on every call
-//! (zssl's `rekey`), which allocates nothing. One thread runs every QUIC
-//! connection (§3), so one set of contexts serves them all, and no call
-//! re-enters another.
+//! (zssl's `rekey`), which allocates nothing. The set is the thread's:
+//! one loop thread runs every QUIC connection of a process (§3), so one
+//! set serves them all and no call re-enters another; the simulation runs
+//! its seeds on several threads, and each makes its own set.
 //!
 //! HKDF is `std.crypto`'s HMAC, as zssl's own key schedule is: hash-based
 //! and free of the table lookups that make a software AES leak, so there
@@ -32,8 +33,10 @@ const QuicCrypto = @This();
 /// The one error an open may return, by h3's contract.
 pub const AuthenticationError = error{AuthenticationFailed};
 
-/// The process's contexts, made by `init`; null until then.
-var contexts: ?Contexts = null;
+/// This thread's contexts, made by `init`; null until then. Thread-local
+/// because every call rekeys them in place: two threads sharing a set
+/// would rekey each other's ciphers mid-packet.
+threadlocal var contexts: ?Contexts = null;
 
 const Contexts = struct {
     aes128_seal: zssl.quic.PacketKey,
@@ -97,7 +100,7 @@ pub fn initialized() bool {
     return contexts != null;
 }
 
-/// The contexts made unless something earlier in the process made them
+/// The contexts made unless something earlier on this thread made them
 /// already — a server's `start` makes them once and keeps them — and
 /// whether this call did, so a test unmakes only what it made.
 pub fn ensure() error{LibcryptoFailed}!bool {
