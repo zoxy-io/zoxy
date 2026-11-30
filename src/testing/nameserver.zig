@@ -128,7 +128,10 @@ pub fn Nameserver(comptime IoType: type) type {
                 },
             };
             if (nameserver.stopping) return nameserver.closeIfSettled();
-            nameserver.answer(nameserver.buffer[0..datagram.len], &datagram.peer);
+            // A query from source port 0 names no port to answer (RFC 768):
+            // a real nameserver's reply would be refused by its kernel, so
+            // this one drops the query, and the resolver's timeout answers.
+            if (datagram.peer.getPort() != 0) nameserver.answer(nameserver.buffer[0..datagram.len], &datagram.peer);
             nameserver.armReceive();
         }
 
