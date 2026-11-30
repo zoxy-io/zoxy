@@ -82,6 +82,7 @@ const HttpClient = struct {
     send_completion: SimIo.Completion = .{},
     recv_completion: SimIo.Completion = .{},
     delay_completion: SimIo.Completion = .{},
+    read_delay_completion: SimIo.Completion = .{},
     socket: SimIo.Socket = undefined,
     address: std.Io.net.IpAddress = undefined,
     request: []const u8 = undefined,
@@ -92,6 +93,14 @@ const HttpClient = struct {
     /// Sent on the same connection once the first response is complete —
     /// sequential keep-alive, never pipelining.
     second_request: ?[]const u8 = null,
+    /// Sent on the same connection `later_after_ms` after the first write
+    /// is out, whatever has been heard: the next frames of a client that
+    /// reads nothing, so they land once the server's answers back up.
+    later_request: ?[]const u8 = null,
+    later_after_ms: u32 = 0,
+    /// A client that does not read at first (`reads` false) starts this
+    /// long after connecting, once what it held back has backed up.
+    reads_after_ms: u32 = 0,
     /// A client to start when this one finishes (upstream-reuse tests
     /// chain connections deterministically).
     next: ?*HttpClient = null,
@@ -141,6 +150,15 @@ const HttpClient = struct {
     fn onConnect(client: *HttpClient, result: Io.ConnectError!SimIo.Socket) void {
         client.socket = result catch unreachable;
         if (client.reads) client.armRecv();
+        if (!client.reads and client.reads_after_ms != 0) {
+            client.io.timerStart(
+                &client.read_delay_completion,
+                @as(u64, client.reads_after_ms) * std.time.ns_per_ms,
+                HttpClient,
+                client,
+                onReadDelay,
+            );
+        }
         // An empty request is a client that connects and says nothing —
         // a legal shape the proxy has its own answer for (the idle
         // window, never the #235 head budget), and one the simulator's
@@ -196,7 +214,35 @@ const HttpClient = struct {
             client.armSend();
             return;
         }
+        if (client.later_request != null and client.outcome == .pending) {
+            client.io.timerStart(
+                &client.delay_completion,
+                @as(u64, client.later_after_ms) * std.time.ns_per_ms,
+                HttpClient,
+                client,
+                onLater,
+            );
+            return;
+        }
         client.finish();
+    }
+
+    fn onReadDelay(client: *HttpClient, result: Io.TimerError!void) void {
+        result catch unreachable; // Nothing cancels the client's timer.
+        if (client.outcome != .pending) return;
+        client.reads = true;
+        client.armRecv();
+    }
+
+    fn onLater(client: *HttpClient, result: Io.TimerError!void) void {
+        result catch unreachable; // Nothing cancels the client's timer.
+        const later = client.later_request.?;
+        client.later_request = null;
+        // The server may have ended the connection meanwhile.
+        if (client.outcome != .pending) return client.finish();
+        client.request = later;
+        client.sent_len = 0;
+        client.armSend();
     }
 
     fn armRecv(client: *HttpClient) void {
@@ -321,6 +367,12 @@ const HttpOrigin = struct {
     /// exchange and then have the *reused* one relay an interim and die,
     /// which is the shape that decides whether a replay is legal.
     interim_then_close_after_served: u32 = std.math.maxInt(u32),
+    /// Answer a request with a body with a bare `100 Continue` as soon as
+    /// its head is in, before reading any of the body, as an origin
+    /// answering `Expect: 100-continue` does (RFC 9110 §10.1.1). Then it
+    /// reads and answers nothing more, so the proxy's body pump stays
+    /// armed against it. A bodiless request is answered as `response`.
+    interim_before_body: bool = false,
     /// Close the second accepted connection immediately: the replayed
     /// try fails too, pinning the one-replay budget (§7).
     close_second_at_accept: bool = false,
@@ -349,6 +401,9 @@ const HttpOrigin = struct {
         request_complete: bool = false,
         /// This connection answers a bare interim and dies (#232).
         interim_then_close: bool = false,
+        /// This connection answered its head with an early interim and
+        /// does nothing more (`interim_before_body`).
+        early_interim: bool = false,
         closed: bool = false,
         /// Total bytes expected for the current request (head + framed
         /// body), known once its head parses. 0 means not parsed yet.
@@ -421,6 +476,10 @@ const HttpOrigin = struct {
                     else => 0,
                 };
                 oconn.request_expected = request.head_len + body_length;
+                if (oconn.origin.interim_before_body and body_length >= 1) {
+                    oconn.early_interim = true;
+                    return oconn.armSend();
+                }
             }
             if (oconn.chunked_request) {
                 if (!oconn.chunkedBodyDone()) {
@@ -467,7 +526,7 @@ const HttpOrigin = struct {
         }
 
         fn responseBytes(oconn: *const OConn) []const u8 {
-            if (oconn.interim_then_close) return "HTTP/1.1 100 Continue\r\n\r\n";
+            if (oconn.interim_then_close or oconn.early_interim) return "HTTP/1.1 100 Continue\r\n\r\n";
             return oconn.origin.response;
         }
 
@@ -494,6 +553,9 @@ const HttpOrigin = struct {
                 oconn.armSend();
                 return;
             }
+            // The early interim is out; this origin now neither reads nor
+            // answers.
+            if (oconn.early_interim) return;
             if (oconn.interim_then_close) {
                 // The interim went out and the origin dies on it: the
                 // client has been told to go ahead by an origin that then
@@ -736,6 +798,7 @@ const Http1Bed = struct {
         /// From the Nth request on, the origin answers `100 Continue` and
         /// closes — the reused-upstream-dies-after-an-interim shape.
         origin_interim_then_close_after_served: u32 = std.math.maxInt(u32),
+        origin_interim_before_body: bool = false,
         /// The origin closes the second accepted connection at accept —
         /// the replayed try fails too, pinning the one-replay budget.
         close_second_at_accept: bool = false,
@@ -1020,6 +1083,7 @@ const Http1Bed = struct {
             .mute = options.origin_mute,
             .mute_after_served = options.origin_mute_after_served,
             .interim_then_close_after_served = options.origin_interim_then_close_after_served,
+            .interim_before_body = options.origin_interim_before_body,
             .close_second_at_accept = options.close_second_at_accept,
         };
         try bed.startOrigins(arena, options);
@@ -1591,9 +1655,11 @@ fn h2Answers(bytes: []const u8, out: []H2Answer) ![]H2Answer {
                 }
             },
             0x0 => {
+                // Only the first octets are kept: past them, a later DATA
+                // frame only counts.
                 const room = answer.data.len -| answer.body;
                 const take = @min(room, one.payload.len);
-                @memcpy(answer.data[answer.body..][0..take], one.payload[0..take]);
+                if (take != 0) @memcpy(answer.data[answer.body..][0..take], one.payload[0..take]);
                 answer.body += one.payload.len;
             },
             0x3 => answer.reset = std.mem.readInt(u32, one.payload[0..4], .big),
@@ -9189,6 +9255,62 @@ test "l7: a deadline that expires while an interim is on its way to the client s
     }
     // The race needs the interim out before the verdict: some seeds have it.
     try std.testing.expect(interim_first >= 1);
+}
+
+test "h2c: a deadline that expires while an interim waits for room in the session still answers" {
+    // On HTTP/1.1 the interim's write is an op of the stream's, so a
+    // verdict the deadline forces waits for it (#509). A multiplexed
+    // stream's interim waits in its session with no op armed. Here stream
+    // 1's 60 KB answer, to a client that reads nothing yet, has filled the
+    // outbox when stream 3 opens. Stream 3's origin answers its head with
+    // `100 Continue` and reads no more of the body, so the body pump is
+    // still armed when the deadline forces the upstream. The 504 must
+    // wait for the interim, and follow it once the client reads again.
+    var seed: u64 = 1;
+    while (seed <= 16) : (seed += 1) {
+        var options = h2BedOptions(seed);
+        options.origin_response = "HTTP/1.1 200 OK\r\nContent-Length: 60000\r\n\r\n" ++ repeat("x", 60000);
+        options.origin_interim_before_body = true;
+        options.request_timeout_ms = 20;
+        options.delay_ns_max = std.time.ns_per_ms;
+        var bed: Http1Bed = undefined;
+        try bed.setUp(std.testing.allocator, options);
+        defer bed.tearDown();
+        bed.client.reads = false;
+        bed.client.reads_after_ms = 100;
+
+        var wire: H2Wire = .{};
+        // Windows wide enough that stream 1's answer is bounded by the
+        // outbox, not by flow control (RFC 9113 §6.9.2).
+        wire.preface(&.{.{ 0x4, 0x7fff_ffff }});
+        wire.windowUpdate(0, 0x7fff_0000);
+        wire.get(1, "GET", "/large");
+        var later: H2Wire = .{};
+        later.headers(3, &.{
+            .{ ":method", "POST" },        .{ ":scheme", "http" },
+            .{ ":path", "/upload" },       .{ ":authority", "o" },
+            .{ "expect", "100-continue" }, .{ "content-length", "8192" },
+        }, false);
+        later.data(3, &(@as([8192]u8, @splat('b'))), true);
+        bed.client.later_request = later.written();
+        bed.client.later_after_ms = 5;
+        try bed.exchange(wire.written());
+
+        try std.testing.expectEqual(@as(u64, 1), bed.server.counters.get("l7_gateway_timeout"));
+        var frames: [64]H2Frame = undefined;
+        const count = try h2Frames(bed.client.response(), &frames);
+        // Stream 3 heard two heads, the interim and then the 504.
+        var heads: u32 = 0;
+        for (frames[0..count]) |one| {
+            if (one.stream == 3 and one.frame_type == 0x1) heads += 1;
+        }
+        try std.testing.expectEqual(@as(u32, 2), heads);
+        var storage: [2]H2Answer = undefined;
+        const answers = try h2Answers(bed.client.response(), &storage);
+        try std.testing.expectEqual(@as(usize, 2), answers.len);
+        try std.testing.expectEqual(@as(u16, 504), answers[1].status);
+        try bed.expectDrained();
+    }
 }
 
 test "l7: an origin that only ever sends interims is cut at the bound" {
