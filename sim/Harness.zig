@@ -800,6 +800,7 @@ pub fn setUp(harness: *Harness, arena: std.mem.Allocator, seed: u64) !void {
         harness.clean,
     );
     adversary.faults.pressure_errno = SimIo.causeErrno(harness.pressure_cause);
+    adversary.faults.zero_source_ppm = drawZeroSource(seed, harness.clean);
     try harness.io.initSim(arena, .{
         .seed = seed,
         .faults = adversary.faults,
@@ -1148,6 +1149,20 @@ fn withDatagramFaults(adversary: Adversary, random: std.Random, clean: bool) Adv
     assert(drawn.faults.drop_ppm + drawn.faults.duplicate_ppm + drawn.faults.corrupt_ppm <= 1_000_000);
     assert(drawn.faults.rebind_ppm <= 1_000_000);
     return drawn;
+}
+
+/// Datagrams that claim source port 0 (RFC 768's "no port"), which
+/// Linux delivers and nothing may answer: an eighth of the unclean seeds
+/// meet them, at 1-5% a datagram. Like the datagram adversary they touch
+/// only datagram sockets. Drawn from a stream of their own, so no other
+/// draw of a seed moves.
+fn drawZeroSource(seed: u64, clean: bool) u32 {
+    if (clean) return 0;
+    var prng = std.Random.DefaultPrng.init(seed ^ 0x0768_0768_0768_0768);
+    const random = prng.random();
+    const ppm: u32 = if (random.uintLessThan(u8, 8) == 0) 10_000 * (1 + random.uintAtMost(u32, 4)) else 0;
+    assert(ppm <= 50_000);
+    return ppm;
 }
 
 /// The HTTP/3 draw (#449), from its own stream: half the seeds whose
