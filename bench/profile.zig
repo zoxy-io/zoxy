@@ -4,8 +4,9 @@
 //! the hardware PMU and LBR call-graph stay on a single core type — on a
 //! hybrid Intel part an unpinned process migrates between the cpu_core and
 //! cpu_atom PMUs and samples read as zero. Everything else (this process, its
-//! zrk load threads, the inherited nginx) is pinned off that core so the load
-//! generator never steals it.
+//! zrk load threads, the inherited nginx) is pinned to the other cores of that
+//! core's type, so the load generator never steals it and never moves between
+//! core types from one run to the next.
 //!
 //! Run via `zig build profile`, which builds a ReleaseSafe zoxy (matching the
 //! shipped binary) and passes its path as the first argument; perf,
@@ -115,9 +116,10 @@ pub fn main(init: std.process.Init) !u8 {
 
     try Io.Dir.cwd().createDirPath(io, work_directory);
 
-    // Topology: dedicate one core to zoxy, run everything else off it. Pin
-    // ourselves first so the nginx/zoxy/perf children and the zrk load threads
-    // all inherit the "everything else" mask; zoxy is then re-pinned alone.
+    // Topology: dedicate one core to zoxy, run everything else on the other
+    // cores of its type. Pin ourselves first so the nginx/zoxy/perf children
+    // and the zrk load threads all inherit that mask; zoxy is then re-pinned
+    // alone.
     // Non-null: `main` already returned above on non-Linux, the only case
     // `dedicate` yields null.
     const zoxy_cpu = affinity.dedicate(io, flags.zoxy_cpu).?;
@@ -135,9 +137,10 @@ pub fn main(init: std.process.Init) !u8 {
 
     // Warm up and prove the path serves before spending a measured run on it.
     try awaitResponsive(arena, io, &flags);
+    var cpus_buffer: [128]u8 = undefined;
     std.debug.print(
-        "profile: zoxy pid {d} pinned to cpu {d} ({s}); driving {s} listener; origin + load pinned off it\n",
-        .{ zoxy_pid, zoxy_cpu, cycles_event, @tagName(flags.protocol) },
+        "profile: zoxy pid {d} pinned to cpu {d} ({s}); driving {s} listener; origin + load on cpus {s}\n",
+        .{ zoxy_pid, zoxy_cpu, cycles_event, @tagName(flags.protocol), affinity.ownCpus(&cpus_buffer) },
     );
     if (flags.kernel) announceKernelMode();
 
