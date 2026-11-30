@@ -224,10 +224,15 @@ jobs:
       # generator, out of the build: lazy dependencies are fetched only
       # when configure asks for them, and this job never runs load. Sweep
       # must pass it too, or its own configure would ask and fetch.
+      #
+      # `-Doptimize=ReleaseSafe`, on both steps for the same reason: the
+      # configuration release.yml ships, with every assertion and safety
+      # check Debug has, and a seed costs about a third of what it does in
+      # Debug. The sim runs its seeds on one thread per cpu besides.
       - name: Build
         run: |
           for attempt in 1 2 3; do
-            if zig build -Dbench=false; then
+            if zig build -Dbench=false -Doptimize=ReleaseSafe; then
               exit 0
             fi
             if [ "$attempt" -lt 3 ]; then
@@ -253,7 +258,7 @@ jobs:
           # with the rate) into this step's live log, so a slow shard can
           # be told from a hung one while it runs. The sim's watchdog ends
           # a sweep whose seed has not finished in 60 s, and names it.
-          zig build -Dbench=false sim -- "$shard_start" "$SEEDS" keep-going 2>&1 \
+          zig build -Dbench=false -Doptimize=ReleaseSafe sim -- "$shard_start" "$SEEDS" keep-going 2>&1 \
             | tee "sweep-${SHARD}.log"
           status=${PIPESTATUS[0]}
           set -e
