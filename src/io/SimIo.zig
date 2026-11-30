@@ -341,6 +341,12 @@ pub const Adversary = struct {
     /// datagrams arrive from a new port, as a NAT rebinding makes them,
     /// and replies to that port still reach it.
     udp_rebind_percent: u8 = 0,
+    /// Per datagram sent: it arrives from source port 0, which RFC 768
+    /// makes "no port" and Linux still delivers, as a spoofed or broken
+    /// sender's does. Nothing can answer it: `sendTo` refuses port 0, as
+    /// the seam's real backend does. Drawn only when set, so every other
+    /// scenario keeps its schedule.
+    udp_zero_source_percent: u8 = 0,
 };
 
 pub const Options = struct {
@@ -643,6 +649,7 @@ pub fn init(io: *SimIo, arena: std.mem.Allocator, options: Options) error{OutOfM
     assert(options.adversary.udp_duplicate_percent <= 100);
     assert(options.adversary.udp_corrupt_percent <= 100);
     assert(options.adversary.udp_rebind_percent <= 100);
+    assert(options.adversary.udp_zero_source_percent <= 100);
 
     io.listeners = try arena.alloc(ListenerEntry, listeners_max);
     io.pending = try arena.alloc(*Completion, pending_ops_max);
@@ -1955,7 +1962,8 @@ fn finishRecvFrom(io: *SimIo, socket: UdpSocket, buffer: []u8, canceled: bool) I
 }
 
 /// The send's datagram onto the network, under the adversary: dropped,
-/// doubled, corrupted, delayed — or, from a socket the adversary rebinds,
+/// doubled, corrupted, delayed, from port 0 under
+/// `udp_zero_source_percent` — or, from a socket the adversary rebinds,
 /// from a new port from here on. Every fate is mixed into the trace.
 fn finishSendTo(
     io: *SimIo,
@@ -1991,7 +1999,17 @@ fn finishSendTo(
         if (dropped) continue;
         const copies: u8 = if (random.uintLessThan(u8, 100) < io.adversary.udp_duplicate_percent) 2 else 1;
         io.mix(copies);
-        for (0..copies) |_| io.launchDatagram(datagram, &from, peer, random);
+        var source = from;
+        if (io.adversary.udp_zero_source_percent != 0 and
+            random.uintLessThan(u8, 100) < io.adversary.udp_zero_source_percent)
+        {
+            source.setPort(0);
+            io.mix(0xd40c);
+        }
+        assert(source.getPort() == 0 or source.getPort() == from.getPort());
+        // Unset, the knob leaves every datagram's source as it was.
+        if (io.adversary.udp_zero_source_percent == 0) assert(source.getPort() == from.getPort());
+        for (0..copies) |_| io.launchDatagram(datagram, &source, peer, random);
     }
     return @intCast(bytes.len);
 }
