@@ -89,6 +89,7 @@ pub const PeerClose = struct { code: u64, application: bool };
 /// A TLS 1.3 cipher suite, as the QUIC handshake names them, and what a
 /// hello offers unless told otherwise.
 pub const CipherSuite = QuicClient.CipherSuite;
+pub const SessionTicket = QuicClient.SessionTicket;
 pub const offer_default = QuicClient.offer_default;
 
 pub const Answer = struct {
@@ -254,12 +255,46 @@ pub fn TestClient(comptime IoType: type) type {
             on_done: *const fn (*anyopaque) void,
             context: *anyopaque,
         ) !void {
+            return client.begin(io, server, requests, seed, server_name, suites, null, on_done, context);
+        }
+
+        /// `start`, the hello offering `ticket` (#455): a session an
+        /// earlier client was issued, which the server resumes or ignores.
+        /// The ticket outlives the handshake.
+        pub fn startResuming(
+            client: *Self,
+            io: *IoType,
+            server: IpAddress,
+            requests: []const Request,
+            seed: [64]u8,
+            ticket: *const SessionTicket,
+            on_done: *const fn (*anyopaque) void,
+            context: *anyopaque,
+        ) !void {
+            assert(ticket.identity_bytes >= 1);
+            return client.begin(io, server, requests, seed, "localhost", QuicClient.offer_default, ticket, on_done, context);
+        }
+
+        fn begin(
+            client: *Self,
+            io: *IoType,
+            server: IpAddress,
+            requests: []const Request,
+            seed: [64]u8,
+            server_name: []const u8,
+            suites: []const CipherSuite,
+            resume_with: ?*const SessionTicket,
+            on_done: *const fn (*anyopaque) void,
+            context: *anyopaque,
+        ) !void {
             assert(server_name.len >= 1);
             assert(suites.len >= 1);
             // Before anything that can fail: `negotiatedSuite` reads these
             // whether or not the handshake began.
             client.tls.suite = null;
             client.tls.connected = false;
+            client.tls.resumed = false;
+            client.tls.ticket = .empty;
             assert(requests.len >= 1);
             assert(requests.len <= requests_max);
             // Field by field: the client is hundreds of KiB, and a literal of
@@ -272,24 +307,8 @@ pub fn TestClient(comptime IoType: type) type {
             client.http3 = .init(.client);
             client.requests = requests;
             client.answers = @splat(.{});
-            client.receive_completion = .{};
-            client.receive_cancel = .{};
-            client.receiving = false;
-            client.cancel_armed = false;
-            client.receive_cancelled = false;
-            client.send_completion = .{};
-            client.sending = false;
-            client.timer_completion = .{};
-            client.timing = false;
-            client.requested = false;
-            client.closing = false;
-            client.done = false;
+            client.resetOps();
             client.started_ns = io.nowNs();
-            client.peer_closed_ns = 0;
-            client.refused = false;
-            client.vanishes = false;
-            client.goaway = null;
-            client.peer_close = null;
             client.on_done = on_done;
             client.context = context;
             // The first Destination Connection ID's length, drawn from the
@@ -316,10 +335,34 @@ pub fn TestClient(comptime IoType: type) type {
                 .transport_parameters = try client.quic.localTransportParameters(&parameters),
                 .seed = seed,
                 .cipher_suites = suites,
+                .resume_with = resume_with,
             }, &sink);
             client.armReceive();
             client.armTimer();
             client.flush();
+        }
+
+        /// A fresh connection's ops and outcome, none of them armed or heard.
+        fn resetOps(client: *Self) void {
+            client.receive_completion = .{};
+            client.receive_cancel = .{};
+            client.receiving = false;
+            client.cancel_armed = false;
+            client.receive_cancelled = false;
+            client.send_completion = .{};
+            client.sending = false;
+            client.timer_completion = .{};
+            client.timing = false;
+            client.requested = false;
+            client.closing = false;
+            client.done = false;
+            client.peer_closed_ns = 0;
+            client.refused = false;
+            client.vanishes = false;
+            client.goaway = null;
+            client.peer_close = null;
+            assert(!client.receiving and !client.sending);
+            assert(client.goaway == null);
         }
 
         // -- the transport --

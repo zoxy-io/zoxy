@@ -836,6 +836,9 @@ pub const h3_stream_receive_bytes: u32 = 16 * 1024;
 /// One stream's send buffer: response octets sent and not yet
 /// acknowledged, which bounds a stream to this much per round trip.
 pub const h3_stream_send_bytes: u32 = 32 * 1024;
+/// Each encryption level's CRYPTO buffers, either way: h3's own default,
+/// named so the tickets a 1-RTT level carries can be held to it (#455).
+pub const h3_crypto_bytes: u32 = 8 * 1024;
 /// SETTINGS_MAX_FIELD_SECTION_SIZE (RFC 9114 §4.2.2): a section the client
 /// keeps to encodes to less than it — QPACK's literals and prefixes are
 /// shorter than the 32 octets a field is charged — so its HEADERS frame,

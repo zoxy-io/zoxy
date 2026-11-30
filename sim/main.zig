@@ -267,6 +267,13 @@ const uncovered = [_]Uncovered{
             "without checksum offload, which no scenario models",
     },
     .{
+        .name = "h3_resumed",
+        .why = .unreached,
+        .reason = "the sweep's HTTP/3 clients start together, so none holds a ticket when " ++
+            "another dials; src/http/h3/server_test.zig resumes a QUIC session with the ticket " ++
+            "its first connection was issued (#455)",
+    },
+    .{
         .name = "h3_events_overflowed",
         .why = .unreached,
         .reason = "h3 sizes a connection's event queue past what one datagram's packets can " ++

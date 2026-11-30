@@ -1685,10 +1685,11 @@ pub fn Server(comptime runtime: Runtime) type {
         }
 
         /// Replace the sealing key if it has been sealing for its whole
-        /// interval (#202). Asked here, at the one place a key is used to
-        /// seal, rather than on a timer — see `tls/Tickets.zig` for why
-        /// that is the bound worth holding and the cheaper one to hold.
-        fn maybeRotateTicketKey(server: *Self) void {
+        /// interval (#202). Asked where a key is used to seal — TCP's
+        /// `stageTlsTickets` and the HTTP/3 driver's `issueTickets` (#455) —
+        /// rather than on a timer: see `tls/Tickets.zig` for why that is the
+        /// bound worth holding and the cheaper one to hold.
+        pub fn maybeRotateTicketKey(server: *Self) void {
             // Reached only from the seal, which the caller has already
             // established has a key to seal with.
             assert(server.tls_tickets.ready());

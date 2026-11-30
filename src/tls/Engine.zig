@@ -773,10 +773,14 @@ pub fn sendApp(engine: *Engine, bytes: []const u8) !void {
 /// a handshake record's header and AEAD tag. The message is dominated by
 /// the ticket itself, which is fixed-size, so this is a closed form and
 /// not an estimate.
-/// The 128 covers the NewSessionTicket fields around the ticket
-/// (lifetime, age add, nonce, extensions) and the 256 the record header
-/// and AEAD tag, on `control_record_bytes_max`'s own reasoning.
-const session_ticket_record_bytes_max: usize = Tickets.ticket_bytes + 128 + 256;
+/// The 256 covers the record header and AEAD tag, on
+/// `control_record_bytes_max`'s own reasoning.
+const session_ticket_record_bytes_max: usize = session_ticket_bytes_max + 256;
+
+/// One NewSessionTicket message, bare, as QUIC carries it (#455): the
+/// ticket and the 128 octets of fields around it (lifetime, age add,
+/// nonce, extensions).
+pub const session_ticket_bytes_max: usize = Tickets.ticket_bytes + 128;
 
 comptime {
     // Both tickets are staged into an outbox the transport has not begun

@@ -75,7 +75,7 @@ pub const SessionTicket = struct {
 
     /// What `Config.resume_session` wants, borrowing from this value —
     /// which must outlive the handshake that offers it.
-    fn resumption(ticket: *const SessionTicket) zssl.ClientHandshake.Resumption {
+    pub fn resumption(ticket: *const SessionTicket) zssl.ClientHandshake.Resumption {
         assert(ticket.identity_bytes >= 1);
         assert(ticket.psk_bytes == 32 or ticket.psk_bytes == 48);
         return .{
