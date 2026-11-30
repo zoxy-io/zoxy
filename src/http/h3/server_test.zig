@@ -338,6 +338,19 @@ test "h3 server: a field section that does not decode closes the connection with
     try std.testing.expectEqual(@as(u32, 0), bed.origin.answered);
 }
 
+/// Long header, Initial type bits; version 0x0a0a0a0a (RFC 9000 §15's
+/// reserved pattern); an eight-octet destination and source.
+fn writeVersionProbe(datagram: *[1200]u8) void {
+    @memset(datagram, 0);
+    datagram[0] = 0xc0;
+    std.mem.writeInt(u32, datagram[1..5], 0x0a0a_0a0a, .big);
+    datagram[5] = 8;
+    @memset(datagram[6..14], 0x11);
+    datagram[14] = 8;
+    @memset(datagram[15..23], 0x22);
+    assert(datagram[0] & 0x80 != 0);
+}
+
 /// A long-header datagram in a version this server does not speak, sent
 /// from a socket of its own, and the Version Negotiation it earns read.
 const VersionProbe = struct {
@@ -357,15 +370,7 @@ const VersionProbe = struct {
         probe.send_completion = .{};
         probe.receive_completion = .{};
         probe.socket = try probe.io.udpBind(.{ .ip4 = .loopback(0) });
-        @memset(&probe.datagram, 0);
-        // Long header, Initial type bits; version 0x0a0a0a0a (RFC 9000 §15's
-        // reserved pattern); an eight-octet destination and source.
-        probe.datagram[0] = 0xc0;
-        std.mem.writeInt(u32, probe.datagram[1..5], 0x0a0a_0a0a, .big);
-        probe.datagram[5] = 8;
-        @memset(probe.datagram[6..14], 0x11);
-        probe.datagram[14] = 8;
-        @memset(probe.datagram[15..23], 0x22);
+        writeVersionProbe(&probe.datagram);
         const server = loopback(listen_port);
         probe.io.recvFrom(probe.socket, &probe.answer, &probe.receive_completion, VersionProbe, probe, onAnswer);
         probe.io.sendTo(probe.socket, &probe.datagram, 0, &server, &probe.send_completion, VersionProbe, probe, onSent);
@@ -398,6 +403,98 @@ test "h3 server: a datagram in a version it does not speak is answered with Vers
     try std.testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, probe.answer[1..5], .big));
     try std.testing.expect(bed.server.isIdle());
 }
+
+test "h3 server: a datagram from source port 0 is dropped, since nothing can answer it" {
+    // The probe's datagram would earn a Version Negotiation; from port 0
+    // there is nowhere to send one.
+    var faults = simulated.Faults.none;
+    faults.zero_source_ppm = 1_000_000;
+    const bed = try Bed.createUnder(5, faults);
+    defer bed.destroy();
+    const probe = try std.testing.allocator.create(UnansweredProbe);
+    defer std.testing.allocator.destroy(probe);
+    try probe.start(bed);
+    try bed.sim_io.run();
+    try std.testing.expect(probe.looked);
+    try std.testing.expect(!probe.answered);
+    try std.testing.expectEqual(@as(u64, 1), bed.server.counters.get("h3_datagrams_dropped"));
+    try std.testing.expectEqual(@as(u64, 0), bed.server.counters.get("h3_version_negotiations"));
+    try std.testing.expect(bed.server.isIdle());
+}
+
+/// `VersionProbe`'s datagram, for a probe no answer reaches. A look a
+/// while after it sent cancels the receive; once both the cancel and the
+/// receive's own delivery are in, in either order, it closes and drains
+/// the bed.
+const UnansweredProbe = struct {
+    io: *SimIo,
+    bed: *Bed,
+    socket: SimIo.UdpSocket,
+    datagram: [1200]u8,
+    send_completion: SimIo.DatagramCompletion = .{},
+    receive_completion: SimIo.DatagramCompletion = .{},
+    look_timer: SimIo.Completion = .{},
+    receive_cancel: SimIo.Completion = .{},
+    answer: [256]u8 = undefined,
+    answered: bool = false,
+    receiving: bool = false,
+    cancel_armed: bool = false,
+    looked: bool = false,
+
+    /// Long past the datagram's delivery on a fault-free bed.
+    const look_after_ns: u64 = 50 * std.time.ns_per_ms;
+
+    fn start(probe: *UnansweredProbe, bed: *Bed) !void {
+        probe.* = .{
+            .io = &bed.sim_io,
+            .bed = bed,
+            .socket = try bed.sim_io.udpBind(.{ .ip4 = .loopback(0) }),
+            .datagram = undefined,
+        };
+        writeVersionProbe(&probe.datagram);
+        const server = loopback(listen_port);
+        probe.receiving = true;
+        probe.io.recvFrom(probe.socket, &probe.answer, &probe.receive_completion, UnansweredProbe, probe, onAnswer);
+        probe.io.sendTo(probe.socket, &probe.datagram, 0, &server, &probe.send_completion, UnansweredProbe, probe, onSent);
+        probe.io.timerStart(&probe.look_timer, look_after_ns, UnansweredProbe, probe, onLook);
+    }
+
+    fn onSent(probe: *UnansweredProbe, result: Io.SendToError!u32) void {
+        const sent = result catch 0;
+        assert(sent == probe.datagram.len);
+    }
+
+    fn onAnswer(probe: *UnansweredProbe, result: Io.RecvFromError!Io.Datagram) void {
+        assert(probe.receiving);
+        probe.receiving = false;
+        if (result) |_| {
+            probe.answered = true;
+        } else |err| assert(err == error.Canceled);
+        probe.finishIfDone();
+    }
+
+    fn onLook(probe: *UnansweredProbe, result: Io.TimerError!void) void {
+        result catch unreachable;
+        assert(!probe.looked);
+        probe.looked = true;
+        if (!probe.receiving) return probe.finishIfDone();
+        probe.cancel_armed = true;
+        probe.io.datagramCancel(&probe.receive_completion, &probe.receive_cancel, UnansweredProbe, probe, onCanceled);
+    }
+
+    fn onCanceled(probe: *UnansweredProbe) void {
+        assert(probe.cancel_armed);
+        probe.cancel_armed = false;
+        probe.finishIfDone();
+    }
+
+    fn finishIfDone(probe: *UnansweredProbe) void {
+        if (!probe.looked or probe.receiving or probe.cancel_armed) return;
+        probe.io.udpClose(probe.socket);
+        probe.bed.origin.stop();
+        probe.bed.server.beginDrain();
+    }
+};
 
 test "h3 server: a client the pool's pressure Retries proves its address and is served" {
     // Two clients at once: the first connection holds one of the two
