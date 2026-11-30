@@ -122,12 +122,19 @@ const Origin = struct {
     conns: [4]OriginConn,
     answered: u32,
     listening: bool,
+    /// Called once, when the first request head is in whole.
+    on_first_head: ?Hook,
+    headed: bool,
+
+    const Hook = struct { call: *const fn (*anyopaque) void, context: *anyopaque };
 
     fn start(origin: *Origin, io: *SimIo) !void {
         origin.io = io;
         origin.accept_completion = .{};
         origin.conns = @splat(.{});
         origin.answered = 0;
+        origin.on_first_head = null;
+        origin.headed = false;
         origin.listener = try io.listen(&.{ .ip = loopback(origin_port) }, null);
         origin.listening = true;
         io.accept(origin.listener, &origin.accept_completion, Origin, origin, onAccept);
@@ -174,6 +181,11 @@ const OriginConn = struct {
             if (conn.head_len == conn.head.len) return conn.close();
             return conn.armRecv();
         }
+        const origin = conn.origin;
+        if (!origin.headed) {
+            origin.headed = true;
+            if (origin.on_first_head) |hook| hook.call(hook.context);
+        }
         conn.armSend();
     }
 
@@ -210,6 +222,9 @@ const Bed = struct {
     second_requests: []const TestClient.Request,
     /// Clients of `runBoth` that are done.
     both_done: u8,
+    /// Connections `dropReadableIfLate` found with the second request read
+    /// and the first still to come.
+    late_first: u32,
 
     fn create(seed: u64) !*Bed {
         return createUnder(seed, simulated.short_transfers);
@@ -239,6 +254,7 @@ const Bed = struct {
         try bed.server.init(arena, &bed.sim_io, &bed.config, limits);
         try bed.server.bindExtensions(&.{ .arena = arena });
         bed.credentials = .{try Credentials.load(arena, cert_pem, key_pem, .{ .deterministic_nonce = true })};
+        bed.late_first = 0;
         bed.server.setTlsCredentials(&bed.credentials);
         try bed.origin.start(&bed.sim_io);
         try bed.server.start();
@@ -367,6 +383,51 @@ test "h3 server: a listener that asks for client certificates issues QUIC client
     try std.testing.expectEqual(@as(u64, 1), bed.server.counters.get("h3_handshakes"));
     try std.testing.expectEqual(@as(u64, 0), bed.server.counters.get("h3_tickets_issued"));
     try std.testing.expectEqual(@as(u32, 0), bed.client.tls.tickets);
+}
+
+/// The origin's first request is in (#522). If it was the second the
+/// client sent, its stream read while the first's is still to come, the
+/// connection takes every `stream_readable` from now on as dropped, as a
+/// full event queue would: the first request's arrives below
+/// `next_request`, and only the overflow path can read it.
+fn dropReadableIfLate(context: *anyopaque) void {
+    const bed: *Bed = @ptrCast(@alignCast(context));
+    for (bed.server.h3_owners) |owner| {
+        const conn = owner orelse continue;
+        const slot = conn.h3.?;
+        // The second request's stream read: `next_request` is past it.
+        if (slot.session.next_request != 2 * h3.quic.stream_id.kind_count) continue;
+        const first = slot.quic.findStream(0) orelse continue;
+        if (first.consumed != 0) continue;
+        slot.drop_readable = true;
+        bed.late_first += 1;
+    }
+}
+
+test "h3 server: after dropped events, a request below the newest read is still read and answered" {
+    // Under loss the second request's stream can be read first, which moves
+    // `next_request` past the first. Should the first's `stream_readable`
+    // then be dropped from a full queue, the overflow path read only from
+    // `next_request` up, and the first request was never read (#522).
+    var late_first: u32 = 0;
+    for (1..33) |seed| {
+        var faults = simulated.Faults.none;
+        faults.drop_ppm = 250_000;
+        const bed = try Bed.createUnder(seed, faults);
+        defer bed.destroy();
+        bed.origin.on_first_head = .{ .call = dropReadableIfLate, .context = bed };
+        try bed.run(&.{ .{ .path = "/one" }, .{ .path = "/two" } });
+        for (bed.client.answers[0..2]) |*answer| {
+            try std.testing.expect(answer.finished);
+            try std.testing.expectEqualStrings("hello", answer.bodyBytes());
+        }
+        if (bed.late_first != 0) {
+            try std.testing.expect(bed.server.counters.get("h3_events_overflowed") >= 1);
+        }
+        late_first += bed.late_first;
+    }
+    // The case needs the second request read first: some seeds have it.
+    try std.testing.expect(late_first >= 1);
 }
 
 test "h3 server: a request over QUIC reaches the origin, and its answer comes back" {

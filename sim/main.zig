@@ -276,9 +276,10 @@ const uncovered = [_]Uncovered{
     .{
         .name = "h3_events_overflowed",
         .why = .unreached,
-        .reason = "h3 sizes a connection's event queue past what one datagram's packets can " ++
-            "raise, and a pass polls it after every datagram; the rung exists so a queue that " ++
-            "did overflow is read again rather than lost",
+        .reason = "a pass polls the queue after every datagram, and the sweep's clients send a " ++
+            "stream's octets in one frame per packet, which raises one event a stream; a datagram " ++
+            "of many small STREAM frames, an event each, would overflow it. " ++
+            "src/http/h3/server_test.zig drives the overflow path (#522)",
     },
     // #481's resolver. A quarter of seeds' L4 cluster follows a name its
     // scripted nameservers answer, each by a drawn behaviour under the
