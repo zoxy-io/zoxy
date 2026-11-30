@@ -1,9 +1,14 @@
 //! The §9 deterministic-simulation gate: `zig build sim -- [seed]
-//! [iterations] [keep-going] | fuzz`. Every seed derives a scenario
-//! (sim/Harness.zig) and runs the *real* serving path over SimIo — twice,
-//! asserting the two trace hashes are identical, so replayability itself
-//! is gated. A failure prints its seed; the same seed replays the exact
-//! schedule.
+//! [iterations] [keep-going] [jobs=N] | fuzz`. Every seed derives a
+//! scenario (sim/Harness.zig) and runs the *real* serving path over SimIo —
+//! twice, asserting the two trace hashes are identical, so replayability
+//! itself is gated. A failure prints its seed; the same seed replays the
+//! exact schedule.
+//!
+//! A sweep runs its seeds side by side, one thread per cpu unless `jobs=N`
+//! says how many. Each thread has its own arena and harness, so a seed
+//! runs the same on any thread, and the verdict and the census are the same
+//! at any count.
 
 const std = @import("std");
 
@@ -17,21 +22,72 @@ const assert = std.debug.assert;
 const Counters = zoxy.counters.Counters;
 const SimIo = zoxy.Io.SimIo;
 
-/// The seed `checkSeed` is currently running, for the panic handler
-/// below and the hang watchdog. A global because that is what a panic
-/// handler can read: by the time one runs, every frame that knew the seed
-/// is gone. Atomic because the watchdog reads it from its own task.
-var running_seed = std.atomic.Value(u64).init(0);
+/// The most threads a sweep runs seeds on. Each holds its own arena and
+/// harness, tens of MiB once warm.
+const workers_max: u8 = 64;
 
-/// Seeds `checkSeed` has finished, passing or failing: the watchdog's
+/// The seed each worker is running, zero between seeds: what the hang
+/// watchdog reads, from its own task.
+var worker_seeds: [workers_max]std.atomic.Value(u64) = @splat(.init(0));
+
+/// The seed this thread is running, for the panic handler below: by the
+/// time one runs, every frame that knew the seed is gone, and the thread
+/// panicking is the one whose seed broke.
+threadlocal var thread_seed: u64 = 0;
+/// This thread's slot in `worker_seeds`.
+threadlocal var thread_worker: u8 = 0;
+/// Whether this thread has named its seed in a panic already.
+threadlocal var thread_panicked: bool = false;
+
+/// Seeds every worker has finished, passing or failing: the watchdog's
 /// evidence that the sweep is moving.
 var seeds_finished = std.atomic.Value(u64).init(0);
 
-/// The sweep's failing seeds, kept where the watchdog can read them too,
-/// so a sweep that hangs after failures still names every one. Each
-/// entry is stored before the count that publishes it.
-var failed_seeds: [failures_max]std.atomic.Value(u64) = @splat(.init(0));
-var failed_count = std.atomic.Value(u8).init(0);
+/// The sweep's failing seeds, kept where the watchdog can read them too, so
+/// a sweep that hangs after failures still names every one. Past the cap
+/// there is room for the seeds the other workers had in flight when it was
+/// reached: each finishes, and a failure among them is named, not dropped.
+var failed_seeds: [failures_max + workers_max]u64 = @splat(0);
+var failed_count: u8 = 0;
+/// Guards the two above. Failures are rare, so a spin is enough, and one
+/// needs no `Io`, which the watchdog's report and a worker both lack.
+var failed_lock = std.atomic.Value(bool).init(false);
+
+fn lockFailures() void {
+    // Held only while a seed is copied in or out, which can neither block
+    // nor panic, so the spin is as short as a copy.
+    while (failed_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+        std.atomic.spinLoopHint();
+    }
+}
+
+fn unlockFailures() void {
+    assert(failed_lock.load(.monotonic));
+    failed_lock.store(false, .release);
+}
+
+/// Names a failing seed, and returns how many are named now.
+fn recordFailure(seed: u64) u8 {
+    assert(seed != 0);
+    lockFailures();
+    defer unlockFailures();
+    assert(failed_count < failed_seeds.len);
+    failed_seeds[failed_count] = seed;
+    failed_count += 1;
+    return failed_count;
+}
+
+/// The failing seeds so far, in seed order: workers name them as they
+/// finish, which is no order a reader can use.
+fn copyFailures(out: *[failed_seeds.len]u64) []u64 {
+    lockFailures();
+    const count = failed_count;
+    @memcpy(out[0..count], failed_seeds[0..count]);
+    unlockFailures();
+    std.mem.sort(u64, out[0..count], {}, std.sort.asc(u64));
+    assert(count <= failed_seeds.len);
+    return out[0..count];
+}
 
 /// Name the seed on the way down (#253).
 ///
@@ -50,7 +106,11 @@ fn panicWithSeed(message: []const u8, first_trace_address: ?usize) noreturn {
     // trace itself is truncated. A zero here is not a seed but an answer:
     // the panic happened outside any run — during setup, the census, or
     // the failure report — and no schedule replays it.
-    const seed = running_seed.load(.acquire);
+    const seed = thread_seed;
+    // Once per thread: unwinding a spawned thread's stack past its entry
+    // can fault, which re-enters here as a recursive panic.
+    if (thread_panicked) std.debug.defaultPanic(message, first_trace_address);
+    thread_panicked = true;
     std.debug.print("sim: PANIC seed={d} — replay with: zig build sim -- {d} 1\n", .{ seed, seed });
     std.debug.defaultPanic(message, first_trace_address);
 }
@@ -62,8 +122,8 @@ const default_seed: u64 = 1;
 /// their golden-outcome oracles never ran, and the §7 "silent teardown
 /// instead of 400" shape had no seed demanding its 400. Every script
 /// draws a clean seed by ~1024; 4096 keeps that true with margin as
-/// the script table grows, and costs ~5 s (each seed runs twice for the
-/// determinism check).
+/// the script table grows, and costs seconds (each seed runs twice for the
+/// determinism check, one thread per cpu).
 const default_iterations: u64 = 4096;
 const progress_interval: u64 = 500;
 /// How often a sweep says how far it got: a soak shard is hundreds of
@@ -99,6 +159,15 @@ const census_iterations_min: u64 = 4096;
 
 comptime {
     assert(default_iterations >= census_iterations_min);
+}
+
+/// `from`'s counts added into `into`, a field or an array of them at a time.
+fn addCounts(comptime T: type, into: *T, from: *const T) void {
+    switch (@typeInfo(T)) {
+        .int => into.* += from.*,
+        .array => |array| for (into, from) |*a, *b| addCounts(array.child, a, b),
+        else => @compileError("a census field that is not a count: " ++ @typeName(T)),
+    }
 }
 
 /// A counter the sweep expects to stay at (or under) zero, and why.
@@ -713,6 +782,14 @@ const Census = struct {
         return excused;
     }
 
+    /// Another worker's census, added in: every field is a count.
+    fn merge(census: *Census, other: *const Census) void {
+        const info = @typeInfo(Census).@"struct";
+        inline for (info.field_names, info.field_types) |name, T| {
+            addCounts(T, &@field(census, name), &@field(other, name));
+        }
+    }
+
     fn add(census: *Census, harness: *const Harness) void {
         inline for (Counters.names, 0..) |name, index| {
             const before = census.totals[index];
@@ -1157,6 +1234,10 @@ const Sweep = struct {
     /// revisited. `ci` wants the opposite — the first failure, fast — so
     /// this is opt-in.
     keep_going: bool,
+    /// Threads to run seeds on (`jobs=N`); 0 is one per cpu. Seeds are
+    /// independent, so the verdict and the census are the same at any
+    /// count: only the time differs.
+    jobs: u8,
 };
 
 pub fn main(init: std.process.Init) !u8 {
@@ -1170,7 +1251,7 @@ pub fn main(init: std.process.Init) !u8 {
     var watchdog: std.Io.Group = .init;
     try watchdog.concurrent(init.io, watchdogTask, .{ init.io, if (options) |*range| range else null });
     defer watchdog.cancel(init.io);
-    if (options) |*range| return sweep(&arena_state, range, init.io);
+    if (options) |*range| return sweep(init.gpa, range, init.io);
     return fuzzForever(&arena_state, init.io);
 }
 
@@ -1200,37 +1281,57 @@ fn watchdogTask(io: std.Io, range: ?*const Sweep) void {
         }
         const stalled_ns = moved_at.untilNow(io, .awake).toNanoseconds();
         if (stalled_ns < seed_wall_ns_max) continue;
-        const seed = running_seed.load(.acquire);
-        // Between seeds is not a hang: the census or the report is running.
-        if (seed == 0) continue;
-        // A seed that ended between the two loads was not hung after all;
-        // unmoved, the count is exactly the seeds before this one.
+        // No worker inside a seed is not a hang: the census or the report
+        // is running. One that is, while no seed anywhere finished, is.
+        var running: [workers_max]u64 = undefined;
+        const hung = runningSeeds(&running);
+        if (hung.len == 0) continue;
+        // A seed that ended between the loads was not hung after all.
         if (seeds_finished.load(.acquire) != finished) continue;
-        reportHang(range, seed, finished);
+        reportHang(range, hung);
         std.process.exit(1);
     }
 }
 
-fn reportHang(range: ?*const Sweep, seed: u64, finished: u64) void {
-    assert(seed != 0);
+/// The seeds workers are inside now, lowest first.
+fn runningSeeds(out: *[workers_max]u64) []u64 {
+    var count: u8 = 0;
+    for (&worker_seeds) |*slot| {
+        const seed = slot.load(.acquire);
+        if (seed == 0) continue;
+        out[count] = seed;
+        count += 1;
+    }
+    std.mem.sort(u64, out[0..count], {}, std.sort.asc(u64));
+    assert(count <= workers_max);
+    return out[0..count];
+}
+
+/// Every seed still running when no seed anywhere has finished for
+/// `seed_wall_ns_max` is hung. The lowest is named as the hang, all are
+/// named among the failures, and the range below the lowest is reported
+/// verified: seeds are claimed in order and each is finished before its
+/// worker claims again, so every seed below it has run.
+fn reportHang(range: ?*const Sweep, hung: []const u64) void {
+    assert(hung.len >= 1);
+    const lowest = hung[0];
     std.debug.print(
         "sim: HUNG seed={d}: no seed finished in {d} s — replay with: zig build sim -- {d} 1\n",
-        .{ seed, seed_wall_ns_max / std.time.ns_per_s, seed },
+        .{ lowest, seed_wall_ns_max / std.time.ns_per_s, lowest },
     );
     const options = range orelse return;
-    assert(seed >= options.first_seed);
-    const count = failed_count.load(.acquire);
-    assert(count < failures_max);
-    std.debug.print("sim: {d} seed(s) failed:", .{count + 1});
-    for (failed_seeds[0..count]) |*failed| std.debug.print(" {d}", .{failed.load(.monotonic)});
-    std.debug.print(" {d}\n", .{seed});
-    // Seeds run in order, so every one below the hung seed finished; a
-    // hang on the first leaves nothing verified, and says no range.
-    assert(finished == seed - options.first_seed);
-    if (seed == options.first_seed) return;
+    assert(lowest >= options.first_seed);
+    var failed: [failed_seeds.len]u64 = undefined;
+    const named = copyFailures(&failed);
+    std.debug.print("sim: {d} seed(s) failed:", .{named.len + hung.len});
+    for (named) |seed| std.debug.print(" {d}", .{seed});
+    for (hung) |seed| std.debug.print(" {d}", .{seed});
+    std.debug.print("\n", .{});
+    // A hang on the first seed leaves nothing verified, and says no range.
+    if (lowest == options.first_seed) return;
     std.debug.print("sim: swept {d}..{d} of {d}..{d}, then hung\n", .{
         options.first_seed,
-        seed - 1,
+        lowest - 1,
         options.first_seed,
         options.first_seed + options.iterations - 1,
     });
@@ -1261,11 +1362,17 @@ fn parseSweep(arguments: []const []const u8) !Sweep {
         .first_seed = default_seed,
         .iterations = default_iterations,
         .keep_going = false,
+        .jobs = 0,
     };
     var positional: u8 = 0;
     for (arguments[1..]) |argument| {
         if (std.mem.eql(u8, argument, "keep-going")) {
             parsed.keep_going = true;
+            continue;
+        }
+        if (std.mem.startsWith(u8, argument, "jobs=")) {
+            parsed.jobs = try std.fmt.parseUnsigned(u8, argument["jobs=".len..], 10);
+            if (parsed.jobs == 0 or parsed.jobs > workers_max) return error.JobsOutOfRange;
             continue;
         }
         positional += 1;
@@ -1279,45 +1386,78 @@ fn parseSweep(arguments: []const []const u8) !Sweep {
     // Zero is "between seeds" to the watchdog and the panic handler, and
     // a range must not run past the last seed a u64 names.
     if (parsed.first_seed == 0) return error.SeedZero;
-    if (parsed.iterations > std.math.maxInt(u64) - parsed.first_seed) return error.RangeOverflows;
+    // Workers claim one past the end each on their way out, so the range
+    // keeps that much room below the last seed a u64 names.
+    if (parsed.iterations > std.math.maxInt(u64) - parsed.first_seed - workers_max) return error.RangeOverflows;
     assert(parsed.iterations >= 1);
     assert(positional <= 2);
     return parsed;
 }
 
-/// Sweeps the range and returns the process exit code. Every seed is
-/// independent — a fresh `Harness` over a reset arena — so continuing
-/// past a failure cannot contaminate the seeds after it.
+/// What a sweep's workers share. Seeds are claimed in order from
+/// `next_seed`, and a worker finishes the seed it claimed before it claims
+/// again, so once every worker is joined each claimed seed has run: the
+/// range verified is always a prefix of the range asked for.
+const Shared = struct {
+    options: *const Sweep,
+    io: std.Io,
+    began: std.Io.Timestamp,
+    next_seed: std.atomic.Value(u64),
+    /// Set by the failure that ends the sweep; nothing is claimed after it.
+    stop: std.atomic.Value(bool) = .init(false),
+    /// Seeds swept, for the progress line: one worker prints each mark.
+    swept: std.atomic.Value(u64) = .init(0),
+};
+
+const Worker = struct {
+    shared: *Shared,
+    index: u8,
+    /// Only this worker's first runs feed it; the sweep sums them.
+    census: Census = .{},
+};
+
+/// Sweeps the range on `jobs` threads and returns the process exit code.
+/// Every seed is independent — a fresh `Harness` over a reset arena, one
+/// arena per worker — so neither continuing past a failure nor running
+/// seeds side by side can contaminate a seed: the verdict and the census
+/// are the same at any thread count.
 ///
 /// This only rescues the *returned* failures: a broken invariant inside
 /// the serving path is a `std.debug.assert`, which panics the process
 /// whatever this flag says.
-fn sweep(arena_state: *std.heap.ArenaAllocator, options: *const Sweep, io: std.Io) !u8 {
+fn sweep(gpa: std.mem.Allocator, options: *const Sweep, io: std.Io) !u8 {
     assert(options.iterations >= 1);
-    assert(failed_count.load(.monotonic) == 0);
+    assert(failed_count == 0);
     const end = options.first_seed + options.iterations;
-    var seed = options.first_seed;
-    var census: Census = .{};
-    const began = std.Io.Timestamp.now(io, .awake);
-    while (seed < end) : (seed += 1) {
-        checkSeed(arena_state, seed, &census) catch {
-            const count = failed_count.load(.monotonic);
-            assert(count < failures_max);
-            failed_seeds[count].store(seed, .monotonic);
-            failed_count.store(count + 1, .release);
-            if (!options.keep_going or count + 1 == failures_max) break;
-        };
-        const done = seed - options.first_seed + 1;
-        if (done % sweep_progress_interval == 0) reportProgress(options, seed, began, io);
+    const jobs = workerCount(options);
+    var shared: Shared = .{
+        .options = options,
+        .io = io,
+        .began = std.Io.Timestamp.now(io, .awake),
+        .next_seed = .init(options.first_seed),
+    };
+    const workers = try gpa.alloc(Worker, jobs);
+    defer gpa.free(workers);
+    const threads = try gpa.alloc(std.Thread, jobs);
+    defer gpa.free(threads);
+    for (workers, 0..) |*worker, index| worker.* = .{ .shared = &shared, .index = @intCast(index) };
+    // Worker 0 is this thread. One that cannot be spawned leaves fewer.
+    var spawned: u8 = 1;
+    while (spawned < jobs) : (spawned += 1) {
+        threads[spawned] = std.Thread.spawn(.{}, workerMain, .{&workers[spawned]}) catch break;
     }
-    const count = failed_count.load(.monotonic);
-    if (count != 0) {
-        var failed: [failures_max]u64 = undefined;
-        for (failed_seeds[0..count], failed[0..count]) |*stored, *copy| copy.* = stored.load(.monotonic);
-        reportFailures(options, failed[0..count], @min(seed, end - 1));
+    workerMain(&workers[0]);
+    for (threads[1..spawned]) |thread| thread.join();
+    const claimed_end = @min(shared.next_seed.load(.acquire), end);
+    var failed: [failed_seeds.len]u64 = undefined;
+    const named = copyFailures(&failed);
+    if (named.len != 0) {
+        reportFailures(options, named, claimed_end - 1);
         return 1;
     }
-    assert(seed == end);
+    assert(claimed_end == end);
+    var census: Census = .{};
+    for (workers[0..spawned]) |*worker| census.merge(&worker.census);
     if (!checkCensus(options, &census)) {
         std.debug.print("sim: {d} seed(s) ran, {d}..{d}, census FAILED\n", .{
             options.iterations,
@@ -1334,11 +1474,45 @@ fn sweep(arena_state: *std.heap.ArenaAllocator, options: *const Sweep, io: std.I
     return 0;
 }
 
+/// `jobs`, or one per cpu, and never more threads than seeds.
+fn workerCount(options: *const Sweep) u8 {
+    const cpus: u8 = @intCast(@min(std.Thread.getCpuCount() catch 1, workers_max));
+    const wanted = if (options.jobs != 0) options.jobs else @max(cpus, 1);
+    const jobs: u8 = @intCast(@min(wanted, options.iterations));
+    assert(jobs >= 1 and jobs <= workers_max);
+    return jobs;
+}
+
+/// One worker: claim the next seed, run it, until the range is spent or a
+/// failure stopped the sweep. Its arena is its own, so seeds on different
+/// workers share no memory.
+fn workerMain(worker: *Worker) void {
+    const shared = worker.shared;
+    const options = shared.options;
+    assert(worker.index < workers_max);
+    thread_worker = worker.index;
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena_state.deinit();
+    const end = options.first_seed + options.iterations;
+    // Bounded by the claims: the counter passes `end` after `iterations` of
+    // them across every worker.
+    while (!shared.stop.load(.acquire)) {
+        // A claimed seed always runs: nothing checks `stop` after this.
+        const seed = shared.next_seed.fetchAdd(1, .acq_rel);
+        if (seed >= end) break;
+        checkSeed(&arena_state, seed, &worker.census) catch {
+            const count = recordFailure(seed);
+            if (!options.keep_going or count >= failures_max) shared.stop.store(true, .release);
+        };
+        const swept = shared.swept.fetchAdd(1, .acq_rel) + 1;
+        if (swept % sweep_progress_interval == 0) reportProgress(options, swept, seed, shared.began, shared.io);
+    }
+}
+
 /// One line of how far a long sweep got, and how fast: the rate is what
 /// tells a slow shard from a hung one before its runner's cap does.
-fn reportProgress(options: *const Sweep, seed: u64, began: std.Io.Timestamp, io: std.Io) void {
+fn reportProgress(options: *const Sweep, done: u64, seed: u64, began: std.Io.Timestamp, io: std.Io) void {
     assert(seed >= options.first_seed);
-    const done = seed - options.first_seed + 1;
     assert(done <= options.iterations);
     const elapsed_ms: u64 = @intCast(@max(1, @divFloor(began.untilNow(io, .awake).toNanoseconds(), std.time.ns_per_ms)));
     std.debug.print("sim: progress {d}/{d} seed(s), at {d}, {d} s, {d} seed(s)/s\n", .{
@@ -1413,7 +1587,7 @@ fn checkCensus(options: *const Sweep, census: *const Census) bool {
 /// so is the difference between a census and a false all-clear.
 fn reportFailures(options: *const Sweep, failed: []const u64, swept_last: u64) void {
     assert(failed.len >= 1);
-    assert(failed.len <= failures_max);
+    assert(failed.len <= failed_seeds.len);
     assert(swept_last >= options.first_seed);
     const last = options.first_seed + options.iterations - 1;
     std.debug.print("sim: {d} seed(s) failed:", .{failed.len});
@@ -1423,7 +1597,7 @@ fn reportFailures(options: *const Sweep, failed: []const u64, swept_last: u64) v
         swept_last,
         options.first_seed,
         last,
-        if (failed.len == failures_max) " (failure cap reached)" else "",
+        if (failed.len >= failures_max) " (failure cap reached)" else "",
     });
 }
 
@@ -1434,14 +1608,16 @@ fn reportFailures(options: *const Sweep, failed: []const u64, swept_last: u64) v
 fn checkSeed(arena_state: *std.heap.ArenaAllocator, seed: u64, census: ?*Census) !void {
     // Zero is the watchdog's and the panic handler's "between seeds".
     assert(seed != 0);
-    running_seed.store(seed, .release);
+    thread_seed = seed;
+    worker_seeds[thread_worker].store(seed, .release);
     // Cleared on the way out, so the seed the handler prints is only ever
     // one a run was *inside*. A panic does not run this — which is the
     // point — but the census and the failure report that follow the sweep
     // do, and a panic in either would otherwise name the last seed swept
     // as though its schedule were the cause.
     defer {
-        running_seed.store(0, .release);
+        thread_seed = 0;
+        worker_seeds[thread_worker].store(0, .release);
         _ = seeds_finished.fetchAdd(1, .release);
     }
     const first = runSeed(arena_state, seed, census) catch |err| {
