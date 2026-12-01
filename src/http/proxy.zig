@@ -108,10 +108,21 @@ fn bareAddress(
 const max_forwards_digits_max: u32 = 19;
 
 /// The #178 sticky cookie's attributes, and the widest value composed from
-/// them. `Secure` rides along only where zoxy terminates TLS and so knows
-/// the scheme is https; on a plaintext listener something in front may
-/// have terminated it, and a `Secure` cookie the client can only return
-/// over http is one it will never return at all.
+/// them. `Path=/` because the assignment is per *backend*, not per
+/// resource; `HttpOnly` because no script has business reading a routing
+/// tag. No `Max-Age`: a session cookie, HAProxy's default for the same
+/// feature.
+///
+/// `Secure` rides a terminated connection and only that one. It used to
+/// ride nothing, on the reasoning that a proxy which does not terminate
+/// TLS cannot know the client-facing scheme — true when it was written and
+/// falsified by the very issue it cited (#125). Where zoxy terminates, it
+/// knows: the scheme is https, and a routing cookie without `Secure` is
+/// one the browser will hand back over plaintext to the same host, which
+/// is the downgrade the attribute exists to stop. Still absent on a
+/// plaintext listener, because there the original reasoning holds —
+/// something in front may have terminated TLS, and a `Secure` cookie the
+/// client can only return over http is one it will never return at all.
 ///
 /// At file scope beside the buffer they size (see `max_forwards_digits_max`).
 const sticky_attributes = "; Path=/; HttpOnly";
@@ -1137,20 +1148,15 @@ pub fn Proxy(comptime runtime: Runtime) type {
             }
         }
 
-        /// Policy gate, then the exchange's admission: tunnels and
-        /// upgrades are non-goals (§1, §7) — 501; the canonical path
-        /// selects a cluster (400 if it will not canonicalize, 404 if no
-        /// route matches, §7/§8); a routable request then claims its
-        /// relay buffer and upstream slot (§8 rungs, 503) and dials.
         /// §7's `admit` phase: everything answerable about the request
         /// itself, before a single resource is acquired. True when the
         /// request survives to be routed; false when it has already been
         /// answered — the same convention `admitUpgrade` below uses, and
         /// the reason every rejection here is a tail call.
         ///
-        /// Split from `routeRequest` on the seam §7's own phase model
-        /// draws: this half needs nothing but the parsed head, where the
-        /// half below borrows scratch, takes a relay buffer and picks an
+        /// Split from `dispatchHead` on the seam §7's own phase model
+        /// draws: this half needs nothing but the parsed head, where that
+        /// one borrows scratch, takes a relay buffer and picks an
         /// endpoint.
         fn admitRequest(
             server: *ServerType,
@@ -1233,8 +1239,13 @@ pub fn Proxy(comptime runtime: Runtime) type {
             return true;
         }
 
-        /// §7's `route` phase: canonicalize once, filter, route, then take
-        /// the first resource this request has needed.
+        /// A parsed request's way to its origin: admitted first
+        /// (`admitRequest` — CONNECT, TRACE and an upgrade the listener
+        /// does not allow are `501`, §7), then §7's `route` phase
+        /// (`dispatchHead`): the canonical path selects a cluster (400 if
+        /// it will not canonicalize, 404 if no route matches, §7/§8), and
+        /// a routable request claims its relay buffer and upstream slot
+        /// (§8 rungs, 503) and dials.
         fn routeRequest(server: *ServerType, stream: *StreamType, request: *const parser.RequestHead) void {
             assert(stream.phase == .reading_head);
             assert(request.head_len <= stream.head_len);
@@ -3304,10 +3315,6 @@ pub fn Proxy(comptime runtime: Runtime) type {
                 !server.keepAliveSuppressed() and response.framing != .until_close;
         }
 
-        /// Render the origin's head into conn.head (free once the request
-        /// head has vacated it) and forward the coalesced body excess
-        /// straight from upstream.head — never copied through a relay
-        /// buffer, so an oversized coalesced body is fine.
         /// The #175 response edits for this exchange, gathered into the
         /// caller's buffer: matched against the status and headers the
         /// origin actually answered, and consumed by the render in the
@@ -3356,26 +3363,6 @@ pub fn Proxy(comptime runtime: Runtime) type {
             return .repicked;
         }
 
-        /// The Set-Cookie attributes every #178 stamp carries. `Path=/`
-        /// because the assignment is per *backend*, not per resource;
-        /// `HttpOnly` because no script has business reading a routing
-        /// tag. No `Max-Age`: a session cookie, HAProxy's default for the
-        /// same feature.
-        ///
-        /// `Secure` rides a terminated connection and only that one. It
-        /// used to ride nothing, on the reasoning that a proxy which does
-        /// not terminate TLS cannot know the client-facing scheme — true
-        /// when it was written and falsified by the very issue it cited
-        /// (#125). Where zoxy terminates, it knows: the scheme is https,
-        /// and a routing cookie without `Secure` is one the browser will
-        /// hand back over plaintext to the same host, which is the
-        /// downgrade the attribute exists to stop.
-        ///
-        /// Still absent on a plaintext listener rather than always
-        /// present, because there the original reasoning holds intact —
-        /// something in front may have terminated TLS, and `Secure` on a
-        /// cookie the client can only ever return over http is a cookie
-        /// it will never return at all.
         /// This render's full edit set: the #175 filter edits, plus —
         /// when the verdict owes the client an announcement — the #178
         /// stamp in the one buffer slot reserved past the filter budget.
@@ -3788,6 +3775,11 @@ pub fn Proxy(comptime runtime: Runtime) type {
             return rendered_len + @as(u32, @intCast(excess.len));
         }
 
+        /// Render the origin's head into the head buffer (free once the
+        /// request head has vacated it) and forward the coalesced body
+        /// excess with it where both fit, and otherwise straight from the
+        /// upstream head buffer — never copied through a relay buffer, so
+        /// an oversized coalesced body is fine.
         fn renderResponse(
             server: *ServerType,
             stream: *StreamType,

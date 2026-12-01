@@ -346,6 +346,9 @@ const RawRequest = struct {
     header_count: usize = 0,
 };
 
+/// What ends a head, and what the cursor searches for.
+const terminator = "\r\n\r\n";
+
 /// Carries a partial head parse from one read to the next, so a head that
 /// arrives in pieces is not re-parsed from byte 0 every time (§7).
 ///
@@ -375,9 +378,6 @@ const RawRequest = struct {
 ///
 /// The wasted work per connection is therefore one scan, not one parse per
 /// arriving segment.
-/// What ends a head, and what the cursor searches for.
-const terminator = "\r\n\r\n";
-
 pub const HeadCursor = struct {
     /// How far the terminator search has already LOOKED — only a scan may
     /// advance it. Resumed `terminator.len - 1` bytes back so one split
@@ -1134,11 +1134,6 @@ const HeaderAnalysis = struct {
     carries_client_cert: bool,
 };
 
-/// Maps the `header_count` raw headers hparse left in `headers_storage.raw`
-/// into the tagged `headers_storage.headers`, in place. The count rather
-/// than a slice: both spans are fields of the one aggregate now, and
-/// handing this a slice of `raw` while it writes `headers` would state an
-/// aliasing relation the caller cannot check.
 /// Fold one header into the running analysis (§7). Split from
 /// `analyzeHeaders` for the length limit, and it is the shape
 /// TIGER_STYLE asks for: the caller's loop is straight-line, and the
@@ -1205,6 +1200,11 @@ fn foldHeader(
     }
 }
 
+/// Maps the `header_count` raw headers hparse left in `headers_storage.raw`
+/// into the tagged `headers_storage.headers`, in place. The count rather
+/// than a slice: both spans are fields of the one aggregate now, and
+/// handing this a slice of `raw` while it writes `headers` would state an
+/// aliasing relation the caller cannot check.
 fn analyzeHeaders(
     header_count: usize,
     headers_storage: *HeaderStorage,
