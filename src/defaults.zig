@@ -33,14 +33,12 @@ pub const timeouts: Options.Timeouts = .{
 /// the stock binary gives a config that names none.
 ///
 /// Derived rather than fixed, and that is what keeps every config written
-/// before the field existed behaving exactly as it did. A flat ten
-/// seconds would break two shapes: a config whose whole `idle_ms` is
-/// smaller than the default (the head budget must never exceed the idle
-/// window it tightens), and — the one that would have been a silent
-/// regression rather than a load error — a config with a `connect_ms`
-/// *above* ten seconds, whose dial budget would quietly have been cut to
-/// the head budget, since the lazy timer cannot move later at the
-/// re-base. So the default is the ten seconds clamped into the band the
+/// before the field existed loading as it did. A flat ten seconds would
+/// break two shapes: a config whose whole `idle_ms` is smaller than the
+/// default (the head budget must never exceed the idle window it
+/// tightens), and a config with a `connect_ms` *above* ten seconds, which
+/// the head budget must sit strictly above (§5's `connect_ms < head_ms <=
+/// idle_ms`). So the default is the ten seconds clamped into the band the
 /// two neighbours leave: strictly above the dial, at or below the idle.
 ///
 /// Total, because the JSON front-end fills an absent key before the

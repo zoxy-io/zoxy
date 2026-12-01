@@ -367,12 +367,13 @@ pub const Config = struct {
         /// and the engines, and may exceed neither.
         quic_connections: u32 = 0,
         /// The §5 pools an HTTP/2 origin draws on (§7): connections to
-        /// `h2c` clusters' endpoints, each a client session many exchanges
-        /// share, and the staging buffers those exchanges' streams hold
-        /// their answers in. Zero exactly when no cluster speaks `h2c`.
-        /// Where one does, the connections default to two per `h2c`
-        /// endpoint and the streams to the upstream slots — every such
-        /// exchange holds one of those too, so more could never be used.
+        /// the endpoints of `h2c` and `h2` clusters, each a client session
+        /// many exchanges share, and the staging buffers those exchanges'
+        /// streams hold their answers in. Zero exactly when no cluster
+        /// speaks HTTP/2. Where one does, the connections default to two
+        /// per such endpoint and the streams to the upstream slots — every
+        /// such exchange holds one of those too, so more could never be
+        /// used.
         h2_origin_connections: u32 = 0,
         h2_origin_streams: u32 = 0,
         /// TLS sessions to HTTP/1.1 origins (§7, #296): one per upstream
@@ -382,7 +383,7 @@ pub const Config = struct {
         /// within the upstream slots and the libcrypto heap.
         upstream_tls_sessions: u32 = 0,
         /// How many eighths of the io_uring completion queue the worst-case
-        /// in-flight ops may fill (§8). Unlike the pool sizes this is not a
+        /// in-flight ops may fill (§5). Unlike the pool sizes this is not a
         /// shrink: ⅞ (the compiled default, the fill the ceiling is derived
         /// at) packs the ring tightest, and lowering it reserves more burst
         /// headroom at the cost of a lower feasible conn-slot count. A value
@@ -444,11 +445,10 @@ pub const Config = struct {
         /// address is known.
         connection_policies: []const extension_module.Selection = &.{},
         /// The #175 response filter rules, same discipline on the way
-        /// out: empty on the L4 path and whenever no `"response_filters"`
-        /// were given. Compiled by this loader, matched by
-        /// `http/filter.zig`; the response re-render's application is
-        /// #175's next slice — until it lands, a compiled table is
-        /// carried but consulted by nothing.
+        /// out: empty on the L4 path and whenever neither
+        /// `"response_filters"` nor a QUIC binding's `Alt-Svc` asked for
+        /// one. Compiled here, matched by `http/filter.zig`, and applied
+        /// when the response head is re-rendered for the client.
         response_filters: []const filter.ResponseRule = &.{},
         protocol: Protocol,
         /// How this listener tells the origin who the client is (§7), or
@@ -784,10 +784,11 @@ pub const Config = struct {
         /// one client — rejected at load, not silently ignored.
         proxy_protocol_send: ?ProxyProtocolSend = null,
         /// What the origins speak (§7): HTTP/1.1, each exchange leasing a
-        /// pooled socket, or HTTP/2 by prior knowledge (`h2c`, RFC 9113
-        /// §3.3), many exchanges sharing a connection as streams. Only
-        /// `http` listeners route to an `h2c` cluster, and none that
-        /// carries an upgrade: HTTP/2 has no `101`.
+        /// pooled socket, or HTTP/2 — by prior knowledge in the clear
+        /// (`h2c`, RFC 9113 §3.3) or over TLS (`h2`) — many exchanges
+        /// sharing a connection as streams. Only `http` listeners route to
+        /// an HTTP/2 cluster, and none that carries an upgrade: HTTP/2 has
+        /// no `101`.
         protocol: Protocol = .http1,
         /// TLS to the origins (§7, #296): the name every origin must
         /// prove, which is also the SNI sent, and the anchors its chain
@@ -1258,15 +1259,17 @@ pub const ValidationError = error{
     /// holds one of: the excess could never be used.
     LimitConsultSlotsOverUpstreamSlots,
     LimitUpstreamH2StreamsWithoutHttp2,
-    /// An `h2c` cluster probed by HTTP/1.1, which its origins may not
-    /// speak at all: every probe would fail, and eject every endpoint.
+    /// An HTTP/2 cluster (`h2c` or `h2`) probed by HTTP/1.1, which its
+    /// origins may not speak at all: every probe would fail, and eject
+    /// every endpoint.
     ClusterH2cHttpCheck,
     /// An `l4` listener reaching an HTTP/2 cluster (`h2c` or `h2`) by
     /// its `cluster` or by any SNI route: what it relays is whatever the
     /// client sent, not HTTP/2 this proxy speaks.
     ClusterH2cOnL4Listener,
-    /// An `http` listener carrying an upgrade to an `h2c` cluster: the
-    /// tunnel would need a `101`, which HTTP/2 does not have.
+    /// An `http` listener carrying an upgrade to an HTTP/2 cluster (`h2c`
+    /// or `h2`): the tunnel would need a `101`, which HTTP/2 does not
+    /// have.
     ClusterH2cWithUpgrades,
     /// `tls` on an `h2c` cluster, which is HTTP/2 in the clear by name, or
     /// `h2` without it.
@@ -1354,7 +1357,7 @@ pub fn resolve(arena: std.mem.Allocator, options: *const Options) ResolveError!C
         // What the origin pools are sized for (§7, #296), known for the
         // same reason.
         .{
-            .h2c_endpoints = h2cEndpointsOf(clusters),
+            .http2_endpoints = http2EndpointsOf(clusters),
             .h2_origin_tls = h2OriginTls(clusters),
             .upstream_tls_endpoints = upstreamTlsEndpointsOf(clusters),
         },
@@ -1616,8 +1619,8 @@ fn resolveErrorPages(
         if (!shed.isStaticStatus(entry.status)) {
             return error.ErrorPageStatusUnknown;
         }
-        // The closed set is ten wide, so the duplicate scan is bounded
-        // by it whatever the entry count claims.
+        // The closed set is `shed.static_statuses`, a dozen wide, so the
+        // duplicate scan is bounded by it whatever the entry count claims.
         for (pages[0..index]) |previous| {
             if (previous.status == entry.status) {
                 return error.ErrorPageDuplicate;
@@ -1816,7 +1819,7 @@ fn resolveFeaturePools(
 /// required — and only legal — where a listener speaks either, on
 /// `tunnels`' reasoning: how many exchanges run at once is a capacity
 /// decision, not something a connection count implies, and every one is
-/// charged its ring ops (§8). The key and its errors keep HTTP/2's name,
+/// charged its ring ops (§5). The key and its errors keep HTTP/2's name,
 /// which is the one the pool shipped under.
 fn resolveStreamSlots(requested: ?u32, multiplexing_count: u32) ValidationError!u32 {
     const stream_slots = requested orelse {
@@ -2077,22 +2080,22 @@ fn resolveSlotCounts(requested: *const Options.Limits) ValidationError!SlotCount
 }
 
 /// The HTTP/2 origin pools (§7), which exist exactly when some cluster
-/// speaks `h2c`: connections, two per such endpoint unless sized, and the
+/// speaks HTTP/2: connections, two per such endpoint unless sized, and the
 /// streams that may hold an answer at once — one per upstream slot unless
 /// sized, and never more, since every one of those exchanges holds a slot.
 fn resolveOriginPools(
     requested: *const Options.Limits,
     upstream_slots: u32,
-    h2c_endpoints: u32,
+    http2_endpoints: u32,
 ) ValidationError!struct { connections: u32, streams: u32 } {
     assert(upstream_slots >= 1);
-    if (h2c_endpoints == 0) {
+    if (http2_endpoints == 0) {
         if (requested.upstream_h2_connections != null) return error.LimitUpstreamH2ConnectionsWithoutHttp2;
         if (requested.upstream_h2_streams != null) return error.LimitUpstreamH2StreamsWithoutHttp2;
         return .{ .connections = 0, .streams = 0 };
     }
     const connections = requested.upstream_h2_connections orelse
-        @min(2 * @as(u64, h2c_endpoints), constants.h2_origin_connections_max);
+        @min(2 * @as(u64, http2_endpoints), constants.h2_origin_connections_max);
     if (connections < 1 or connections > constants.h2_origin_connections_max) {
         return error.LimitUpstreamH2ConnectionsOutOfRange;
     }
@@ -2118,7 +2121,7 @@ fn rejectTlsSessionsOverHeap(tls_engines: u32, h2_tls_connections: u32) Validati
 /// those connections hold TLS sessions, and the HTTPS endpoints the TLS
 /// sessions are.
 const OriginDemand = struct {
-    h2c_endpoints: u32,
+    http2_endpoints: u32,
     h2_origin_tls: bool,
     upstream_tls_endpoints: u32,
 };
@@ -2132,7 +2135,7 @@ fn resolveOriginLimits(
     tls_engines: u32,
     origins: OriginDemand,
 ) ValidationError!struct { connections: u32, streams: u32, upstream_tls_sessions: u32 } {
-    const pools = try resolveOriginPools(requested, upstream_slots, origins.h2c_endpoints);
+    const pools = try resolveOriginPools(requested, upstream_slots, origins.http2_endpoints);
     const h2_tls_connections = if (origins.h2_origin_tls) pools.connections else 0;
     const sessions = try resolveTlsSessions(
         requested,
@@ -2194,8 +2197,9 @@ fn resolveUpstreamTls(
     return @intCast(sessions);
 }
 
-/// How many endpoints the `h2c` clusters name between them.
-fn h2cEndpointsOf(clusters: []const Config.Cluster) u32 {
+/// How many endpoints the HTTP/2 clusters — `h2c` and `h2` — name
+/// between them.
+fn http2EndpointsOf(clusters: []const Config.Cluster) u32 {
     var count: u32 = 0;
     for (clusters) |*cluster| {
         if (cluster.protocol.http2()) count += @intCast(cluster.endpoints.len);
@@ -2232,7 +2236,7 @@ pub fn originTls(clusters: []const Config.Cluster) bool {
 }
 
 /// The CQ fill is the one limit an operator tightens for headroom, not a
-/// pool shrink (§8): a smaller fill demands a deeper ring for the same
+/// pool shrink (§5): a smaller fill demands a deeper ring for the same
 /// conn slots. Range-check first, then reject a fill that — with these
 /// conn and stream slots and listeners — would need a completion queue
 /// past the compiled ring, so the budget's `completionQueueDepthFor` never
@@ -2320,8 +2324,9 @@ fn resolveTlsEngines(
 /// The `≤ conn_slots` bound is not arithmetic hygiene either — it is
 /// what leaves the fd and ring budgets untouched (§5): `fdsRequired`
 /// already charges two sockets per connection, which is exactly what a
-/// tunnel holds, and `conn_ops_max` is 4 because one of its tying peaks
-/// is a relay teardown, which is a tunnel's steady state.
+/// tunnel holds, and a connection's ops — `conn_ops_max` on its slot plus
+/// `stream_ops_max` on its stream — already cover a relay teardown's
+/// peak, which is a tunnel's steady state.
 fn resolveTunnels(
     requested: ?u32,
     conn_slots: u32,
@@ -4171,12 +4176,12 @@ fn validateRouteHost(host: []const u8) ResolveError![]const u8 {
     if (host.len == 0 or host.len > constants.host_bytes_max) {
         return error.RouteHostNotCanonical;
     }
-    // `*` is held for a wildcard rule this proxy does not have yet — #297
-    // wants one for certificates, and §7's host dimension has to share
-    // it. Read as a literal it matches no Host a client sends, and the
-    // day wildcards land it would change meaning under a frozen config,
-    // so it is refused before the freeze rather than reinterpreted after
-    // it (#400).
+    // `*` is held for a wildcard rule routes do not have yet. Certificates
+    // have one (#297), and §7's host dimension would have to share its
+    // meaning. Read as a literal it matches no Host a client sends, and
+    // the day route wildcards land it would change meaning under a frozen
+    // config, so it is refused before the freeze rather than
+    // reinterpreted after it (#400).
     if (std.mem.indexOfScalar(u8, host, '*') != null) {
         return error.RouteHostWildcard;
     }
@@ -4877,14 +4882,16 @@ fn validateTunnelTimeout(tunnel_ms: u32) ValidationError!void {
 /// limit the way `validateTunnelTimeout` was.
 ///
 /// Both exist for the reason `connect_ms < idle_ms` does: the single lazy
-/// timer only ever moves *earlier* once armed (§4). The first byte
-/// re-bases the idle deadline down to the head budget, and the dial
-/// re-bases the head budget down to the connect one — so a head budget
-/// above `idle_ms` would never take effect, and one at or below
-/// `connect_ms` would make the dial's re-base a lengthening the timer
-/// cannot honour, silently cutting the dial short. Rejected rather than
-/// clamped, like its sibling: a config that reads one way and behaves
-/// another is what these checks exist to prevent.
+/// timer never moves *earlier* on its own once armed (§4) — a later
+/// target is honoured by re-arming for the remainder, an earlier one only
+/// by a re-base. The first byte re-bases the idle deadline down to the
+/// head budget, and the dial re-bases the head budget down to the connect
+/// one — so a head budget above `idle_ms` would never take effect (the
+/// read is held to the tighter of the two), and one at or below
+/// `connect_ms` would turn the dial's re-base from the narrowing it is
+/// written for into a lengthening. Rejected rather than clamped, like its
+/// sibling: a config that reads one way and behaves another is what these
+/// checks exist to prevent.
 fn validateHeadOrder(timeouts: *const Options.Timeouts) ValidationError!void {
     const head_ms = timeouts.head_ms;
     if (head_ms == 0 or head_ms > constants.timeout_ms_max) {
@@ -4961,16 +4968,8 @@ fn validateTimeouts(timeouts: *const Options.Timeouts) ValidationError!void {
     if (timeouts.connect_ms >= timeouts.idle_ms) {
         return error.TimeoutOrderInvalid;
     }
-    // The #235 head-read budget sits between the two, and both relations
-    // exist for the same reason as the one above: the single lazy timer
-    // never moves *later* once armed, only earlier. The first byte
-    // re-bases the idle deadline down to the head budget, and the dial
-    // re-bases the head budget down to the connect one — so a head budget
-    // above `idle_ms` would never take effect, and one at or below
-    // `connect_ms` would make the dial's re-base a lengthening the timer
-    // cannot honour. Rejected rather than clamped, like its sibling: a
-    // config that reads one way and behaves another is the failure this
-    // check exists to prevent.
+    // The #235 head-read budget sits between the two, for the same reason
+    // as the one above; `validateHeadOrder` says how.
     try validateHeadOrder(timeouts);
     try validateTunnelTimeout(timeouts.tunnel_ms);
     assertTimeoutsBounded(timeouts, &nonzero, &optional);

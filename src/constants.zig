@@ -1,5 +1,5 @@
 //! Every static limit in one place. Total memory, fd count, and in-flight
-//! ring ops are closed-form functions of these numbers (DESIGN.md §5, §8):
+//! ring ops are closed-form functions of these numbers (DESIGN.md §5):
 //! the startup banner prints the budgets, and the comptime asserts below
 //! keep the relationships true. Pools never grow; exhaustion sheds load.
 
@@ -80,15 +80,6 @@ pub const relay_buffer_bytes_min: u32 = 1024;
 /// pump hands a whole chunk to `Engine.sendApp` for a single record.
 pub const relay_buffer_bytes_max: u32 = 32 * 1024;
 
-/// Most bytes a PROXY protocol header may occupy before the listener
-/// rejects the peer (#142). The bound is ours, not the spec's: a v2
-/// header declares its own length in a u16, and that number is chosen by
-/// a peer whose trustworthiness is exactly what the header has not yet
-/// established. 512 admits every fixed address block the spec defines —
-/// the largest, AF_UNIX, is 216 bytes after the 16-byte prelude — plus
-/// the TLVs real senders append (AWS NLB's VPCE id); v1 bounds itself at
-/// 107. Must fit the relay buffer, where the receive phase stages the
-/// header and whatever payload arrived coalesced behind it.
 /// The §8 latency histogram's bucket ladder (#299), in nanoseconds, as
 /// `le` upper bounds. Compiled in rather than configured: every zoxy's
 /// p99 is then directly comparable to every other's, the exposition's
@@ -190,6 +181,15 @@ comptime {
     assert(extension_answer_body_bytes_max >= 1024);
 }
 
+/// Most bytes a PROXY protocol header may occupy before the listener
+/// rejects the peer (#142). The bound is ours, not the spec's: a v2
+/// header declares its own length in a u16, and that number is chosen by
+/// a peer whose trustworthiness is exactly what the header has not yet
+/// established. 512 admits every fixed address block the spec defines —
+/// the largest, AF_UNIX, is 216 bytes after the 16-byte prelude — plus
+/// the TLVs real senders append (AWS NLB's VPCE id); v1 bounds itself at
+/// 107. Must fit the relay buffer, where the receive phase stages the
+/// header and whatever payload arrived coalesced behind it.
 pub const proxy_header_bytes_max: u32 = 512;
 
 /// The longest PROXY header this proxy *sends* (#142 send): the spec's
@@ -764,9 +764,10 @@ pub const stream_slots_max: u32 = conn_slots_max;
 /// `limits.h2_connections`' default when a listener speaks HTTP/2 (#275):
 /// about a hundred MiB of session state at the default head size, printed
 /// in the banner, and never more than the conn slots that can carry them.
-/// Running out is meant to be graceful rather than refused — ALPN is to
-/// offer `http/1.1` instead of `h2` while the pool is empty — which is the
-/// serving path's to do, and arrives with it.
+/// Running out is graceful rather than refused where it can be: while the
+/// pool is empty a TLS listener's ALPN offers its protocols without `h2`,
+/// so the client settles on `http/1.1`, and only a listener offering `h2`
+/// alone sheds.
 pub const h2_connections_default: u32 = 1024;
 
 comptime {
@@ -852,7 +853,7 @@ pub const h3_connection_id_bytes: u8 = 8;
 /// can hand over in one turn of the loop before a datagram waits for one.
 pub const quic_endpoint_receives: u32 = 8;
 /// One QUIC endpoint's sends in flight: the datagram buffers its
-/// connections share, served in turn. Each is a ring op (§8).
+/// connections share, served in turn. Each is a ring op (§5).
 pub const quic_endpoint_sends: u32 = 32;
 /// The datagrams one of those sends may carry: a connection's next
 /// datagrams of one size, cut apart by the kernel (UDP GSO), so a burst
@@ -1072,14 +1073,15 @@ pub const health_probe_ops_max: u32 = 3;
 ///
 /// Sixteen because the cost is a rounding error and the benefit is the
 /// whole gap: it prices 48 ring ops (16 × `health_probe_ops_max`) out of
-/// the ⅞-CQ budget `conn_slots_max` is derived from, which costs that
-/// ceiling twelve slots — while turning ten black-holed endpoints
-/// at a 5 s budget from 50 s of added sweep into 5 s.
+/// the ⅞-CQ budget `conn_slots_max` is derived from, 45 more than the
+/// serial sweep's one probe, which costs that ceiling eleven slots —
+/// while turning ten black-holed endpoints at a 5 s budget from 50 s of
+/// added sweep into 5 s.
 pub const health_probe_concurrency_max: u32 = 16;
 
 /// How many probes a given config's prober actually runs: one per
 /// checked endpoint, capped at the ceiling. Never zero, which is what
-/// keeps the reservation *unconditional* in the sense §8 already meant —
+/// keeps the reservation *unconditional* in the sense §5 already meant —
 /// a config with no `check` block anywhere reserves exactly the one
 /// probe's worth it always did, so nothing about an unchecked deployment
 /// moved when this ceiling arrived. The ring and fd budgets take the
@@ -1093,7 +1095,7 @@ pub const health_probe_concurrency_max: u32 = 16;
 /// thing to reach for and the wrong one: listeners have no compiled
 /// ceiling left at all, so `completion_queue_entries` is derived at zero
 /// of them and their whole demand is met at load. This ceiling is real,
-/// and `conn_slots_max` is nine slots smaller for it.
+/// and `conn_slots_max` is eleven slots smaller for it.
 pub fn healthProbeConcurrency(checked_endpoints: u32) u32 {
     const probes = @max(1, @min(checked_endpoints, health_probe_concurrency_max));
     assert(probes >= 1);
@@ -1515,7 +1517,7 @@ pub const access_log_buffers: u32 = 2;
 /// Worst-case simultaneously armed ring ops for the access log: one. The
 /// sink has a single write in flight at a time by construction — the second
 /// staging buffer is what absorbs everything that arrives meanwhile — so it
-/// costs exactly one entry in the §8 ring budget, reserved unconditionally
+/// costs exactly one entry in the §5 ring budget, reserved unconditionally
 /// like the admin plane's so the compiled ceiling covers a config that
 /// enables it.
 pub const access_log_ops_max: u32 = 1;
@@ -1611,7 +1613,7 @@ pub fn accessLogLineBytes(header_count: u32) u32 {
 /// and every test buffer speaks this, so they cover any config.
 pub const access_log_line_bytes_max: u32 = accessLogLineBytes(access_log_headers_max);
 
-/// Worst-case in-flight ring ops (§8: the ring is pre-budgeted, not shed):
+/// Worst-case in-flight ring ops (§5: the ring is pre-budgeted, not shed):
 /// every connection slot at its op peak (L7 slots hold armed ops with or
 /// without a relay buffer, so the term is per slot, not per buffer),
 /// every stream slot at its own, two ops per listener — configured *and*
@@ -1795,7 +1797,7 @@ pub fn bufferGroupDescriptorBytes(head_buffers: u32) u64 {
 /// contents nobody reads may alias.
 pub const drain_sink_bytes: u32 = 4 * 1024;
 
-/// §8 CQ fill: in-flight ring ops may occupy at most this many eighths of
+/// §5 CQ fill: in-flight ring ops may occupy at most this many eighths of
 /// the completion queue; the rest stays free to absorb completion bursts.
 /// ⅞ is both the default and the largest fill a config may request — it is
 /// the fill the `conn_slots_max` ceiling is derived at, so no deployment
@@ -1854,7 +1856,7 @@ pub fn completionQueueDepthFor(
 }
 
 /// Whether a deployment's worst-case in-flight ops fit the deepest kernel
-/// CQ at the requested fill (§8) — the loader's guard before it accepts a
+/// CQ at the requested fill (§5) — the loader's guard before it accepts a
 /// `limits.cq_fill_eighths` that asks for more headroom than the conn-slot
 /// count leaves room for. The kernel CQ is a power of two, so the fill
 /// budget `completion_queue_entries_max / 8 * eighths` is exact.
@@ -1875,7 +1877,7 @@ pub fn cqFillFits(
     return in_flight <= @divExact(completion_queue_entries_max, 8) * cq_fill_eighths;
 }
 
-/// The CQ capacity the §8 ceiling budgets are derived against: the depth a
+/// The CQ capacity the §5 ceiling budgets are derived against: the depth a
 /// deployment at the compiled ceilings would request. This is the kernel
 /// maximum (65536), which is exactly what makes `conn_slots_max` the c10k
 /// ceiling — as deep as one ring allows, independent of `ring_entries`.
@@ -1889,7 +1891,7 @@ pub fn cqFillFits(
 pub const completion_queue_entries: u32 =
     completionQueueDepthFor(conn_slots_max, 0, 0, health_probe_concurrency_max, 0, 0, 0, cq_fill_eighths_default);
 
-/// The fds a deployment needs (§8: fds are pre-budgeted, not shed): stdio
+/// The fds a deployment needs (§5: fds are pre-budgeted, not shed): stdio
 /// + ring + async eventfd + listeners (configured + admin) + two sockets
 /// per admitted connection (client plus the exchange's upstream) + the one
 /// transient just-accepted fd an admission decision is pending on + one
@@ -1939,19 +1941,21 @@ pub fn fdsRequired(
 }
 
 /// Default effective pool sizes when the config omits a `limits` block: a
-/// lean out-of-box footprint (~33 MiB of pools, well under a routine 4096
+/// lean out-of-box footprint (~47 MiB of pools behind an `l4` listener,
+/// ~68 MiB behind an `http` one, well under a routine 4096
 /// RLIMIT_NOFILE, a shallow ring) rather than the c10k worst case. An
 /// operator opts into more concurrency — up to the compiled ceilings —
 /// through the config `limits` block, and the fd budget (`fdsRequired`,
 /// `ensureFdBudget`) and requested CQ depth (`completionQueueDepthFor`,
 /// ZevIo) then track the *effective* sizes, so a small deployment neither
-/// reserves nor demands the ceiling's resources (§5, §8).
+/// reserves nor demands the ceiling's resources (§5).
 ///
-/// `conn_slots_default` is tuned to that ~32 MiB target against the current
-/// per-slot sizes (a conn slot + its relay buffer is ~17.7 KiB, plus the
-/// fixed upstream pool); it is not derived because `@sizeOf(Conn)` is not
-/// available here (Conn is generic over the runtime). The startup banner
-/// prints the resulting footprint.
+/// `conn_slots_default` is a tuned figure rather than a derived one,
+/// because `@sizeOf(Conn)` is not available here (Conn is generic over
+/// the runtime). At the 16 KiB relay default a conn slot, its stream and
+/// its relay buffer come to ~34.5 KiB, plus the fixed upstream pool and,
+/// behind an `http` listener, the head buffers. The startup banner prints
+/// the resulting footprint.
 pub const conn_slots_default: u32 = 1386;
 pub const relay_buffers_default: u32 = conn_slots_default;
 /// Deliberately *not* `upstream_slots_max`. It used to be, which left the
@@ -1964,7 +1968,7 @@ pub const relay_buffers_default: u32 = conn_slots_default;
 /// deployment needs one upstream slot per busy conn slot (see
 /// `conn_slots_max`), because the out-of-box shape is bounded by the
 /// stock 4096 `RLIMIT_NOFILE` rather than by admission: matching 1386
-/// would put the default at 4168 fds, over that line, for capacity an
+/// would put the default at 4170 fds, over that line, for capacity an
 /// unconfigured proxy is not there to serve. 1311 is the largest value
 /// that still clears that line — `fdsRequired(conn_slots_default, x, 1, 1, 1, 0, 0, 0)`
 /// is `2784 + x` (the health probe's reserved fd and the access log's
@@ -2112,7 +2116,7 @@ comptime {
     // The conn-slot ceiling is derived, not chosen: the largest slot
     // count whose worst-case ops fit the ⅞-CQ budget (at the default =
     // loosest fill) after the fixed ops — the admin listener and client,
-    // the access log, the prober — are carved out (§8). The four bare
+    // the access log, the prober — are carved out (§5). The four bare
     // `- 1`s below are the ones `inFlightOps` spells the same way and in
     // the same order: the signal wake, the drain timer, the parked-
     // upstream sweep, and #311's loop-watchdog tick. They are the terms
@@ -2190,17 +2194,17 @@ comptime {
     // An exchange must be allowed at least one interim, or the bound
     // would forbid the `100 Continue` the feature exists to carry.
     assert(interim_responses_max >= 1);
-    // The head-read budget sits between the dial budget and the idle
-    // window, and both relations are what the single lazy timer needs
-    // (§4): the dial re-bases the head deadline *down* to `connect_ms`,
-    // and the first byte re-bases the idle deadline *down* to this — a
-    // timer never moves later once armed, so an inversion either way
-    // would silently leave the wider value in force.
     // The two #236/#237 client-side caps: each must be a real bound, or
     // the default would spell the "unlimited" its own zero already does.
     assert(keepalive_requests_default >= 1);
     assert(request_body_bytes_default >= 1);
     assert(request_body_bytes_default <= request_body_bytes_max);
+    // The head-read budget sits between the dial budget and the idle
+    // window (§4, §5): the first byte re-bases the idle deadline *down* to
+    // this, and the dial re-bases the head deadline *down* to
+    // `connect_ms`. The armed timer never moves earlier on its own, so
+    // each handoff is a narrowing a re-base pays for; `validateTimeouts`
+    // refuses an operator's inversion, and these pin the defaults.
     assert(connect_ms_default < head_ms_default);
     assert(head_ms_default <= idle_ms_default);
     assert(cluster_retries_max >= 1);
@@ -2428,7 +2432,7 @@ pub const PoolSizes = struct {
     stream_head_buffers: u32 = 0,
     stream_head_buffer_bytes: u64 = 0,
     /// The §7 HTTP/2 origin pools (`limits.upstream_h2_connections` and
-    /// `limits.upstream_h2_streams`; zero unless a cluster speaks h2c): a
+    /// `limits.upstream_h2_streams`; zero unless a cluster speaks HTTP/2): a
     /// client session unit per connection, and per stream the buffer its
     /// answer is staged in — a head, a window, and a trailer section.
     h2_origin_connections: u32 = 0,
@@ -2848,7 +2852,7 @@ test "budgets: c10k ceiling fd count needs a raised NOFILE" {
     // 4096 unprivileged hard limit, so a deployment that configures up to
     // the ceiling must raise RLIMIT_NOFILE (systemd LimitNOFILE / ulimit).
     // `ensureFdBudget` checks the *effective* size against the real limit
-    // at startup (§8); this pins the ceiling closed form.
+    // at startup (§5); this pins the ceiling closed form.
     try std.testing.expectEqual(
         @as(u32, 42987),
         fdsRequired(conn_slots_max, upstream_slots_max, 0, 0, health_probe_concurrency_max, 0, 0, 0),
