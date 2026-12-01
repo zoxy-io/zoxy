@@ -34,6 +34,7 @@ const client_module = @import("client.zig");
 const dns_module = @import("dns.zig");
 const h2c_module = @import("h2c.zig");
 const h2_origin_module = @import("h2_origin.zig");
+const harness_module = @import("harness.zig");
 const origin_module = @import("origin.zig");
 const scrape_module = @import("scrape.zig");
 
@@ -724,7 +725,7 @@ pub fn main(init: std.process.Init) !u8 {
     // reply that helps least.
     return run(arena, io, &flags) catch |err| {
         std.debug.print("FAIL: the smoke run could not finish ({t})\n", .{err});
-        printZoxyLog(io);
+        harness_module.printZoxyLog(io, zoxy_log_path);
         return 1;
     };
 }
@@ -822,7 +823,7 @@ fn report(
 ) u8 {
     assert(lines.http_ok <= lines.http);
     if (!passed) {
-        printZoxyLog(io);
+        harness_module.printZoxyLog(io, zoxy_log_path);
         return 1;
     }
     var memory_buffer: [64]u8 = undefined;
@@ -885,7 +886,7 @@ fn watchdogTask(io: Io) void {
         );
     }
     endWedgedProxy(io);
-    printZoxyLog(io);
+    harness_module.printZoxyLog(io, zoxy_log_path);
     std.process.exit(3);
 }
 
@@ -2503,7 +2504,7 @@ fn readAccessLog(arena: std.mem.Allocator, io: Io) !LogCounts {
 /// assertion is that it *dies* — running this against the main child
 /// would take every verdict after it.
 fn loopWatchdogPassed(arena: std.mem.Allocator, io: Io, zoxy_path: []const u8) !bool {
-    const port = try reserveWatchdogPort(io);
+    const port = try harness_module.reservePort(io);
     try writeWatchdogConfig(arena, io, port, origin.port);
     var child = try spawnWatchdogZoxy(io, zoxy_path);
     var running = true;
@@ -2564,8 +2565,8 @@ fn dnsLegPassed(arena: std.mem.Allocator, io: Io, zoxy_path: []const u8) !bool {
     var nameserver: dns_module.Nameserver = undefined;
     try nameserver.start(io, dns_before, dns_after);
     defer nameserver.stop();
-    const listen_port = try reserveWatchdogPort(io);
-    const admin_port = try reserveWatchdogPort(io);
+    const listen_port = try harness_module.reservePort(io);
+    const admin_port = try harness_module.reservePort(io);
     try writeDnsConfig(arena, io, &.{ listen_port, admin_port, nameserver.port, origin.port });
     var child = try spawnLegZoxy(io, zoxy_path, dns_config_path, dns_log_path);
     var running = true;
@@ -2702,18 +2703,6 @@ fn watchdogLogMentions(arena: std.mem.Allocator, io: Io, needle: []const u8) !bo
         .limited(bytes_max),
     ) catch return false;
     return std.mem.indexOf(u8, text, needle) != null;
-}
-
-/// One more kernel-assigned port, on `reservePorts`' terms and for its
-/// reason — this leg binds a listener of its own while the main proxy
-/// still holds all four of that one's.
-fn reserveWatchdogPort(io: Io) !u16 {
-    var address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
-    var listener = try address.listen(io, .{ .mode = .stream });
-    const port = listener.socket.address.getPort();
-    listener.deinit(io);
-    assert(port != 0);
-    return port;
 }
 
 /// The smallest config that serves: one http listener, one cluster, and
@@ -3187,7 +3176,7 @@ fn runZoxyCheck(
 /// zoxy's own output goes to a file rather than this process's stderr:
 /// the banner and the drain-time counter dump are a hundred lines of
 /// post-mortem that a green per-change gate should not print. A red one
-/// prints its tail (`printZoxyLog`).
+/// prints its head (`printZoxyLog`).
 fn spawnZoxy(io: Io, zoxy_path: []const u8) !std.process.Child {
     assert(zoxy_path.len >= 1);
     const log_file = try Io.Dir.cwd().createFile(io, zoxy_log_path, .{});
@@ -3234,7 +3223,7 @@ fn awaitListening(io: Io, port: u16) !void {
     }
     assert(attempt == attempts_max);
     std.debug.print("smoke: zoxy never listened on port {d}\n", .{port});
-    printZoxyLog(io);
+    harness_module.printZoxyLog(io, zoxy_log_path);
     return error.ZoxyNeverListened;
 }
 
@@ -3259,24 +3248,8 @@ fn awaitFirstGrpcProbe(io: Io) !void {
     }
     assert(attempt == attempts_max);
     std.debug.print("smoke: the grpc check was never answered\n", .{});
-    printZoxyLog(io);
+    harness_module.printZoxyLog(io, zoxy_log_path);
     return error.GrpcProbeNeverAnswered;
-}
-
-/// The head of zoxy's captured output, for a failing run — the banner and
-/// whatever it said before giving up. Best-effort: this runs when
-/// something has already gone wrong, so an unreadable log must not
-/// replace the failure that is being reported.
-fn printZoxyLog(io: Io) void {
-    var buffer: [16 * 1024]u8 = undefined;
-    const file = Io.Dir.cwd().openFile(io, zoxy_log_path, .{}) catch return;
-    defer file.close(io);
-    var read_buffer: [4096]u8 = undefined;
-    var file_reader = file.reader(io, &read_buffer);
-    const read = file_reader.interface.readSliceShort(&buffer) catch return;
-    assert(read <= buffer.len);
-    if (read == 0) return;
-    std.debug.print("-- {s} --\n{s}\n", .{ zoxy_log_path, buffer[0..read] });
 }
 
 fn parseFlags(args: []const [:0]const u8) !Flags {
