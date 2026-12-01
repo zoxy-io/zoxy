@@ -109,7 +109,7 @@ jobs:
           # default build, and in the ReleaseSafe one a dependent ships,
           # whose failure modes a Debug build cannot reproduce (#283).
           zig build smoke
-          zig build smoke -Doptimize=ReleaseSafe
+          zig build smoke -Doptimize=safe
 
   backends:
     name: other backends (kqueue)
