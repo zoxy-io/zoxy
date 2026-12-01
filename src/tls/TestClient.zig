@@ -177,10 +177,6 @@ pub fn TestClient(comptime IoType: type) type {
         /// leaves it so, and that is itself an assertable fact.
         ticket: SessionTicket,
         ticket_captured: bool,
-        /// A ticket to offer at the *next* handshake, from `Options`.
-        /// Borrowed from whoever captured it — normally an earlier
-        /// client whose storage outlives this one.
-        resume_with: ?*const SessionTicket,
         /// The one record this client corrupts, from `Options`, and
         /// whether it has: a flight sends once, so the flip happens once.
         corruption: Corruption,
@@ -383,7 +379,6 @@ pub fn TestClient(comptime IoType: type) type {
             client.app_received_len = 0;
             client.ticket = .empty;
             client.ticket_captured = false;
-            client.resume_with = options.resume_with;
             client.corruption = options.corruption;
             client.corrupted = false;
             io.connect(&.{ .ip = address }, &client.connect_completion, Self, client, onConnect);

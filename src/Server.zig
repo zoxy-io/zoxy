@@ -873,12 +873,6 @@ pub fn Server(comptime runtime: Runtime) type {
             options: *const InitOptions,
         ) error{OutOfMemory}!void {
             assert(options.h2_connections <= options.conn_slots);
-            // A test double that sizes its op ring for fewer shared streams
-            // than production allows says so, and is held to it here — the
-            // one place every scenario's pool size passes (§9).
-            if (@hasDecl(IoType, "stream_slots_max")) {
-                assert(options.stream_slots <= IoType.stream_slots_max);
-            }
             // Shared streams exist exactly where something multiplexes them:
             // HTTP/2's sessions, HTTP/3's connections, or both (#449).
             if (options.h2_connections == 0 and options.quic_connections == 0) assert(options.stream_slots == 0);
@@ -1135,9 +1129,6 @@ pub fn Server(comptime runtime: Runtime) type {
             options: *const InitOptions,
         ) error{OutOfMemory}!void {
             assert(options.h2_origin_streams <= options.upstream_slots);
-            if (@hasDecl(IoType, "h2_origin_connections_max")) {
-                assert(options.h2_origin_connections <= IoType.h2_origin_connections_max);
-            }
             try server.h2_origins.init(arena, options.h2_origin_connections);
             try server.h2_origin_staging.init(arena, options.h2_origin_streams);
             server.h2_origin_layout = null;
@@ -4490,7 +4481,7 @@ pub fn Server(comptime runtime: Runtime) type {
             // Admission already settled that, so nothing is acquired here.
             if (conn.protocol == .l4) {
                 assert(conn.stream.relay_buffer != null);
-                server.stageTlsPending(conn);
+                stageTlsPending(conn);
             }
             server.startProtocol(conn, conn.protocol);
         }
@@ -4506,8 +4497,7 @@ pub fn Server(comptime runtime: Runtime) type {
         /// one segment — so a relay that only ever armed a fresh read would
         /// sit waiting for bytes it was already holding, until the idle
         /// deadline reaped a connection that had done nothing wrong.
-        fn stageTlsPending(server: *Self, conn: *ConnType) void {
-            _ = server;
+        fn stageTlsPending(conn: *ConnType) void {
             assert(conn.state == .tls_handshaking);
             assert(conn.protocol == .l4);
             if (conn.tls_pending_len == 0) return;

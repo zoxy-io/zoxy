@@ -7,11 +7,14 @@
 //! body finished" does next.
 //!
 //! The mechanical plumbing is keyed off the direction tag: for a given
-//! `direction` the source/target sockets, the `relay_buffer` field, the
-//! embedded `Op`, the armed bit, and the `DirectionState` debt all derive
-//! from `@tagName(direction)` — exactly the naming convention `relay.zig`
-//! already exploited. What is left is the `Policy`: a comptime struct of
-//! hooks the caller supplies. Two of those hooks (`recvBuffer`, `sendSlice`)
+//! `direction` the `relay_buffer` field, the embedded `Op`, the armed bit,
+//! and the `DirectionState` debt all derive from `@tagName(direction)` —
+//! exactly the naming convention `relay.zig` already exploited. The
+//! sockets do not: the client side is always the connection's own, and the
+//! upstream side goes through the server's dispatch (`upstreamRecv`,
+//! `upstreamSend`): a plain socket, an HTTPS origin's TLS session (§4) or
+//! an HTTP/2 origin leg (§7). What is left is the `Policy`: a comptime
+//! struct of hooks the caller supplies. Two of those hooks (`recvBuffer`, `sendSlice`)
 //! can override *which buffer* a half of the direction uses, because a
 //! transforming direction does not read and write the same one — see the
 //! transform seam below; a policy that declares neither keeps the derived
@@ -120,7 +123,6 @@ pub fn Pump(
     comptime direction: conn_module.Conn(runtime).StreamType.Direction,
     comptime Policy: type,
 ) type {
-    const IoType = runtime.Io;
     const ConnType = conn_module.Conn(runtime);
     const StreamType = ConnType.StreamType;
     const ServerType = @import("../Server.zig").Server(runtime);
@@ -206,22 +208,6 @@ pub fn Pump(
             directionState(stream).credit(sent);
         }
 
-        fn source(stream: *const StreamType) IoType.Socket {
-            const conn = stream.conn;
-            return switch (direction) {
-                .client_to_upstream => conn.clientSocket(),
-                .upstream_to_client => stream.upstream_socket.?,
-            };
-        }
-
-        fn target(stream: *const StreamType) IoType.Socket {
-            const conn = stream.conn;
-            return switch (direction) {
-                .client_to_upstream => stream.upstream_socket.?,
-                .upstream_to_client => conn.clientSocket(),
-            };
-        }
-
         pub fn armRecv(server: *ServerType, stream: *StreamType) void {
             // A direction-agnostic precondition the pump enforces itself, so
             // the shared mechanism never relies solely on the optional
@@ -229,13 +215,15 @@ pub fn Pump(
             assert(stream.relay_buffer != null);
             if (@hasDecl(Policy, "beforeRecv")) Policy.beforeRecv(stream);
             stream.arm(op(stream), bit);
-            // The upstream side is a socket or an HTTP/2 origin leg (§7),
-            // which the server's dispatch tells apart.
+            // The upstream side is a socket, an HTTPS origin's TLS session
+            // or an HTTP/2 origin leg (§4, §7), which the server's dispatch
+            // tells apart; the client side is always the connection's own
+            // socket, read here.
             if (direction == .upstream_to_client) {
                 return server.upstreamRecv(stream, recvBuffer(stream), &op(stream).completion, onRecv);
             }
             server.io.recv(
-                source(stream),
+                stream.conn.clientSocket(),
                 recvBuffer(stream),
                 &op(stream).completion,
                 StreamType,
@@ -315,11 +303,13 @@ pub fn Pump(
             // caller asked to write with nothing staged.
             assert(wire.len >= 1);
             stream.arm(op(stream), bit);
+            // As `armRecv`: the upstream side through the server's
+            // dispatch, the client side on the connection's socket.
             if (direction == .client_to_upstream) {
                 return server.upstreamSend(stream, wire, &op(stream).completion, onSend);
             }
             server.io.send(
-                target(stream),
+                stream.conn.clientSocket(),
                 wire,
                 &op(stream).completion,
                 StreamType,

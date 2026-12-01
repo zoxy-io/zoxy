@@ -118,9 +118,7 @@ pub fn Resolver(comptime runtime: Runtime) type {
             id: u16,
             nameserver_index: u8,
             deadline_ns: u64,
-            /// This round's answer, once settled: whether it came, and
-            /// its TTL.
-            answered: bool,
+            /// The TTL this round's answer carried, once one came.
             ttl_s: u32,
             send: IoType.DatagramCompletion,
             send_armed: bool,
@@ -259,7 +257,6 @@ pub fn Resolver(comptime runtime: Runtime) type {
                 .id = 0,
                 .nameserver_index = 0,
                 .deadline_ns = 0,
-                .answered = false,
                 .ttl_s = 0,
                 .send = .{},
                 .send_armed = false,
@@ -487,7 +484,6 @@ pub fn Resolver(comptime runtime: Runtime) type {
             round.ttl_s = std.math.maxInt(u32);
             for (resolver.queries[round.queries_index..][0..round.queries_count]) |*query| {
                 assert(!query.waiting);
-                query.answered = false;
                 resolver.beginAttempt(query, now_ns, 0);
             }
         }
@@ -584,7 +580,6 @@ pub fn Resolver(comptime runtime: Runtime) type {
             const round = &resolver.rounds[query.round];
             assert(round.running);
             assert(round.pending >= 1);
-            query.answered = answered;
             round.pending -= 1;
             if (answered) round.ttl_s = @min(round.ttl_s, query.ttl_s) else round.failed = true;
             if (round.pending == 0) resolver.finishRound(round, now_ns);

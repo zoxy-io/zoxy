@@ -6,11 +6,9 @@
 const zev = @import("zev");
 
 pub const Io = @import("zev_io.zig").ZevIoOver(zev.Simulator);
-/// The simulator's faults and errnos, for a test to name without importing
-/// zev, which only `src/io/` may.
+/// The simulator's faults, for a test to name without importing zev,
+/// which only `src/io/` may.
 pub const Faults = zev.Simulator.Faults;
-pub const Errno = zev.Simulator.Errno;
-pub const StrandKind = zev.Simulator.StrandKind;
 
 /// Transfers cut short half the time, at a uniform length: SimIo's
 /// `partial_io`, which cut half of them short (a quarter to one byte).
