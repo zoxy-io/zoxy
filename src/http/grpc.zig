@@ -39,9 +39,9 @@ pub fn isGrpc(content_type: []const u8) bool {
 /// that does not parse, which is ignored rather than refused: the call
 /// stands, under whatever deadline this proxy would otherwise give it.
 pub fn requestTimeoutNs(headers: []const parser.Header) ?u64 {
-    const content_type = fieldValue(headers, "content-type") orelse return null;
+    const content_type = parser.headerValue(headers, "content-type") orelse return null;
     if (!isGrpc(content_type)) return null;
-    const value = fieldValue(headers, "grpc-timeout") orelse return null;
+    const value = parser.headerValue(headers, "grpc-timeout") orelse return null;
     const timeout_ns = timeoutNs(value) orelse return null;
     const floor_ns: u64 = std.time.ns_per_ms;
     const ceiling_ns: u64 = @as(u64, constants.timeout_ms_max) * std.time.ns_per_ms;
@@ -75,15 +75,6 @@ pub fn timeoutNs(value: []const u8) ?u64 {
         else => return null,
     };
     return std.math.mul(u64, amount, unit_ns) catch std.math.maxInt(u64);
-}
-
-/// The first field named `name`, compared without case as field names are.
-fn fieldValue(headers: []const parser.Header, name: []const u8) ?[]const u8 {
-    assert(name.len >= 1);
-    for (headers) |header| {
-        if (std.ascii.eqlIgnoreCase(header.name, name)) return header.value;
-    }
-    return null;
 }
 
 test "grpc: a call is application/grpc, alone, with a format or with parameters" {

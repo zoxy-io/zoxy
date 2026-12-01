@@ -17,9 +17,10 @@
 //! has in flight is forced before the slot goes back.
 //!
 //! A request body arrives as DATA and is read only as far as its relay
-//! buffer has room (`Shared.dataRoom`): the rest stays in the transport,
-//! and QUIC's stream flow control holds the client to it. Each body frame
-//! the origin takes makes room, and the stream is read again.
+//! buffer has room (the shared exchange's `dataRoom`): the rest stays in
+//! the transport, and QUIC's stream flow control holds the client to it.
+//! Each body frame the origin takes makes room, and the stream is read
+//! again.
 
 const std = @import("std");
 const h3 = @import("h3");
@@ -123,7 +124,6 @@ pub fn Half(comptime runtime: Runtime) type {
         // Declarations rather than captures, as the shared exchange's own
         // are: each names this type in its body.
         const Proxy = @import("../proxy.zig").Proxy(runtime);
-        const Shared = @import("../h2/exchange.zig").Exchange(runtime);
         const Driver = @import("driver.zig").Driver(runtime);
 
         /// A request stream's HEADERS arrived: decoded, given a shared slot
@@ -200,11 +200,11 @@ pub fn Half(comptime runtime: Runtime) type {
             }
         }
 
-        /// The #237 request cap, as HTTP/2 weighs it (`Shared.capRequests`):
-        /// the request that reaches it ends the connection with a GOAWAY
-        /// naming the next request stream, the ones before it finish, and
-        /// any after it are rejected unread. Counted only where the cap is
-        /// the binding reason.
+        /// The #237 request cap, as HTTP/2 weighs it (the shared
+        /// exchange's `capRequests`): the request that reaches it ends the
+        /// connection with a GOAWAY naming the next request stream, the
+        /// ones before it finish, and any after it are rejected unread.
+        /// Counted only where the cap is the binding reason.
         fn capRequests(server: *ServerType, conn: *ConnType) void {
             if (conn.state != .h3) return; // Torn down while it served.
             const cap = conn.keepalive_requests;
@@ -312,7 +312,7 @@ pub fn Half(comptime runtime: Runtime) type {
         /// The exchange is abandoned after it began — an origin that broke
         /// off, a body that would not frame — so both directions are
         /// cancelled with H3_INTERNAL_ERROR (RFC 9114 §8.1), the one reset
-        /// the shared exchange asks for (`Shared.fail`).
+        /// the shared exchange asks for (its `fail`).
         pub fn reset(stream: *StreamType) void {
             assert(stream.mux == .h3);
             const slot = stream.conn.h3.?;

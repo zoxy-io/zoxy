@@ -154,11 +154,6 @@ pub fn Endpoint(comptime runtime: Runtime) type {
             assert(endpoint.armed == constants.quic_endpoint_receives);
         }
 
-        /// The address the endpoint is bound to, its port resolved.
-        pub fn address(endpoint: *const Self) IpAddress {
-            return endpoint.server.io.udpAddress(endpoint.socket);
-        }
-
         /// The drain reached this endpoint's last connection: its receives
         /// are cancelled, and the socket closes once nothing is in flight.
         pub fn close(endpoint: *Self) void {

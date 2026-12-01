@@ -10,7 +10,6 @@ const std = @import("std");
 const h2 = @import("h2");
 
 const Session = @import("Session.zig");
-const StreamTable = @import("StreamTable.zig");
 const Io = @import("../../io/io.zig");
 const TestTlsServer = @import("../../tls/TestTlsServer.zig");
 
