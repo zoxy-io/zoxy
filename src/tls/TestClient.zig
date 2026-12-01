@@ -91,13 +91,13 @@ pub const SessionTicket = struct {
 /// inside this; the cap exists so the client stays fixed-size.
 const ticket_identity_bytes_max: usize = 512;
 
-/// Generic over the Io backend so the simulator and any socket-backed
-/// test drive the same client.
 /// What a client presents to a CertificateRequest (#304): a loaded
 /// `Credentials`' `inner`, named here so a gate outside `src/tls/` can hold
 /// one without importing zssl.
 pub const ClientIdentity = zssl.Credentials;
 
+/// Generic over the Io backend so the simulator and any socket-backed
+/// test drive the same client.
 pub fn TestClient(comptime IoType: type) type {
     return struct {
         io: *IoType,

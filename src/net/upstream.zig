@@ -20,22 +20,6 @@ const assert = std.debug.assert;
 /// `idle_next`/`idle_prev`/`idle_heads` value marking "no slot".
 const idle_none: u32 = std.math.maxInt(u32);
 
-/// The flattened endpoint index space for one loaded config (§7).
-///
-/// Eight tables are keyed by it — the pool's idle heads and lease
-/// counts, the balancer's endpoint hashes and rotation state, the
-/// server's L4 in-flight charges, and the health checker's mask and two
-/// streak counters. All were fixed 16 × 64 = 1024-entry
-/// arrays sized for the worst config any build could accept; they are
-/// now sized for the config this process actually loaded, so a
-/// two-endpoint deployment stops carrying a 1024-entry table.
-///
-/// `stride` is the widest cluster in the config rather than each
-/// cluster's own length, which wastes `stride - len` entries per
-/// cluster. That buys a multiply instead of a per-cluster offset lookup
-/// on the pick path, and the waste is bounded by the config the operator
-/// wrote — the same trade the fixed arrays made, minus the part that had
-/// nothing to do with this deployment.
 /// One §5 upstream head buffer: the render target for an outgoing request
 /// head and the accumulator for the origin's response head — one buffer
 /// deliberately serving both, in sequence (the response leg asserts the
@@ -54,6 +38,22 @@ pub const HeadBuffer = struct {
     data: []u8,
 };
 
+/// The flattened endpoint index space for one loaded config (§7).
+///
+/// Eight tables are keyed by it — the pool's idle heads and lease
+/// counts, the balancer's endpoint hashes and rotation state, the
+/// server's L4 in-flight charges, and the health checker's mask and two
+/// streak counters. All were fixed 16 × 64 = 1024-entry
+/// arrays sized for the worst config any build could accept; they are
+/// now sized for the config this process actually loaded, so a
+/// two-endpoint deployment stops carrying a 1024-entry table.
+///
+/// `stride` is the widest cluster in the config rather than each
+/// cluster's own length, which wastes `stride - len` entries per
+/// cluster. That buys a multiply instead of a per-cluster offset lookup
+/// on the pick path, and the waste is bounded by the config the operator
+/// wrote — the same trade the fixed arrays made, minus the part that had
+/// nothing to do with this deployment.
 pub const EndpointKeys = struct {
     /// Entries per cluster: the largest endpoint count any one cluster
     /// declares. At least 1, so a key is always addressable.

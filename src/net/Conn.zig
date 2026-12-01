@@ -125,9 +125,6 @@ pub fn Conn(comptime runtime: Runtime) type {
         /// empty on every connection whose listener does not route by
         /// name — which is what says the peek phase never runs.
         sni_routes: []const sni_router.Route,
-        /// The listener's §7 request filter rules, same lifetime as
-        /// `routes` (empty on L4 and when no request filters are
-        /// configured).
         /// The listener's #180 upgrade allowlist, handed over at
         /// admission like the filter tables beside it, so the gate asks
         /// what *this* socket allows rather than consulting the config.
@@ -143,6 +140,9 @@ pub fn Conn(comptime runtime: Runtime) type {
         /// connection rather than in `l7`, which resets at every
         /// turnaround — the whole point is a total that survives them.
         requests_served: u32,
+        /// The listener's §7 request filter rules, same lifetime as
+        /// `routes` (empty on L4 and when no request filters are
+        /// configured).
         request_filters: []const filter.Rule,
         /// The listener this connection arrived on, by config index —
         /// installed with the listener's tables, read by extensions (#417).
@@ -421,9 +421,10 @@ pub fn Conn(comptime runtime: Runtime) type {
         };
 
         /// Admission-time reset. `pool_next` and `generation` are owned
-        /// by the pool and deliberately untouched. `buffer` is the L4
-        /// relay buffer, or null on the L7 path (§5); `state` is the
-        /// protocol's entry state (`.connecting` for L4, `.l7` for L7).
+        /// by the pool and deliberately untouched. `client_socket` is null
+        /// on a QUIC connection (#449), `engine` is null on a plaintext
+        /// listener, and `state` is the protocol's entry state
+        /// (`.connecting` for L4, `.l7` for L7).
         pub fn prepare(
             conn: *Self,
             server: *ServerType,
