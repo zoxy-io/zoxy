@@ -1320,10 +1320,10 @@ pub const header_edits_max: u16 = 16;
 /// included).
 pub const pick_name_bytes_max: u16 = 64;
 
-/// A response render's edit ceiling (#178): the configured filter edits
-/// plus the one slot the Set-Cookie stamp reserves. The renderer's
-/// asserts and the proxy's edit buffers all speak this name, so the
-/// reserved slot cannot drift out of any of them.
+/// The configured filter edits plus the one slot the #178 Set-Cookie
+/// stamp reserves. Not a render's ceiling on its own: a build's response
+/// policies add theirs, and `response_render_edits_max` is the bound the
+/// renderer asserts and the proxy's edit buffer is sized by.
 pub const response_edits_max: u16 = header_edits_max + 1;
 
 /// The most header edits one request policy's verdict carries (#424).
