@@ -58,7 +58,7 @@ jobs:
 
       # zig-pkg (vendored, hash-pinned deps) is deliberately not checked.
       - name: Check formatting
-        run: zig fmt --check build.zig src bench sim smoke scripts tools examples/edge/build.zig examples/edge/build.zig.zon examples/edge/src examples/edge/smoke
+        run: zig fmt --check build.zig build.zig.zon src bench sim smoke scripts tools examples/edge/build.zig examples/edge/build.zig.zon examples/edge/src examples/edge/smoke
 
       - name: Build
         run: zig build
