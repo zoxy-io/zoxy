@@ -11,7 +11,6 @@ const std = @import("std");
 const config_module = @import("config.zig");
 const zoxy_trust = @import("tls/trust.zig");
 const constants = @import("constants.zig");
-const io_module = @import("io/io.zig");
 const Credentials = @import("tls/Credentials.zig");
 const router = @import("http/router.zig");
 const sni_router = @import("net/sni_router.zig");
@@ -22,7 +21,6 @@ const simulated = @import("io/simulated.zig");
 const SimIo = simulated.Io;
 const origin_mod = @import("testing/origin.zig");
 const TlsEngine = @import("tls/Engine.zig");
-const upstream_module = @import("net/upstream.zig");
 
 const assert = std.debug.assert;
 
@@ -280,7 +278,7 @@ pub const TestBed = struct {
     /// concurrent one finish at times a test can tell apart — and its
     /// three black holes fit the simulator's own bound on them
     /// (`aimed_faults_max`, eight).
-    endpoints: [4]io_module.Address,
+    endpoints: [4]Io.Address,
     endpoints_count: u16,
     /// #428's slot table, when a scenario reserves endpoint slots.
     slot_weights: [4]u16,
@@ -426,7 +424,7 @@ pub const TestBed = struct {
         unix_origin: bool,
     ) !void {
         assert(blackholed <= bed.endpoints.len - 1);
-        const origin: io_module.Address = if (unix_origin)
+        const origin: Io.Address = if (unix_origin)
             .{ .unix = origin_socket_path }
         else
             .{ .ip = originAddress() };
@@ -939,7 +937,7 @@ test "watchdog: a loop that stops delivering is ended by the alarm it stopped re
         @as(?u8, ServerSim.loop_watchdog_exit_code),
         bed.sim_io.simProcess().aborted_with,
     );
-    try std.testing.expectEqual(@as(?io_module.AlarmReason, .loop_stalled), bed.sim_io.simProcess().alarm_reason);
+    try std.testing.expectEqual(@as(?Io.AlarmReason, .loop_stalled), bed.sim_io.simProcess().alarm_reason);
 }
 
 test "watchdog: an uncapped drain is not killed by the watchdog that was serving" {

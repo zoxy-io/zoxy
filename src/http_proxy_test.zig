@@ -28,7 +28,6 @@ const expected_date = "Date: Wed, 01 Jan 2020 00:00:00 GMT\r\nServer: zoxy\r\n";
 /// silently replaced.
 const origin_date = "Date: Tue, 31 Dec 2019 23:59:59 GMT\r\nServer: origin/1.0\r\n";
 const constants = @import("constants.zig");
-const io_module = @import("io/io.zig");
 const counters_module = @import("counters.zig");
 const router = @import("http/router.zig");
 const filter = @import("http/filter.zig");
@@ -136,7 +135,7 @@ const HttpClient = struct {
     /// Dial the proxy at whichever family this scenario binds (#303).
     /// `start` is the IP-only sugar over it, kept because every
     /// pre-existing scenario says `bindAddress()` and means one thing.
-    fn startAt(client: *HttpClient, io: *SimIo, server: *ServerSim, address: io_module.Address) void {
+    fn startAt(client: *HttpClient, io: *SimIo, server: *ServerSim, address: Io.Address) void {
         client.io = io;
         client.server = server;
         // Only the IP arm has an address to remember; a socket-file
@@ -671,7 +670,7 @@ fn endpointCounter(
 const Http1Bed = struct {
     arena_state: std.heap.ArenaAllocator,
     sim_io: SimIo,
-    endpoints: [2]io_module.Address,
+    endpoints: [2]Io.Address,
     endpoints_count: u16,
     clusters: [1]config_module.Config.Cluster,
     routes: [1]router.Route,
@@ -755,7 +754,6 @@ const Http1Bed = struct {
         origin_https_alpn: []const []const u8 = &.{"http/1.1"},
         upstream_tls_sessions: u32 = 2,
         h2_origin_connections: u32 = 2,
-        h2_origin_streams: u32 = 2,
         /// The #181 dial-retry budget on the bed's one cluster.
         retries: u16 = 0,
         /// #393's cluster-wide budget on retry dials in flight.
@@ -1073,7 +1071,9 @@ const Http1Bed = struct {
             .h2_connections = options.h2_connections,
             .stream_slots = options.stream_slots,
             .h2_origin_connections = if (options.origin_h2) options.h2_origin_connections else 0,
-            .h2_origin_streams = if (options.origin_h2) options.h2_origin_streams else 0,
+            // Two streams, as many as the connections' default: no
+            // scenario has needed another figure.
+            .h2_origin_streams = if (options.origin_h2) 2 else 0,
             .upstream_tls_sessions = if (options.origin_https) options.upstream_tls_sessions else 0,
             .consult_slots = options.consult_slots,
         });
@@ -1483,7 +1483,6 @@ test "h2c: an HTTP/1.1 request on an h2c listener is still HTTP/1.1, and a prefa
 
 const ResponseReader = @import("http/h2/ResponseReader.zig");
 const H2TestOrigin = @import("http/h2/TestOrigin.zig").TestOrigin(SimIo);
-const TestTlsServer = @import("tls/TestTlsServer.zig");
 const trust = @import("tls/trust.zig");
 const H2Session = @import("http/h2/Session.zig");
 const H2Slot = @import("http/h2/Connection.zig").Slot;

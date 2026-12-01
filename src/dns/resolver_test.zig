@@ -16,16 +16,12 @@
 const std = @import("std");
 
 const config_module = @import("../config.zig");
-const constants = @import("../constants.zig");
 const extension = @import("../extension.zig");
 const Io = @import("../io/io.zig");
 const Options = @import("../Options.zig");
 const Server = @import("../Server.zig").Server;
 const simulated = @import("../io/simulated.zig");
 const SimIo = simulated.Io;
-const message = @import("message.zig");
-
-const assert = std.debug.assert;
 
 const IpAddress = std.Io.net.IpAddress;
 const runtime: extension.Runtime = .{ .Io = SimIo, .extensions = .{} };

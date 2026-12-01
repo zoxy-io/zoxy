@@ -242,10 +242,8 @@ fn lowerAscii(comptime name: []const u8) *const [name.len]u8 {
     }
 }
 
-/// The Host a request must carry to match the main route, and one that
-/// deliberately does not — the run's only way to reach a `404`, since
-/// every other request is routed by design.
-const routed_host_suffix = "127.0.0.1";
+/// A Host that deliberately matches no route — the run's only way to
+/// reach a `404`, since every other request is routed by design.
 const unrouted_host = "not-this-proxy.invalid";
 
 /// The L7 load: keep-alive connections, each serving the same count. Both

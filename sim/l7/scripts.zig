@@ -955,22 +955,23 @@ const specs = std.enums.EnumArray(Script, Spec).init(.{
     },
 });
 
-/// The §4 terminating population's transcript (#215): the fixed
-/// POST-then-close-GET pair the harness sends over a terminated
-/// listener, described so the plaintext response oracle can judge those
-/// responses too. Both requests are the ones the table already holds —
-/// `post_request` is `post_sized`'s bytes and the follow-up is `get`'s
-/// with an explicit close — so what comes back owes exactly what a
-/// plaintext client's would.
+/// The §4 terminating population's transcript when its drawn script is
+/// `routed_canonical` (#215): that script's request, then `get`'s with an
+/// explicit close on the same connection, described so the plaintext
+/// response oracle can judge both responses. Each is a 200 judged as a
+/// plain GET's, so what comes back owes exactly what a plaintext
+/// client's would.
 ///
 /// A `Spec` and not a `Script`, deliberately: the plaintext population
 /// draws its script with `enumValue`, so a member added for a population
 /// that never draws would re-roll every seed's script and take the §9
-/// census margins with it. This population sends its pair.
+/// census margins with it.
 ///
-/// The method is the first request's. It reaches the parser only as the
-/// HEAD-shaped body rule, which POST and GET share, so one context is
-/// right for both responses.
+/// `request` is never sent: the session sends its drawn script's bytes
+/// and then the close-GET, and a `Spec` must name one. `method` reaches
+/// the parser only as the HEAD-shaped body rule, which every
+/// `routed_canonical` script's method shares, so one context is right
+/// for both responses.
 pub const terminating_pair: Spec = .{
     .request = post_request,
     .expected_responses = 2,
@@ -981,9 +982,9 @@ pub const terminating_pair: Spec = .{
 };
 
 comptime {
-    // The pair is the two requests the harness actually sends, and the
-    // oracle reads the first one's spelling from here.
-    assert(std.mem.eql(u8, terminating_pair.request, post_request));
+    // What `method` stands for is held where `routed_canonical` is: no
+    // script this spec judges is a HEAD (the block over `specs` below).
+    assert(terminating_pair.method != .head);
     assert(terminating_pair.expected_responses == terminating_pair.transcript_cap);
     assert(!terminating_pair.respond_page);
     assert(!terminating_pair.sticky_request_pinned);

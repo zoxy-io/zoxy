@@ -14,7 +14,6 @@ const std = @import("std");
 const admin = @import("admin.zig");
 const config_module = @import("config.zig");
 const constants = @import("constants.zig");
-const io_module = @import("io/io.zig");
 const counters_module = @import("counters.zig");
 const router = @import("http/router.zig");
 const Io = @import("io/io.zig");
@@ -42,14 +41,14 @@ fn originAddress() std.Io.net.IpAddress {
 /// The same origin as an endpoint (#303): every cluster's endpoint list
 /// is an address union now, and the harness dials and listens on the
 /// IP arm of it.
-fn originEndpoint() io_module.Address {
+fn originEndpoint() Io.Address {
     return .{ .ip = originAddress() };
 }
 
 const Harness = struct {
     arena_state: std.heap.ArenaAllocator,
     sim_io: SimIo,
-    endpoints: [1]io_module.Address,
+    endpoints: [1]Io.Address,
     clusters: [1]config_module.Config.Cluster,
     routes: [1]router.Route,
     listeners: [1]config_module.Config.Listener,

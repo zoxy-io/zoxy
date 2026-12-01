@@ -21,7 +21,6 @@ const router = @import("http/router.zig");
 const Server = @import("Server.zig").Server;
 const SimIo = @import("io/simulated.zig").Io;
 
-const assert = std.debug.assert;
 const testing = std.testing;
 
 const ServerSim = Server(.{ .Io = SimIo });

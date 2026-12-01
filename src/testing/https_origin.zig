@@ -57,11 +57,6 @@ pub fn HttpsOrigin(comptime IoType: type, comptime conns_count_max: u32) type {
         /// Forwarded bytes that were no request: a head that did not parse,
         /// or a body that broke its framing. The proxy forwards neither.
         violations: u32 = 0,
-        /// Heads past what this origin's parser holds — more fields than
-        /// `headers_max` once the proxy's own lines are added to a client's
-        /// full set (`render.zig` names the case). Legal, and refused here
-        /// by closing, as an origin with a smaller limit would.
-        heads_too_large: u32 = 0,
         /// The last request's head as decrypted, and its body's length.
         last_head: [512]u8 = undefined,
         last_head_len: u32 = 0,
@@ -93,9 +88,8 @@ pub fn HttpsOrigin(comptime IoType: type, comptime conns_count_max: u32) type {
             receiving: bool = false,
             sending: bool = false,
             failing: bool = false,
-            closed: bool = false,
             /// The socket is released: closed, and no op still out on it.
-            socket_closed: bool = false,
+            closed: bool = false,
             pending: [pending_bytes_max]u8 = undefined,
             pending_len: u32 = 0,
             /// The request in flight: its body's framing once the head is
@@ -174,11 +168,12 @@ pub fn HttpsOrigin(comptime IoType: type, comptime conns_count_max: u32) type {
                 const head = parser.parseRequestHead(conn.pending[0..conn.pending_len], false, &storage, null) catch |err| {
                     switch (err) {
                         error.Incomplete => {},
-                        // Legal, and more than this origin holds.
-                        error.HeadTooLarge => {
-                            conn.origin.heads_too_large += 1;
-                            conn.fail();
-                        },
+                        // Legal, and more than this origin holds — more
+                        // fields than `headers_max` once the proxy's own
+                        // lines are added to a client's full set
+                        // (`render.zig` names the case): refused by
+                        // closing, as an origin with a smaller limit would.
+                        error.HeadTooLarge => conn.fail(),
                         // A forwarded head is §7-canonical: anything else
                         // that does not parse is the proxy's to answer for.
                         else => conn.violate(),
@@ -297,9 +292,7 @@ pub fn HttpsOrigin(comptime IoType: type, comptime conns_count_max: u32) type {
                 if (conn.receiving or conn.sending) return;
                 assert(!conn.receiving and !conn.sending);
                 conn.closed = true;
-                conn.socket_closed = true;
                 conn.origin.io.closeNow(conn.socket);
-                assert(conn.closed and conn.socket_closed);
             }
         };
 
@@ -329,7 +322,7 @@ pub fn HttpsOrigin(comptime IoType: type, comptime conns_count_max: u32) type {
                 return origin.slots_used - 1;
             }
             for (&origin.conns, 0..) |*conn, index| {
-                if (conn.closed and conn.socket_closed) return index;
+                if (conn.closed) return index;
             }
             return null;
         }
@@ -350,13 +343,12 @@ pub fn HttpsOrigin(comptime IoType: type, comptime conns_count_max: u32) type {
             tls.finish();
             origin.accepted_count += 1;
             conn.* = .{ .origin = origin, .socket = socket, .tls = tls };
-            var key_share: [48]u8 = @splat(0x5a);
-            key_share[47] = @truncate(origin.accepted_count);
-            tls.start(origin.alpn, key_share) catch {
+            // One scalar for every connection: x25519, the group zoxy's
+            // client shares, reads only its first 32 bytes.
+            tls.start(origin.alpn, @splat(0x5a)) catch {
                 origin.tls_failures += 1;
                 origin.io.closeNow(socket);
                 conn.closed = true;
-                conn.socket_closed = true;
                 return origin.armAccept();
             };
             conn.armRecv();
@@ -377,9 +369,8 @@ pub fn HttpsOrigin(comptime IoType: type, comptime conns_count_max: u32) type {
         /// so an op still out will never land.
         pub fn closeRemaining(origin: *Self) void {
             for (origin.conns[0..origin.slots_used], origin.tls_servers[0..origin.slots_used]) |*conn, *tls| {
-                conn.closed = true;
-                if (!conn.socket_closed) {
-                    conn.socket_closed = true;
+                if (!conn.closed) {
+                    conn.closed = true;
                     origin.io.closeAbandoning(conn.socket);
                 }
                 tls.finish();

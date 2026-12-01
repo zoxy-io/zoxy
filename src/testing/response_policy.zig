@@ -17,10 +17,9 @@ pub const ScriptedResponsePolicy = struct {
     /// Startup binds received, one per listener or route that selected
     /// the instance.
     binds: u32 = 0,
-    /// Responses read, and the last one's status and route.
+    /// Responses read, and the last one's status.
     evaluated: u32 = 0,
     last_status: u16 = 0,
-    last_route: u16 = 0,
 
     pub const edit_bytes_max = 256;
 
@@ -42,7 +41,6 @@ pub const ScriptedResponsePolicy = struct {
         if (policy.expect_tag) |expected| assert(response.tag == expected);
         policy.evaluated += 1;
         policy.last_status = response.status;
-        policy.last_route = response.route_index;
         return .{ .edits = policy.edits };
     }
 };
