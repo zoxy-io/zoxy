@@ -17,8 +17,8 @@
 //! - Every connection-specific field goes (§8.2.2): the ones `parser`
 //!   classifies hop-by-hop, which include the `Connection` line the
 //!   renderer wrote for HTTP/1.1 persistence, and `transfer-encoding`,
-//!   whose chunking DATA frames replace — the body's framing comes back
-//!   as `framing`, for the relay to undo. `trailer` goes with it: it is
+//!   whose chunking DATA frames replace — the exchange undoes the body's
+//!   framing as it relays it (`pumpBody`). `trailer` goes with it: it is
 //!   advisory (RFC 9110 §6.6.2), and the section it announces arrives as
 //!   trailing HEADERS whether announced or not. So does any field a
 //!   `Connection` line nominates (RFC 9110 §7.6.1) — the renderer strips
@@ -54,12 +54,8 @@ pub const Error = error{
 };
 
 pub const Response = struct {
-    status: u16,
     /// A 1xx: more heads follow, and it ends nothing (§8.1).
     interim: bool,
-    /// How the body after this head is delimited on the HTTP/1.1 side,
-    /// which the relay undoes before DATA carries it.
-    framing: parser.BodyFraming,
     /// `:status` first, then the response's fields; the slices point into
     /// `bytes` (names, the status digits) and into the rendered head
     /// (values).
@@ -124,9 +120,7 @@ pub fn responseHead(
     assert(count <= out.fields.len);
     assert(used <= out.bytes.len);
     return .{
-        .status = parsed.status,
         .interim = parsed.status < 200,
-        .framing = parsed.framing,
         .fields = out.fields[0..count],
         .head_len = parsed.head_len,
     };
@@ -249,23 +243,20 @@ test "response: a rendered HTTP/1.1 head becomes HTTP/2's fields, persistence an
         .{ "content-type", "text/plain" },
         .{ "x-request-id", "abc" },
     }, response.fields);
-    try testing.expectEqual(parser.BodyFraming.chunked, response.framing);
     try testing.expect(!response.interim);
     try testing.expectEqualStrings("5\r\nhello\r\n", rendered[response.head_len..]);
     try expectValid(response.fields);
 }
 
-test "response: a length is kept, and a HEAD or 304 response says one and carries no body" {
+test "response: a length is kept, a HEAD's or a 304's included" {
     var fixture: Fixture = .{};
     const rendered = "HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n";
     const get = try fixture.map(rendered, .get);
-    try testing.expectEqual(parser.BodyFraming{ .content_length = 42 }, get.framing);
     try expectFields(&.{ .{ ":status", "200" }, .{ "content-length", "42" } }, get.fields);
     const head = try fixture.map(rendered, .head);
-    try testing.expectEqual(parser.BodyFraming.none, head.framing);
     try expectFields(&.{ .{ ":status", "200" }, .{ "content-length", "42" } }, head.fields);
-    const not_modified = try fixture.map("HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\n\r\n", .get);
-    try testing.expectEqual(parser.BodyFraming.none, not_modified.framing);
+    const not_modified = try fixture.map("HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nContent-Length: 42\r\n\r\n", .get);
+    try expectFields(&.{ .{ ":status", "304" }, .{ "etag", "\"v1\"" }, .{ "content-length", "42" } }, not_modified.fields);
     try expectValid(not_modified.fields);
 }
 
@@ -282,8 +273,6 @@ test "response: §7's refusal of a CONNECT is framed as any answer, and a 2xx to
     // dialing; that answer comes back through here like every other.
     var fixture: Fixture = .{};
     const refused = try fixture.map("HTTP/1.1 501 Not Implemented\r\nContent-Length: 3\r\n\r\nno\n", .connect);
-    try testing.expectEqual(@as(u16, 501), refused.status);
-    try testing.expectEqual(parser.BodyFraming{ .content_length = 3 }, refused.framing);
     try expectFields(&.{ .{ ":status", "501" }, .{ "content-length", "3" } }, refused.fields);
     try expectValid(refused.fields);
     // A 2xx would tell the client a tunnel is open.
@@ -393,7 +382,7 @@ fn fuzzResponse(context: void, smith: *std.testing.Smith) !void {
         return;
     };
     assert(method != .connect or parsed.status / 100 != 2);
-    assert(response.status == parsed.status);
+    assert(response.interim == (parsed.status < 200));
     assert(response.head_len == parsed.head_len);
     expectValid(response.fields) catch unreachable;
     var index: usize = 1;

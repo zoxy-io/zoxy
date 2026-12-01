@@ -276,8 +276,6 @@ pub fn Mux(comptime runtime: Runtime) type {
     const StreamType = ConnType.StreamType;
 
     return struct {
-        const Self = @This();
-
         pub const SendCallback = fn (*StreamType, Io.SendError!u32) void;
         pub const RecvCallback = fn (*StreamType, Io.RecvError!u32) void;
 

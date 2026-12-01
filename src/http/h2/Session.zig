@@ -34,10 +34,12 @@
 //! share the socket by frame and none starves. A stream is gone once both
 //! halves have ended (§5.1).
 //!
-//! Left to the caller, which alone knows the request: that a body adds up
-//! to the `content-length` its head declared (§8.1.1 — a HEAD response
-//! declares one it never sends), and whether a head is past the client's
-//! advisory SETTINGS_MAX_HEADER_LIST_SIZE.
+//! Held here as well: that a body adds up to the `content-length` its head
+//! declared (§8.1.1), a request's or a response's — save a response that
+//! can carry none (an interim one, a 204 or 304, a HEAD's), whose declared
+//! length binds nothing. Not held: the peer's advisory
+//! SETTINGS_MAX_HEADER_LIST_SIZE (§6.5.2); no head sent is weighed against
+//! it.
 //!
 //! The same machinery speaks the other end of a connection too
 //! (`Config.role = .client`), for an origin reached over HTTP/2: the
@@ -474,10 +476,6 @@ pub const Step = union(enum) {
         status: u16,
         /// `:status` among them, as decoded.
         fields: []const hpack.Field,
-        /// The declared length a body is held to — null when none was
-        /// declared, and on an answer that carries no body whatever it
-        /// declares: an interim one, a 204 or 304, or a HEAD's.
-        content_length: ?u64,
         /// The length the final head declared, bound or not: a HEAD's or a
         /// 304's says what a GET would carry (RFC 9110 §8.6), which an
         /// HTTP/1.1 head relays though no body follows. Null on an interim
@@ -586,8 +584,6 @@ pending: bool,
 /// The client's settings that bound what this side may send.
 peer_frame_size_max: u32,
 peer_initial_window_size: u31,
-peer_header_table_size: u32,
-peer_header_list_size_max: ?u32,
 /// Connection flow control, receive side, in three parts that always sum
 /// to the starting window: what the client may still send, what was
 /// consumed and not yet credited back, and what is out with the caller.
@@ -632,8 +628,6 @@ unpaid: Unpaid,
 /// Streams the client reset before their answers ended, less the answers
 /// that ended since — never below zero.
 resets_unpaid: u32,
-/// Streams answered with REFUSED_STREAM because the table was full.
-streams_refused: u32,
 /// The response blocks' encoder, and the table-size change owed at the
 /// start of the next block (RFC 7541 §4.2): the lowest capacity the client
 /// set since the last block, and the last one.
@@ -682,8 +676,6 @@ pub fn init(session: *Session, config: Config, buffers: *const Buffers) void {
         .pending = false,
         .peer_frame_size_max = frame.Header.max_frame_size_min,
         .peer_initial_window_size = window_default,
-        .peer_header_table_size = header_table_size,
-        .peer_header_list_size_max = null,
         .recv_window = window_default,
         .recv_unacked = 0,
         .recv_delivered = 0,
@@ -699,7 +691,6 @@ pub fn init(session: *Session, config: Config, buffers: *const Buffers) void {
         .calm = null,
         .unpaid = .{},
         .resets_unpaid = 0,
-        .streams_refused = 0,
         .encoder = buffers.encoder.encoder(.dynamic),
         .encoder_resize_low = null,
         .encoder_resize_final = header_table_size,
@@ -1501,7 +1492,8 @@ fn handleSettings(session: *Session, header: frame.Header, settings: frame.paylo
                 session.peer_frame_size_max = entry.value;
             },
             .header_table_size => session.retuneEncoder(entry.value),
-            .max_header_list_size => session.peer_header_list_size_max = entry.value,
+            // Advisory (§6.5.2), and nothing sent is weighed against it.
+            .max_header_list_size => {},
             // It bounds the streams *this* side may open: a server that
             // never pushes opens none, and a client opens up to it.
             .max_concurrent_streams => session.peer_concurrent_streams_max = entry.value,
@@ -1542,7 +1534,6 @@ fn retuneEncoder(session: *Session, value: u32) void {
     const capacity = @min(value, header_table_size);
     assert(capacity <= value);
     assert(capacity <= session.encoder.table.capacityMax());
-    session.peer_header_table_size = value;
     session.encoder_resize_low = @min(session.encoder_resize_low orelse capacity, capacity);
     session.encoder_resize_final = capacity;
 }
@@ -1850,7 +1841,6 @@ fn takeResponseHead(session: *Session, slot: *StreamTable.Slot, end_stream: bool
         .stream = stream,
         .status = status,
         .fields = fields,
-        .content_length = binding,
         .declared_length = if (interim) null else content_length,
         .interim = interim,
         .end_stream = end_stream,
@@ -1906,7 +1896,6 @@ fn openStream(session: *Session, block: *const frame.BlockAssembler.Block, count
         }
     }
     const slot = session.streams.acquire(block.stream_identifier) orelse {
-        session.streams_refused += 1;
         return session.refuse(block.stream_identifier, .refused_stream);
     };
     slot.state = if (block.end_stream) .half_closed_remote else .open;

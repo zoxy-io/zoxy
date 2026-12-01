@@ -869,7 +869,8 @@ test "h2 session: past the table, a stream is refused — and its block still de
     putHeaders(&input, 1, blocks.encode(&request_fields), true);
     putHeaders(&input, 3, blocks.encode(&request_fields), true);
     try testing.expectEqual(Session.Step.need_input, fixture.feed(input.items));
-    try testing.expectEqual(@as(u32, 1), fixture.session.streams_refused);
+    // The table holds the first stream alone; the second is the reset.
+    try testing.expectEqual(@as(u32, 1), fixture.session.streams.used);
     var reader = fixture.replies();
     try expectReset(reader.nextSkippingAcks(), 3, .refused_stream);
     // And once the first is answered — both halves over, so it is gone —

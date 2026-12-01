@@ -69,9 +69,11 @@ pub const Route = struct {
     name: ?[]const u8 = null,
 };
 
-/// The cluster for a request's canonical `host` (null when the request
-/// carried no usable Host), canonical `path` and headers, or null when
-/// nothing matches (the caller's 404, §8).
+/// The index in `routes` of the route a request's canonical `host` (null
+/// when the request carried no usable Host), canonical `path` and headers
+/// match, or null when nothing matches (the caller's 404, §8). An index
+/// rather than the route, because it is what names the route's site to
+/// the #435 slots its policies count into.
 ///
 /// `routes` is sorted most-specific-first at config load, so the first
 /// match is the answer: **host, then header, then prefix** (#302). A
@@ -91,31 +93,6 @@ pub const Route = struct {
 /// `virtual_host` is selected by domain and header matching happens on
 /// the routes inside it; it also reads right for the case #302 exists
 /// for, since a canary is a variant of a service, not a different one.
-pub fn route(
-    routes: []const Route,
-    host: ?[]const u8,
-    path: []const u8,
-    headers: []const parser.Header,
-) ?u16 {
-    const matched = match(routes, host, path, headers) orelse return null;
-    return matched.cluster_index;
-}
-
-/// The route `route` names the cluster of, for a caller that needs the
-/// rest of it — the request path, which runs the route's own #417
-/// policies. Same scan, same first-match answer.
-pub fn match(
-    routes: []const Route,
-    host: ?[]const u8,
-    path: []const u8,
-    headers: []const parser.Header,
-) ?*const Route {
-    const index = matchIndex(routes, host, path, headers) orelse return null;
-    return &routes[index];
-}
-
-/// The matching route's index in `routes`: what names its site to the
-/// #435 slots its policies count into.
 pub fn matchIndex(
     routes: []const Route,
     host: ?[]const u8,
@@ -136,6 +113,19 @@ pub fn matchIndex(
         }
     }
     return null;
+}
+
+/// The cluster the route `matchIndex` picks sends to: the answer the
+/// table's tests read, here and in the loader's.
+pub fn route(
+    routes: []const Route,
+    host: ?[]const u8,
+    path: []const u8,
+    headers: []const parser.Header,
+) ?u16 {
+    const index = matchIndex(routes, host, path, headers) orelse return null;
+    assert(index < routes.len);
+    return routes[index].cluster_index;
 }
 
 /// An any-host route (`route_host == null`) matches every request. A

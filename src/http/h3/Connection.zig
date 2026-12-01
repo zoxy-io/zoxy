@@ -61,9 +61,8 @@ pub const Session = h3.Http3Server(Quic, .{
 
 /// A connection ID, as h3 holds one.
 pub const ConnectionId = quic.ConnectionId;
-/// What a QUIC close says, and the HTTP/3 codes beside it.
+/// What a QUIC close says.
 pub const TransportCode = quic.error_code.Transport;
-pub const ApplicationCode = quic.error_code.Application;
 
 comptime {
     assert(own_unidirectional == 3);

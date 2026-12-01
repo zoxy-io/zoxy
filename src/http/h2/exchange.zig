@@ -472,27 +472,21 @@ pub fn Exchange(comptime runtime: Runtime) type {
             server.endSharedStream(stream);
         }
 
-        /// The exchange cannot finish: reset the stream with `code` — if
-        /// the session still holds it — and end the exchange, which gives
-        /// the slot back once whatever it has in flight delivers. Its line
-        /// says it was aborted.
-        pub fn abandon(server: *ServerType, stream: *StreamType, code: h2.frame.ErrorCode) void {
-            assert(code != .no_error);
-            assert(stream.muxed());
-            const conn = stream.conn;
-            const mux = stream.mux;
-            resetClient(stream, code);
-            server.endSharedStream(stream);
-            kick(server, conn, mux);
-        }
-
         /// The exchange failed after it began (an origin that broke off, a
-        /// body that would not frame): INTERNAL_ERROR (RFC 9113 §7), which
-        /// says nothing about whether the request was processed.
+        /// body that would not frame), so it cannot finish: reset the
+        /// stream with INTERNAL_ERROR (RFC 9113 §7), which says nothing
+        /// about whether the request was processed — if the session still
+        /// holds it — and end the exchange, which gives the slot back once
+        /// whatever it has in flight delivers. Its line says it was
+        /// aborted.
         pub fn fail(server: *ServerType, stream: *StreamType) void {
             assert(stream.muxed());
             assert(!stream.ending);
-            abandon(server, stream, .internal_error);
+            const conn = stream.conn;
+            const mux = stream.mux;
+            resetClient(stream);
+            server.endSharedStream(stream);
+            kick(server, conn, mux);
         }
 
         // -- the client half, by protocol (#449) --
@@ -551,20 +545,16 @@ pub fn Exchange(comptime runtime: Runtime) type {
             }
         }
 
-        /// The exchange is abandoned: the stream reset, if the session still
-        /// holds it.
-        fn resetClient(stream: *StreamType, code: h2.frame.ErrorCode) void {
+        /// The exchange failed: the stream reset with INTERNAL_ERROR, if the
+        /// session still holds it — HTTP/3's H3_INTERNAL_ERROR.
+        fn resetClient(stream: *StreamType) void {
             switch (stream.mux) {
                 .none => unreachable,
                 .h2 => {
                     const session = stream.conn.h2.?.session;
-                    if (session.resettable(stream.h2_id)) session.resetStream(stream.h2_id, code);
+                    if (session.resettable(stream.h2_id)) session.resetStream(stream.h2_id, .internal_error);
                 },
-                // HTTP/3 maps the one code the exchange resets with.
-                .h3 => {
-                    assert(code == .internal_error);
-                    H3Half.reset(stream);
-                },
+                .h3 => H3Half.reset(stream),
             }
         }
 

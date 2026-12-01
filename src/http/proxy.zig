@@ -1340,12 +1340,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
             assert(stream.head_len >= 1);
             assert(stream.l7.consult.outcome != .none);
             // The bytes hold the whole head, so whether they fill their
-            // buffer is moot: an HTTP/2 stream's head was written whole
-            // and parsed as one, a socket's re-parses as the dial path's do.
-            if (stream.muxed()) {
-                const data = stream.h2_head.?.data;
-                return parser.parseRequestHead(data[0..stream.head_len], true, storage, null) catch unreachable;
-            }
+            // buffer is moot, on a multiplexed stream or a socket alike.
             const bytes = headBytes(server, stream);
             return parser.parseRequestHead(bytes[0..stream.head_len], false, storage, null) catch unreachable;
         }

@@ -21,9 +21,9 @@ const assert = std.debug.assert;
 /// Header names never forwarded, beyond the Connection-nominated set
 /// (RFC 9110 §7.6.1). Transfer-Encoding and Trailer are deliberately
 /// absent: the body is relayed verbatim in its original framing, so its
-/// framing headers must travel with it. Public so the filter compiler can
-/// forbid an edit from naming a proxy-managed header (§7).
-pub const hop_by_hop_names = [_][]const u8{
+/// framing headers must travel with it. `isReservedEditName` reads it too,
+/// so no edit can name a proxy-managed header (§7).
+const hop_by_hop_names = [_][]const u8{
     "connection",
     "keep-alive",
     "proxy-connection",
@@ -34,30 +34,29 @@ pub const hop_by_hop_names = [_][]const u8{
 /// Header names a Connection header may NOT nominate away. Stripping
 /// Content-Length or Transfer-Encoding would desynchronize the receiver
 /// from the framing this proxy already committed to — a smuggling vector
-/// — and stripping Host would unroute an HTTP/1.1 request. Public for the
-/// same filter-edit guard as `hop_by_hop_names`.
-pub const protected_names = [_][]const u8{
+/// — and stripping Host would unroute an HTTP/1.1 request. Read by the
+/// same edit guard as `hop_by_hop_names`.
+const protected_names = [_][]const u8{
     "host",
     "content-length",
     "transfer-encoding",
 };
 
-/// The one header this proxy writes on the client's behalf (§7). Public
-/// so `config.zig` can bar filter edits from naming it — a filter can
-/// only write a constant, and one fixed address for every client is the
-/// opposite of forwarding one.
-pub const forwarded_for_name = "X-Forwarded-For";
+/// The one header this proxy writes on the client's behalf (§7). The edit
+/// guard bars it too — a filter can only write a constant, and one fixed
+/// address for every client is the opposite of forwarding one.
+const forwarded_for_name = "X-Forwarded-For";
 /// The verified client's leaf fingerprint, lowercase hex (#304).
-pub const client_cert_name = "X-Client-Cert-SHA256";
+const client_cert_name = "X-Client-Cert-SHA256";
 /// SHA-256's 32 octets as hex: the value's one legal width.
 pub const client_cert_hex_bytes: u32 = 2 * std.crypto.hash.sha2.Sha256.digest_length;
 
 /// The second header this proxy writes on the client's behalf, and for a
 /// stricter reason (#240): RFC 9110 §7.6.2 requires each intermediary to
-/// replace the received value with its own decrement. Public for the same
-/// filter-edit guard — a rule writing a constant here would restate a
-/// number this proxy computes per hop.
-pub const max_forwards_name = "Max-Forwards";
+/// replace the received value with its own decrement. Barred by the same
+/// edit guard — a rule writing a constant here would restate a number
+/// this proxy computes per hop.
+const max_forwards_name = "Max-Forwards";
 
 /// The most edits one render applies: a request's filters' and policies'
 /// (#424), or a response's filters', policies' and the #178 stamp.

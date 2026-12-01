@@ -224,26 +224,12 @@ pub fn TestClient(comptime IoType: type) type {
             on_done: *const fn (*anyopaque) void,
             context: *anyopaque,
         ) !void {
-            return client.startNamed(io, server, requests, seed, "localhost", on_done, context);
+            return client.startOffering(io, server, requests, seed, "localhost", QuicClient.offer_default, on_done, context);
         }
 
-        /// `start`, naming `server_name` in the hello (#297): what a
-        /// listener holding several certificates chooses by.
-        pub fn startNamed(
-            client: *Self,
-            io: *IoType,
-            server: IpAddress,
-            requests: []const Request,
-            seed: [64]u8,
-            server_name: []const u8,
-            on_done: *const fn (*anyopaque) void,
-            context: *anyopaque,
-        ) !void {
-            return client.startOffering(io, server, requests, seed, server_name, QuicClient.offer_default, on_done, context);
-        }
-
-        /// `startNamed`, the hello offering `suites` in preference order:
-        /// one suite alone keys the session under it.
+        /// `start`, the hello naming `server_name` (#297) — what a listener
+        /// holding several certificates chooses by — and offering `suites`
+        /// in preference order: one suite alone keys the session under it.
         pub fn startOffering(
             client: *Self,
             io: *IoType,
