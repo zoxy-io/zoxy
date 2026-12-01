@@ -1167,7 +1167,7 @@ pub fn Client(comptime IoType: type) type {
                         if (code == code_no_error and answered) continue;
                         // An adversarial origin can die before the breach is
                         // read, and the proxy then gives the stream up as it
-                        // would any (exchange.zig's `abandon`).
+                        // would any (exchange.zig's `fail`).
                         if (!client.clean and (code == code_internal_error or code == code_cancel)) continue;
                         if (code != owed_code and code != code_refused_stream) return error.ResetUnexpected;
                     },
