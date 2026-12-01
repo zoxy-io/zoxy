@@ -79,11 +79,7 @@ fn resolveName(
 ) Error![]const IpAddress {
     assert(addresses_max >= 1);
     assert(addresses_max <= constants.dns_addresses_max);
-    const types: []const message.RecordType = switch (name.family) {
-        .ipv4 => &.{.a},
-        .ipv6 => &.{.aaaa},
-        .any => &.{ .a, .aaaa },
-    };
+    const types = name.family.recordTypes();
     var found: std.ArrayList(IpAddress) = .empty;
     var reason: Reason = .no_address;
     for (types) |record_type| {

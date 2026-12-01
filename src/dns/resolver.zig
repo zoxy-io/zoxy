@@ -217,12 +217,7 @@ pub fn Resolver(comptime runtime: Runtime) type {
                     .due_ns = 0,
                 };
                 for (dns.names) |*name| {
-                    const types: []const message.RecordType = switch (name.family) {
-                        .ipv4 => &.{.a},
-                        .ipv6 => &.{.aaaa},
-                        .any => &.{ .a, .aaaa },
-                    };
-                    for (types) |record_type| {
+                    for (name.family.recordTypes()) |record_type| {
                         const query = &resolver.queries[query_index];
                         try resolver.initQuery(arena, query, round_index, name, record_type, dns.addresses_max);
                         query_index += 1;
@@ -264,20 +259,13 @@ pub fn Resolver(comptime runtime: Runtime) type {
                 .send_buffer = undefined,
             };
             for (name.addresses) |address| {
-                if (!typeOf(&address, record_type)) continue;
+                if (message.RecordType.of(&address) != record_type) continue;
                 // Held to `addresses_max` per family at resolve.
                 assert(query.addresses_count < addresses_max);
                 query.addresses[query.addresses_count] = address;
                 query.addresses_count += 1;
             }
             dns_endpoints.sortAddresses(query.addresses[0..query.addresses_count]);
-        }
-
-        fn typeOf(address: *const IpAddress, record_type: message.RecordType) bool {
-            return switch (address.*) {
-                .ip4 => record_type == .a,
-                .ip6 => record_type == .aaaa,
-            };
         }
 
         /// Open a socket per nameserver family and schedule each cluster's

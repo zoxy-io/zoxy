@@ -11,6 +11,7 @@
 const std = @import("std");
 
 const constants = @import("../constants.zig");
+const message = @import("message.zig");
 
 const assert = std.debug.assert;
 
@@ -33,6 +34,17 @@ pub const Family = enum {
             .ipv4 => address.* == .ip4,
             .ipv6 => address.* == .ip6,
             .any => true,
+        };
+    }
+
+    /// The record types a name of this family is asked for, A first: the
+    /// startup client and the resolver ask the same questions in the
+    /// same order.
+    pub fn recordTypes(family: Family) []const message.RecordType {
+        return switch (family) {
+            .ipv4 => &.{.a},
+            .ipv6 => &.{.aaaa},
+            .any => &.{ .a, .aaaa },
         };
     }
 };
@@ -122,6 +134,21 @@ test "canonical: the label and name bounds" {
     const fits = label_max ++ "." ++ label_max ++ "." ++ label_max ++ "." ++ label_short;
     try std.testing.expect(fits.len == host_bytes_max);
     try std.testing.expect(canonical(&buffer, fits) != null);
+}
+
+test "Family.recordTypes: a family asks for exactly the records it admits" {
+    const four = try std.Io.net.IpAddress.parseLiteral("10.0.0.1:80");
+    const six = try std.Io.net.IpAddress.parseLiteral("[::1]:80");
+    for (std.enums.values(Family)) |family| {
+        const types = family.recordTypes();
+        try std.testing.expect(types.len >= 1);
+        for (types) |record_type| {
+            const address = if (record_type == .a) &four else &six;
+            try std.testing.expectEqual(record_type, message.RecordType.of(address));
+            try std.testing.expect(family.admits(address));
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), Family.any.recordTypes().len);
 }
 
 test "Family.admits: each family takes its own addresses" {
