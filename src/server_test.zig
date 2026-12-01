@@ -1881,9 +1881,11 @@ test "proxy protocol: a silent peer is reaped on the connect budget" {
 
 test "l4: a socket-path endpoint relays, and is asked no TCP option (#303)" {
     // The L4 dial's half of #303's endpoint: a unix socket has no Nagle,
-    // so the dial must not ask for TCP_NODELAY — `SimIo` asserts it never
-    // does, and production would count the refusal as kernel pressure on
-    // every connection.
+    // so the dial must not ask for TCP_NODELAY — production would count
+    // the kernel's refusal as pressure on every connection. The simulator
+    // does not refuse it, so every option asked for fails here instead,
+    // and the pressure counter counts the asks: the client's socket is
+    // the one.
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
         .sim = .{ .seed = 17, .faults = simulated.short_transfers },
@@ -1891,6 +1893,8 @@ test "l4: a socket-path endpoint relays, and is asked no TCP option (#303)" {
     });
     defer bed.tearDown();
 
+    bed.sim_io.failNextSetOption(.out_of_buffers);
+    bed.sim_io.failNextSetOption(.out_of_buffers);
     bed.startClients(1, true);
     try bed.sim_io.run();
     try bed.expectDrained();
@@ -1898,7 +1902,8 @@ test "l4: a socket-path endpoint relays, and is asked no TCP option (#303)" {
     const client = &bed.scenario.clients[0];
     try std.testing.expectEqual(Client.Outcome.eof, client.outcome);
     try std.testing.expectEqualStrings(echo_token, client.receive_buffer[0..client.received_len]);
-    try std.testing.expectEqual(@as(u64, 0), bed.server.counters.get("kernel_pressure_errors"));
+    try std.testing.expectEqual(@as(u64, 1), bed.server.counters.get("kernel_pressure_set_option"));
+    try std.testing.expectEqual(@as(u64, 1), bed.server.counters.get("kernel_pressure_errors"));
 }
 
 test "proxy protocol send: the origin hears who connected, and only the payload echoes" {
