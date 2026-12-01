@@ -22,13 +22,10 @@ const Config = config_module.Config;
 const Options = zoxy.Options;
 const defaults = zoxy.defaults;
 const constants = zoxy.constants;
-const extension_module = zoxy.extension;
 const filter = zoxy.http.filter;
 const parser = zoxy.http.parser;
-const render = zoxy.http.render;
 const router = zoxy.http.router;
 const shed = zoxy.shed;
-const trust = zoxy.tls.trust;
 const io_module = zoxy.Io;
 const dns_host = zoxy.dns.host;
 const dns_endpoints = zoxy.dns.endpoints;
@@ -8563,7 +8560,13 @@ test "config: a quic binding serves HTTP/3 beside its listener, sizing its pool 
         const binding = parsed.listeners[0].quic.?;
         const expected = try std.Io.net.IpAddress.parseLiteral("127.0.0.1:1");
         try std.testing.expect(binding.bind_address.eql(&expected));
-        try std.testing.expectEqual(constants.alt_svc_max_age_s_default, binding.alt_svc_max_age_s);
+        // The default max-age is what its TCP answers advertise it under.
+        const advertised = parsed.listeners[0].response_filters;
+        try std.testing.expectEqual(@as(usize, 1), advertised.len);
+        try std.testing.expectEqualStrings(
+            std.fmt.comptimePrint("h3=\":1\"; ma={d}", .{constants.alt_svc_max_age_s_default}),
+            advertised[0].edits[0].value,
+        );
         try std.testing.expectEqual(@as(u32, 64), parsed.limits.stream_slots);
         try std.testing.expectEqual(@as(u32, 0), parsed.limits.h2_connections);
         try std.testing.expectEqual(
@@ -8594,7 +8597,9 @@ test "config: a quic binding serves HTTP/3 beside its listener, sizing its pool 
         try std.testing.expectEqual(@as(u32, 16), parsed.limits.quic_connections);
         try std.testing.expect(parsed.limits.h2_connections >= 1);
         try std.testing.expectEqual(@as(u32, 8), parsed.limits.stream_slots);
-        try std.testing.expectEqual(@as(u32, 0), parsed.listeners[0].quic.?.alt_svc_max_age_s);
+        // A zero max-age advertises nothing.
+        try std.testing.expect(parsed.listeners[0].quic != null);
+        try std.testing.expectEqual(@as(usize, 0), parsed.listeners[0].response_filters.len);
     }
     {
         var arena_state: std.heap.ArenaAllocator = undefined;

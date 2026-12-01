@@ -657,12 +657,11 @@ pub const Config = struct {
 
         /// A listener's QUIC binding (#449), resolved: an IP and port,
         /// because QUIC rides UDP datagrams and a socket file carries
-        /// none, and the max-age its TCP responses advertise it under.
+        /// none. The max-age its TCP responses advertise it under is
+        /// compiled into the listener's response filters instead
+        /// (`resolveListenerResponseFilters`), which is where it is read.
         pub const Quic = struct {
             bind_address: std.Io.net.IpAddress,
-            /// The RFC 7838 `Alt-Svc` max-age in seconds, at most
-            /// `constants.alt_svc_max_age_s_max`; 0 advertises nothing.
-            alt_svc_max_age_s: u32,
         };
     };
 
@@ -3217,10 +3216,7 @@ fn resolveQuic(
     }
     assert(tls.* != null);
     assert(stated.alt_svc_max_age_s <= constants.alt_svc_max_age_s_max);
-    return .{
-        .bind_address = bind_address,
-        .alt_svc_max_age_s = stated.alt_svc_max_age_s,
-    };
+    return .{ .bind_address = bind_address };
 }
 
 /// An `l4` listener: which cluster (or which table of them) it relays to,
@@ -5267,7 +5263,6 @@ test "config: a QUIC binding written as options meets the loader's rules (#449)"
     const listeners = try resolveListeners(arena, &[_]Options.Listener{bound}, clusters, head_bytes, &.{});
     const binding = listeners[0].quic.?;
     try std.testing.expect(binding.bind_address.eql(&udp));
-    try std.testing.expectEqual(constants.alt_svc_max_age_s_default, binding.alt_svc_max_age_s);
     // Advertised on every answer (RFC 7838), set over whatever an origin
     // said: the one response rule the binding brings.
     try std.testing.expectEqual(@as(usize, 1), listeners[0].response_filters.len);

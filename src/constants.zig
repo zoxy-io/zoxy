@@ -911,10 +911,6 @@ comptime {
     assert(h3_close_datagram_bytes_max >= 64);
 }
 
-/// Completions drained per loop tick before control returns to the kernel;
-/// bounds both callback batches and `Io.now_ns` staleness (§4).
-pub const loop_completions_per_tick_max: u32 = 256;
-
 /// The largest endpoint index a cluster may produce — the index type's
 /// edge, not a policy ceiling. `Conn.endpoint_none` is `maxInt(u16)` and
 /// must never collide with a real index, so this sits one below it. The
@@ -2074,7 +2070,6 @@ comptime {
     // A pick name is a header-adjacent identifier; keeping it under the
     // host bound is the sanity relation "this is a name, not a payload".
     assert(pick_name_bytes_max <= host_bytes_max);
-    assert(loop_completions_per_tick_max >= 1);
     assert(timeout_ms_max >= 1000);
     // The two defaulted deadlines must themselves be configs the loader
     // would accept: non-zero, and under the shared ceiling.
