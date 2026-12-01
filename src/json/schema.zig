@@ -498,22 +498,6 @@ fn writeEnum(out: *Stringify, comptime Enum: type) Writer.Error!void {
     try out.endArray();
 }
 
-/// The #180 upgrade vocabulary as an `"enum"` array, read off the
-/// `Upgrades` set's own field names — which *are* the JSON tokens, the
-/// same one-source-of-truth `protocol` and `pick` get from their enums.
-/// The set is a struct rather than an enum because membership is what
-/// the config expresses, so this walks fields where `writeEnum` walks
-/// variants; the closedness it publishes is the same, and it is the
-/// point: a token absent from here is one no rule could catch after 101.
-fn writeUpgradeEnum(out: *Stringify) Writer.Error!void {
-    const names = @typeInfo(zoxy.config.Config.Listener.Upgrades).@"struct".field_names;
-    comptime assert(names.len >= 1);
-    try out.objectField("enum");
-    try out.beginArray();
-    inline for (names) |name| try out.write(name);
-    try out.endArray();
-}
-
 /// The filter `method` vocabulary as an `"enum"` array: the registered
 /// request-method tokens, which are exactly the uppercased `parser.Method`
 /// field names minus the `extension` catch-all (which names no token). A

@@ -422,25 +422,19 @@ fn checkCombinators(
 }
 
 fn typeMatches(wanted: std.json.Value, instance: std.json.Value) bool {
-    return switch (wanted) {
-        .string => |name| typeNameMatches(name, instance),
-        // The union form: any one of the listed types will do.
-        .array => |names| {
-            for (names.items) |name| {
-                if (typeNameMatches(name.string, instance)) return true;
-            }
-            return false;
-        },
-        else => true,
-    };
+    // The emitter writes `type` as one name, never as the union form's
+    // list, so a list here is a document from somewhere else.
+    assert(wanted == .string);
+    return typeNameMatches(wanted.string, instance);
 }
 
+/// The five type names the emitter writes. `null` and `number` are legal
+/// in the dialect, and no DTO field has either type.
 fn typeNameMatches(name: []const u8, instance: std.json.Value) bool {
     if (std.mem.eql(u8, name, "object")) return instance == .object;
     if (std.mem.eql(u8, name, "array")) return instance == .array;
     if (std.mem.eql(u8, name, "string")) return instance == .string;
     if (std.mem.eql(u8, name, "boolean")) return instance == .bool;
-    if (std.mem.eql(u8, name, "null")) return instance == .null;
     if (std.mem.eql(u8, name, "integer")) {
         return switch (instance) {
             .integer => true,
@@ -451,11 +445,9 @@ fn typeNameMatches(name: []const u8, instance: std.json.Value) bool {
             else => false,
         };
     }
-    if (std.mem.eql(u8, name, "number")) {
-        return instance == .integer or instance == .float;
-    }
-    // An unrecognised type name is a keyword the census should have
-    // caught; treating it as satisfied here would hide that.
+    // Any other name is one the emitter has never written: a change of
+    // dialect this file has to learn, and treating it as satisfied here
+    // would hide that.
     unreachable;
 }
 
