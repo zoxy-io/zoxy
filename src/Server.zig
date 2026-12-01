@@ -1430,13 +1430,6 @@ pub fn Server(comptime runtime: Runtime) type {
             server.render_scratch_lent = false;
         }
 
-        /// Wire a relay pool's halves onto a slab (§5). `Pool` never
-        /// touches these fields, so one pass at init holds for every
-        /// acquire/release afterwards — the same contract
-        /// `initHeadBuffers` relies on.
-        ///
-        /// Pages become resident as relays use them (§5). The pump reads
-        /// only bytes already written into the buffer.
         /// Whether any listener chooses its route by the ClientHello's name.
         fn routesBySni(config: *const config_module.Config) bool {
             assert(config.listeners.len >= 1);
@@ -1446,6 +1439,13 @@ pub fn Server(comptime runtime: Runtime) type {
             return false;
         }
 
+        /// Wire a relay pool's halves onto a slab (§5). `Pool` never
+        /// touches these fields, so one pass at init holds for every
+        /// acquire/release afterwards — the same contract
+        /// `initHeadBuffers` relies on.
+        ///
+        /// Pages become resident as relays use them (§5). The pump reads
+        /// only bytes already written into the buffer.
         fn wireRelayHalves(
             arena: std.mem.Allocator,
             slots: []relay.RelayBuffer,
@@ -2096,12 +2096,6 @@ pub fn Server(comptime runtime: Runtime) type {
             server.maybeStopAfterDrain();
         }
 
-        /// HTTP/2 connections are told of a drain rather than waited on
-        /// (#275): an idle one has nothing that would make it notice, and
-        /// its client is owed a GOAWAY saying which streams were taken — so
-        /// it can retry the rest elsewhere instead of finding them cut.
-        /// Every connection that multiplexes is told to go away (§8):
-        /// HTTP/2's and HTTP/3's GOAWAY, the streams already taken finished.
         /// Whether every QUIC endpoint has closed, closing each that has not
         /// begun to: only ever asked once no connection is left.
         fn quicEndpointsClosed(server: *Self) bool {
@@ -2115,6 +2109,12 @@ pub fn Server(comptime runtime: Runtime) type {
             return closed;
         }
 
+        /// Every connection that multiplexes is told of a drain rather
+        /// than waited on (§8; #275, #449): an idle one has nothing that
+        /// would make it notice, and its client is owed a GOAWAY — HTTP/2's
+        /// or HTTP/3's — saying which streams were taken, so it can retry
+        /// the rest elsewhere instead of finding them cut. The streams
+        /// already taken finish.
         fn drainMultiplexedConnections(server: *Self) void {
             assert(server.draining);
             for (server.conns.slots) |*conn| {
@@ -2928,8 +2928,6 @@ pub fn Server(comptime runtime: Runtime) type {
             }
         }
 
-        /// The shared conn-slot rung (§8): both protocols shed the same
-        /// way when slots run out, so the rung lives in one place.
         /// Bind every QUIC binding's UDP socket and begin receiving (#449),
         /// once the packet-protection contexts exist: libcrypto's, made once
         /// for the process (`QuicCrypto`) on the heap the engines use.
@@ -3071,6 +3069,8 @@ pub fn Server(comptime runtime: Runtime) type {
             conn.h3 = null;
         }
 
+        /// The shared conn-slot rung (§8): both protocols shed the same
+        /// way when slots run out, so the rung lives in one place.
         fn admitConn(server: *Self, client_socket: IoType.Socket) ?*ConnType {
             assert(!server.draining);
             const conn = server.conns.acquire() orelse {
@@ -6719,16 +6719,15 @@ pub fn Server(comptime runtime: Runtime) type {
             };
         }
 
-        /// The L4 counterpart of `acquireUpstream`: a dial about to go
-        /// out counts against its endpoint. The endpoint is recorded on
-        /// the connection so the release cannot guess, and so a slot
-        /// that never dialed releases nothing.
         /// Charge one endpoint for a connection this proxy is carrying
-        /// that holds no upstream *slot* — an L4 relay, or a #180 tunnel,
-        /// which after `101` is the same thing. The `max_inflight` view
-        /// sums this beside the pool's L7 leases precisely because both
-        /// are work the origin is carrying (§7), so a tunnel keeps being
-        /// counted for its whole life without pinning a shared slot.
+        /// that holds no upstream *slot* — an L4 relay's dial about to go
+        /// out, or a #180 tunnel, which after `101` is the same thing: the
+        /// counterpart of `acquireUpstream`. The `max_inflight` view sums
+        /// this beside the pool's L7 leases precisely because both are work
+        /// the origin is carrying (§7), so a tunnel keeps being counted for
+        /// its whole life without pinning a shared slot. The endpoint is
+        /// recorded on the connection so the release cannot guess, and so a
+        /// slot that never dialed releases nothing.
         pub fn chargeEndpoint(server: *Self, conn: *ConnType, cluster_index: u16, endpoint_index: u16) void {
             assert(conn.protocol == .l4 or conn.stream.phase == .exchanging);
             assert(conn.charged_endpoint == stream_module.LogState.endpoint_none);
