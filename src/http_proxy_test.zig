@@ -722,7 +722,7 @@ const Http1Bed = struct {
         seed: u64,
         /// The simulator's short transfers (`simulated.short_transfers`):
         /// half of all sends and receives cut short, at a uniform length.
-        partial_io: bool = false,
+        short_transfers: bool = false,
         /// Terminate TLS on the one listener (#125). The bed loads the
         /// checked-in fixtures and hands them over before `start`,
         /// standing in for what `zoxy.App` does — this file runs under the Io
@@ -734,7 +734,7 @@ const Http1Bed = struct {
         /// null for the simulator's 4 KiB (§9). The default is narrower
         /// than a head buffer, so no delivery can fill one in a single
         /// read; a scenario that needs the shape production takes raises
-        /// it. Independent of `partial_io`, which cuts short what the
+        /// it. Independent of `short_transfers`, which cuts short what the
         /// buffer was willing to carry.
         socket_buffer_bytes: ?u32 = null,
         origin_response: []const u8 = "",
@@ -1029,7 +1029,7 @@ const Http1Bed = struct {
         errdefer bed.arena_state.deinit();
         const arena = bed.arena_state.allocator();
 
-        var faults: simulated.Faults = if (options.partial_io) simulated.short_transfers else .none;
+        var faults: simulated.Faults = if (options.short_transfers) simulated.short_transfers else .none;
         faults.delay_ns_max = options.delay_ns_max;
         // One number on both sides (§5): the ring the sim registers is
         // the limit the server accounts against — Server.init asserts
@@ -1316,7 +1316,7 @@ test "h2c: a preface is answered in HTTP/2 — SETTINGS, its ACK, and the origin
 
 test "h2c: a preface split across reads is still recognized" {
     var options = h2BedOptions(7);
-    options.partial_io = true;
+    options.short_transfers = true;
     var bed: Http1Bed = undefined;
     try bed.setUp(std.testing.allocator, options);
     defer bed.tearDown();
@@ -1937,13 +1937,13 @@ test "h2: an origin's body comes back as DATA — chunking undone, a close-delim
 }
 
 test "h2: an origin's trailer section comes back as trailing HEADERS, ending the stream" {
-    const Case = struct { response: []const u8, partial_io: bool, body: []const u8, trailers: []const u8 };
+    const Case = struct { response: []const u8, short_transfers: bool, body: []const u8, trailers: []const u8 };
     const cases = [_]Case{
         // Small enough to ride the head: the section is met in the excess.
         .{
             .response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: Grpc-Status\r\n\r\n" ++
                 "3\r\nabc\r\n0\r\nGrpc-Status: 0\r\nGrpc-Message: \tok \r\n\r\n",
-            .partial_io = false,
+            .short_transfers = false,
             .body = "abc",
             .trailers = "grpc-status=0;grpc-message=ok;",
         },
@@ -1952,7 +1952,7 @@ test "h2: an origin's trailer section comes back as trailing HEADERS, ending the
         .{
             .response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" ++
                 "5\r\nhello\r\n0\r\nX-Checksum: 5d41402a\r\nX-Count: 1\r\n\r\n",
-            .partial_io = true,
+            .short_transfers = true,
             .body = "hello",
             .trailers = "x-checksum=5d41402a;x-count=1;",
         },
@@ -1960,14 +1960,14 @@ test "h2: an origin's trailer section comes back as trailing HEADERS, ending the
         // section is still to end.
         .{
             .response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nGrpc-Status: 13\r\n\r\n",
-            .partial_io = false,
+            .short_transfers = false,
             .body = "",
             .trailers = "grpc-status=13;",
         },
         // A section with no field is no HEADERS: DATA ends the stream.
         .{
             .response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n",
-            .partial_io = true,
+            .short_transfers = true,
             .body = "hi",
             .trailers = "",
         },
@@ -1975,11 +1975,11 @@ test "h2: an origin's trailer section comes back as trailing HEADERS, ending the
     for (cases, 0..) |case, index| {
         // Fragmenting is the seed's choice, so a split case runs under
         // enough of them to meet the section cut at every place.
-        const seeds: u64 = if (case.partial_io) 32 else 1;
+        const seeds: u64 = if (case.short_transfers) 32 else 1;
         for (0..seeds) |round| {
             var options = h2BedOptions(40 + index * 64 + round);
             options.origin_response = case.response;
-            options.partial_io = case.partial_io;
+            options.short_transfers = case.short_transfers;
             try expectTrailers(options, case.body, case.trailers);
         }
     }
@@ -2043,9 +2043,9 @@ test "h2 origin: an h2c origin on a socket path carries a request (#303)" {
 }
 
 test "h2 origin: an HTTP/1.1 request reaches an h2c origin as HTTP/2, and its answer comes back chunked" {
-    for ([_]bool{ false, true }) |partial_io| {
-        var options = h2OriginOptions(70 + @as(u64, @intFromBool(partial_io)));
-        options.partial_io = partial_io;
+    for ([_]bool{ false, true }) |short_transfers| {
+        var options = h2OriginOptions(70 + @as(u64, @intFromBool(short_transfers)));
+        options.short_transfers = short_transfers;
         var bed: Http1Bed = undefined;
         try bed.setUp(std.testing.allocator, options);
         defer bed.tearDown();
@@ -2133,10 +2133,10 @@ test "h2 origin: a HEAD's answer keeps the length a GET would carry, and a 304 i
 }
 
 test "h2 origin: a gRPC call from an HTTP/2 client reaches the origin and its trailers come back" {
-    for ([_]bool{ false, true }) |partial_io| {
-        var options = h2BedOptions(74 + @as(u64, @intFromBool(partial_io)));
+    for ([_]bool{ false, true }) |short_transfers| {
+        var options = h2BedOptions(74 + @as(u64, @intFromBool(short_transfers)));
         options.origin_h2 = true;
-        options.partial_io = partial_io;
+        options.short_transfers = short_transfers;
         options.origin_response = "";
         var bed: Http1Bed = undefined;
         try bed.setUp(std.testing.allocator, options);
@@ -2174,10 +2174,10 @@ test "h2 origin: a gRPC call from an HTTP/2 client reaches the origin and its tr
 }
 
 test "h2 origin: a bidirectional call is answered while its request is still arriving, and ends after it" {
-    for ([_]bool{ false, true }) |partial_io| {
-        var options = h2BedOptions(84 + @as(u64, @intFromBool(partial_io)));
+    for ([_]bool{ false, true }) |short_transfers| {
+        var options = h2BedOptions(84 + @as(u64, @intFromBool(short_transfers)));
         options.origin_h2 = true;
-        options.partial_io = partial_io;
+        options.short_transfers = short_transfers;
         var bed: Http1Bed = undefined;
         try bed.setUp(std.testing.allocator, options);
         defer bed.tearDown();
@@ -2245,9 +2245,9 @@ const h2_origin_upload_body: [100_000]u8 = @splat('q');
 const h2_origin_upload = "POST /up HTTP/1.1\r\nHost: a\r\nContent-Length: 100000\r\nConnection: close\r\n\r\n" ++ h2_origin_upload_body;
 
 test "h2 origin: bodies past every window go whole, both ways, a window at a time" {
-    for ([_]bool{ false, true }) |partial_io| {
-        var options = h2OriginOptions(80 + @as(u64, @intFromBool(partial_io)));
-        options.partial_io = partial_io;
+    for ([_]bool{ false, true }) |short_transfers| {
+        var options = h2OriginOptions(80 + @as(u64, @intFromBool(short_transfers)));
+        options.short_transfers = short_transfers;
         // A kilobyte of window per stream: the answer crosses it eight times.
         options.relay_buffer_bytes = constants.relay_buffer_bytes_min;
         var bed: Http1Bed = undefined;
@@ -2306,9 +2306,9 @@ fn httpsOriginOptions(seed: u64) Http1Bed.Options {
 }
 
 test "https origin: a verified origin is reached by its name, and a parked connection serves again unhandshaken" {
-    for ([_]bool{ false, true }) |partial_io| {
-        var options = httpsOriginOptions(400 + @as(u64, @intFromBool(partial_io)));
-        options.partial_io = partial_io;
+    for ([_]bool{ false, true }) |short_transfers| {
+        var options = httpsOriginOptions(400 + @as(u64, @intFromBool(short_transfers)));
+        options.short_transfers = short_transfers;
         var bed: Http1Bed = undefined;
         try bed.setUp(std.testing.allocator, options);
         defer bed.tearDown();
@@ -2341,9 +2341,9 @@ comptime {
 const https_answer = "HTTP/1.1 200 OK\r\nContent-Length: 40000\r\n\r\n" ++ https_answer_body;
 
 test "https origin: bodies past a record go whole both ways, sealed and opened a record at a time" {
-    for ([_]bool{ false, true }) |partial_io| {
-        var options = httpsOriginOptions(402 + @as(u64, @intFromBool(partial_io)));
-        options.partial_io = partial_io;
+    for ([_]bool{ false, true }) |short_transfers| {
+        var options = httpsOriginOptions(402 + @as(u64, @intFromBool(short_transfers)));
+        options.short_transfers = short_transfers;
         options.origin_response = https_answer;
         var bed: Http1Bed = undefined;
         try bed.setUp(std.testing.allocator, options);
@@ -2462,9 +2462,9 @@ test "https origin: a fresh connection with no session free is answered 503, cou
 }
 
 test "h2 origin over TLS: a verified origin is reached by its name, h2 selected, and its trailers come back" {
-    for ([_]bool{ false, true }) |partial_io| {
-        var options = h2TlsOriginOptions(90 + @as(u64, @intFromBool(partial_io)));
-        options.partial_io = partial_io;
+    for ([_]bool{ false, true }) |short_transfers| {
+        var options = h2TlsOriginOptions(90 + @as(u64, @intFromBool(short_transfers)));
+        options.short_transfers = short_transfers;
         var bed: Http1Bed = undefined;
         try bed.setUp(std.testing.allocator, options);
         defer bed.tearDown();
@@ -2487,9 +2487,9 @@ test "h2 origin over TLS: a verified origin is reached by its name, h2 selected,
 }
 
 test "h2 origin over TLS: bodies past every window go whole both ways, records waiting their turn" {
-    for ([_]bool{ false, true }) |partial_io| {
-        var options = h2TlsOriginOptions(94 + @as(u64, @intFromBool(partial_io)));
-        options.partial_io = partial_io;
+    for ([_]bool{ false, true }) |short_transfers| {
+        var options = h2TlsOriginOptions(94 + @as(u64, @intFromBool(short_transfers)));
+        options.short_transfers = short_transfers;
         options.relay_buffer_bytes = constants.relay_buffer_bytes_min;
         var bed: Http1Bed = undefined;
         try bed.setUp(std.testing.allocator, options);
@@ -2549,10 +2549,10 @@ fn grpcCall(wire: *H2Wire, comptime timeout: []const u8) void {
 }
 
 test "grpc deadline: a call's own grpc-timeout runs out at the proxy as DEADLINE_EXCEEDED, not a 504" {
-    for ([_]bool{ false, true }) |partial_io| {
-        var options = h2BedOptions(300 + @as(u64, @intFromBool(partial_io)));
+    for ([_]bool{ false, true }) |short_transfers| {
+        var options = h2BedOptions(300 + @as(u64, @intFromBool(short_transfers)));
         options.origin_h2 = true;
-        options.partial_io = partial_io;
+        options.short_transfers = short_transfers;
         // Passive ejection at its most eager: one witnessed failure would
         // eject the endpoint — and a client's deadline must not be one.
         options.passive_ejection = .{ .fall = 1, .recovery_ms = 60_000 };
@@ -3555,10 +3555,10 @@ fn h2TlsBedOptions(seed: u64) Http1Bed.Options {
 
 /// One client selecting `h2`, a refused request, and a drain to end it: the
 /// frames come back whole through the engine, read or written in whatever
-/// pieces `partial_io` makes of them.
-fn expectH2OverTls(seed: u64, partial_io: bool) !void {
+/// pieces `short_transfers` makes of them.
+fn expectH2OverTls(seed: u64, short_transfers: bool) !void {
     var options = h2TlsBedOptions(seed);
-    options.partial_io = partial_io;
+    options.short_transfers = short_transfers;
     var bed: Http1Bed = undefined;
     try bed.setUp(std.testing.allocator, options);
     defer bed.tearDown();
@@ -4868,7 +4868,7 @@ test "l7: a filter reject survives short transfers across seeds" {
         var bed: Http1Bed = undefined;
         try bed.setUp(std.testing.allocator, .{
             .seed = seed,
-            .partial_io = true,
+            .short_transfers = true,
             .request_filters = &rules,
             .origin_response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
         });
@@ -5172,7 +5172,7 @@ test "l7: a reject closes when the body has not arrived with the head" {
         var bed: Http1Bed = undefined;
         try bed.setUp(std.testing.allocator, .{
             .seed = seed,
-            .partial_io = true,
+            .short_transfers = true,
             .request_filters = &rules,
         });
         defer bed.tearDown();
@@ -5434,7 +5434,7 @@ test "l7: a header edit reaches the origin exactly once under adversarial delive
         var bed: Http1Bed = undefined;
         try bed.setUp(std.testing.allocator, .{
             .seed = seed,
-            .partial_io = true,
+            .short_transfers = true,
             .request_filters = &rules,
             .origin_response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
         });
@@ -5464,7 +5464,7 @@ test "l7: a path rewrite forwards the rewritten path under adversarial delivery"
         var bed: Http1Bed = undefined;
         try bed.setUp(std.testing.allocator, .{
             .seed = seed,
-            .partial_io = true,
+            .short_transfers = true,
             .request_filters = &rules,
             .route_prefix = "/old",
             .origin_response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
@@ -5516,7 +5516,7 @@ test "l7: a POST body is forwarded and a sized response returned, byte-exact und
         var bed: Http1Bed = undefined;
         try bed.setUp(std.testing.allocator, .{
             .seed = seed,
-            .partial_io = true,
+            .short_transfers = true,
             .origin_response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
         });
         defer bed.tearDown();
@@ -6486,7 +6486,7 @@ test "l7: a retry whose deadline rebase is still draining still has a clock (#25
             .refusing_endpoint_first = true,
             .retries = 1,
             .pick = .rr,
-            .partial_io = true,
+            .short_transfers = true,
         });
         defer bed.tearDown();
 
@@ -6514,7 +6514,7 @@ test "l7: a retry whose deadline rebase is still draining still has a clock (#25
             .refusing_endpoint_first = true,
             .retries = 1,
             .pick = .rr,
-            .partial_io = true,
+            .short_transfers = true,
         });
         defer bed.tearDown();
         bed.sim_io.blackHole(&.{ .ip = Http1Bed.originAddress() });
@@ -6578,7 +6578,7 @@ test "l7: rejects survive short transfers across seeds" {
     var seed: u64 = 1;
     while (seed <= 15) : (seed += 1) {
         var bed: Http1Bed = undefined;
-        try bed.setUp(std.testing.allocator, .{ .seed = seed, .partial_io = true });
+        try bed.setUp(std.testing.allocator, .{ .seed = seed, .short_transfers = true });
         defer bed.tearDown();
 
         try bed.exchange("GET / HTTP/1.1\nHost: a\r\n\r\n");
@@ -7085,7 +7085,7 @@ test "l7: a single close-terminated exchange allocates nothing after init" {
             try bed.exchange("POST /p HTTP/1.1\r\nHost: o\r\nConnection: close\r\nContent-Length: 3\r\n\r\nabc");
         }
     };
-    try zeroAllocGate(Scenario, .{ .seed = 9, .partial_io = true, .origin_response = response });
+    try zeroAllocGate(Scenario, .{ .seed = 9, .short_transfers = true, .origin_response = response });
 }
 
 test "l7: the keep-alive reuse turnaround allocates nothing after init" {
@@ -7473,7 +7473,7 @@ test "l7: the stale replay survives short transfers across seeds" {
         var bed: Http1Bed = undefined;
         try bed.setUp(std.testing.allocator, .{
             .seed = seed,
-            .partial_io = true,
+            .short_transfers = true,
             .origin_response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
             .origin_closes = true,
         });
@@ -8156,9 +8156,9 @@ test "health: a grpc probe fails when the origin never answers, its stream reset
 }
 
 test "health: a grpc probe over TLS names its service and the cluster's server" {
-    for ([_]bool{ false, true }) |partial_io| {
-        var options = h2TlsOriginOptions(67 + @as(u64, @intFromBool(partial_io)));
-        options.partial_io = partial_io;
+    for ([_]bool{ false, true }) |short_transfers| {
+        var options = h2TlsOriginOptions(67 + @as(u64, @intFromBool(short_transfers)));
+        options.short_transfers = short_transfers;
         options.check = grpcCheck(Http1Bed.connect_timeout_ms, "zoxy.Echo");
         options.health_interval_ms = 30;
         var bed: Http1Bed = undefined;
@@ -11164,10 +11164,10 @@ fn sumLineField(sink: []const u8, comptime key: []const u8) u64 {
 }
 
 /// Set `bed` up, in place, with one route that is `handler`'s (#434).
-fn setUpHandlerBed(bed: *Http1Bed, handler: *ScriptedHandler, seed: u64, partial_io: bool) !void {
+fn setUpHandlerBed(bed: *Http1Bed, handler: *ScriptedHandler, seed: u64, short_transfers: bool) !void {
     try bed.setUp(std.testing.allocator, .{
         .seed = seed,
-        .partial_io = partial_io,
+        .short_transfers = short_transfers,
         .access_log = true,
         .route_handler = handler,
         .origin_response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
