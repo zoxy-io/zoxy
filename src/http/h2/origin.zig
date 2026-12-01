@@ -125,18 +125,7 @@ fn requestCarries(parsed: *const parser.RequestHead, header: *const parser.Heade
     if (header.tag.hopByHop()) return false;
     if (header.tag == .transfer_encoding) return false;
     if (std.ascii.eqlIgnoreCase(header.name, "trailer")) return false;
-    if (!parsed.connection_nominates_header) return true;
-    if (header.tag.protected()) return true;
-    return !nominated(parsed.headers, header.name);
-}
-
-fn nominated(headers: []const parser.Header, name: []const u8) bool {
-    assert(name.len >= 1);
-    for (headers) |*header| {
-        if (header.tag != .connection) continue;
-        if (parser.tokenListHas(header.value, name)) return true;
-    }
-    return false;
+    return !parser.nominatedAway(parsed.headers, parsed.connection_nominates_header, header);
 }
 
 const Writer = struct {

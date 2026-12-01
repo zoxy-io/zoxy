@@ -179,25 +179,13 @@ fn carried(parsed: *const parser.ResponseHead, header: *const parser.Header) boo
     if (header.tag == .transfer_encoding) return false;
     if (header.tag == .content_length) return lengthAllowed(parsed.status);
     if (std.ascii.eqlIgnoreCase(header.name, "trailer")) return false;
-    if (!parsed.connection_nominates_header) return true;
-    if (header.tag.protected()) return true;
-    return !nominated(parsed.headers, header.name);
+    return !parser.nominatedAway(parsed.headers, parsed.connection_nominates_header, header);
 }
 
 /// RFC 9110 §8.6: never on a 1xx or a 204.
 fn lengthAllowed(status: u16) bool {
     if (status < 200) return false;
     return status != 204;
-}
-
-/// Whether a `Connection` line in `headers` names `name` (RFC 9110 §7.6.1).
-fn nominated(headers: []const parser.Header, name: []const u8) bool {
-    assert(name.len >= 1);
-    for (headers) |*header| {
-        if (header.tag != .connection) continue;
-        if (parser.tokenListHas(header.value, name)) return true;
-    }
-    return false;
 }
 
 // ---------------------------------------------------------------------------

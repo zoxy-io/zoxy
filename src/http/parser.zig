@@ -1110,6 +1110,26 @@ pub fn tokenListHas(value: []const u8, token: []const u8) bool {
     return false;
 }
 
+/// Whether a `Connection` field among `headers` strips `header` (RFC 9110
+/// §7.6.1): one names it, and it is not a field a nomination may not take
+/// away (`HeaderName.protected` — a nominated `content-length` is still
+/// framing). `nominates` is the head's `connection_nominates_header`,
+/// which settles most heads without a walk. The field-section mappings
+/// ask this per field (`h2/origin.zig`, and `h2/response.zig`, whose
+/// answers HTTP/3 sends too); the renderer holds a head to the same rule
+/// over Connection values it collects once (`render.isHopByHop`).
+pub fn nominatedAway(headers: []const Header, nominates: bool, header: *const Header) bool {
+    assert(headers.len <= constants.headers_max);
+    assert(header.name.len >= 1);
+    if (!nominates) return false;
+    if (header.tag.protected()) return false;
+    for (headers) |*candidate| {
+        if (candidate.tag != .connection) continue;
+        if (tokenListHas(candidate.value, header.name)) return true;
+    }
+    return false;
+}
+
 /// What one validation pass over the raw headers found. The pass also
 /// copies every header into the caller's storage — the copy rides the
 /// walk the analysis needs anyway, so consumers never see hparse's types.
