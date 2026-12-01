@@ -405,7 +405,7 @@ test "admin: a drain racing an in-flight scrape tears down cleanly" {
         // Blackhole the origin so the holder's dial hangs, pinning a conn
         // slot until the connect deadline — that keeps the loop alive while
         // the raced admin scrape tears down and the scrape client observes it.
-        harness.sim_io.loop.backend.blackHole(&.{ .ip = originAddress() });
+        harness.sim_io.blackHole(&.{ .ip = originAddress() });
         harness.holder.start(&harness.sim_io);
         harness.scrape.mode = .drain_mid_scrape;
         harness.scrape.start();
