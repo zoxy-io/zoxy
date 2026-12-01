@@ -313,7 +313,7 @@ Top to bottom:
 | `forwarded` | tells the origins the client's address in `X-Forwarded-For` | [X-Forwarded-For](#x-forwarded-for) |
 | `check` | probes `/healthz` on every endpoint, and takes one that fails out of rotation | [Health checks](#health-checks) |
 | `retries` | tries the other endpoint when one refuses the connection | [Retrying a refused dial](#retrying-a-refused-dial) |
-| `limits.h2_streams` | caps the HTTP/2 requests in flight; required wherever a listener offers HTTP/2 | [Limits](#limits) |
+| `limits.h2_streams` | caps the HTTP/2 requests in flight; required wherever a listener offers HTTP/2 or HTTP/3 | [Limits](#limits) |
 | `access_log` | prints one JSON line per request | [Access log](#access-log) |
 | `admin` | serves Prometheus metrics at `127.0.0.1:9100/metrics` | [Metrics](#metrics) |
 
@@ -706,13 +706,14 @@ else does. `true` is its only value.
 > ]
 > ```
 
-The address matched is the one zoxy believes: the TCP peer, or the
-[PROXY-protocol-announced client](#receiving-proxy-protocol) on a listener
-that requires the header. It is never taken from an `X-Forwarded-For`
-chain, which any client can write. Prefixes run to `/32` for IPv4 and `/64`
-for IPv6 (the same rule sticky hashing uses). The `/len` is mandatory, and
-host bits past the prefix are rejected: `10.0.0.1/8` is a typo for one of
-two different ranges, and zoxy will not guess which.
+The address matched is the connection's peer, as zoxy observes it: an
+`http` listener takes no [PROXY header](#receiving-proxy-protocol), so
+there is no announced address to prefer. It is never taken from an
+`X-Forwarded-For` chain, which any client can write. Prefixes run to `/32`
+for IPv4 and `/64` for IPv6 (the same rule sticky hashing uses). The
+`/len` is mandatory, and host bits past the prefix are rejected:
+`10.0.0.1/8` is a typo for one of two different ranges, and zoxy will not
+guess which.
 
 #### Redirects
 
@@ -877,8 +878,8 @@ towards the log's `bytes_in`.
 
 `zoxy_l4_proxy_header_accepted` and `zoxy_l4_proxy_header_invalid` count
 the verdicts. A rising `invalid` means something other than the configured
-proxy is reaching the listener. `http` listeners reject the block; the L7
-receive phase does not exist yet.
+proxy is reaching the listener. `http` listeners reject the block: zoxy
+reads a PROXY header only on `l4` listeners.
 
 #### X-Forwarded-For
 
@@ -1273,7 +1274,7 @@ instead of parked.
   handshakes. Compare it with the requests served to see how much reuse
   saves.
 
-Not yet carried over TLS to the origin:
+Not carried over TLS to the origin:
 - an `http` health check (use `tcp`);
 - an upgrade such as WebSocket;
 - an `l4` listener routing to the cluster;
@@ -1324,7 +1325,9 @@ each holding a session of about 100 KiB. It defaults to 1024, at most
 - a listener offering only `h2` sheds the connection at accept, before its
   handshake, and counts it in `zoxy_shed_h2_sessions`.
 
-Both keys are refused unless a listener speaks HTTP/2.
+`h2_connections` is refused unless a listener speaks HTTP/2, and
+`h2_streams` unless one speaks HTTP/2 or [HTTP/3](#http3), whose requests
+draw on the same pool.
 
 A request body reaches its upstream through the stream's relay buffer
 (`limits.relay_buffer_bytes`). A DATA frame that does not fit is held until
@@ -1523,7 +1526,8 @@ The tunnel pool is separate from the buffers ordinary traffic uses. Every
 other pool is sized for concurrent activity (an idle keep-alive connection
 holds no head buffer), but a tunnel pins its relay buffer for its whole
 life. A separate pool means tunnels cannot starve HTTP. Each tunnel costs
-8200 bytes, and the startup banner prints the cost.
+32808 bytes at the default `relay_buffer_bytes`, and the startup banner
+prints the cost.
 
 When the pool is full, the upgrade is refused with `503` before the
 handshake reaches the origin, so a refusal costs no backend connection.
@@ -2174,13 +2178,13 @@ demand against `RLIMIT_NOFILE`. Then it exits without binding a port:
 $ zoxy --check config.json
 zoxy 2.1.0
 budgets (DESIGN.md §5/§8; closed-form except where marked):
-  memory  total 47937 KiB = conn slots 1386 x 608 B + stream slots 1386 x 1904 B
+  memory  total 48004 KiB = conn slots 1386 x 624 B + stream slots 1386 x 1936 B
           + relay buffers 1386 x 32808 B
           + upstream slots 1311 x 56 B + head buffers 0 x 8192 B (+ ring 0 B)
           + upstream head buffers 0 x 8216 B + head scratch 8192 B
           + access log 0 KiB (+ logged headers 0 B)
           + endpoint tables 81 B (1 cluster(s) x 1 wide)
-          + labeled metrics 43102 B (tables, labels and render buffers)
+          + labeled metrics 44884 B (tables, labels and render buffers)
           + policy answers 0 B (a build's own pages, four variants each)
           + policy edits 0 B (a build's request edits, every stream slot)
           + consult slots 0 B (a build's consult requests and replies)
@@ -2373,8 +2377,10 @@ further down.
 ```
 
 The defaults are small: 1386 connection slots, 1386 relay buffer pairs and
-1311 upstream slots, roughly 34 MiB of pools, sized to start under a stock
-4096 `RLIMIT_NOFILE`. The ceiling is 14321 of each. Larger pools demand
+1311 upstream slots, roughly 47 MiB of pools behind an `l4` listener (the
+[`--check` sample](#checking-a-config-without-running-it); an `http`
+listener adds its head buffers), sized to start under a stock 4096
+`RLIMIT_NOFILE`. The ceiling is 14321 of each. Larger pools demand
 more file descriptors, which zoxy asserts against `RLIMIT_NOFILE` at
 startup instead of discovering as `EMFILE` later.
 
@@ -2409,8 +2415,8 @@ than that.
 [tunnelled upgrades](#websocket). It is zero unless a
 listener has an `upgrades` allowlist, in which case it is **required**,
 since no default can be derived for it. Each tunnel holds one relay-buffer
-pair (8200 bytes) for its whole life, which is why tunnels are reserved
-apart from `relay_buffers`.
+pair (32808 bytes at the default `relay_buffer_bytes`) for its whole life,
+which is why tunnels are reserved apart from `relay_buffers`.
 
 `h2_connections` and `h2_streams` size [HTTP/2](#http2) and are zero
 unless a listener speaks it, in which case `h2_streams` is **required**.
@@ -2449,11 +2455,13 @@ defined answer instead of an unbounded queue.
 - **A tunnel is refused before it costs anything.** No tunnel slot: the
   upgrade is answered `503` before the handshake is forwarded, so a refusal
   never spends an origin connection.
-- **Watermarks before limits.** Each pool raises a pressure flag at 3/4
-  occupancy and lowers it only once it has drained back to 1/2; the gap
-  stops the flag flapping around a single threshold. While the flag is
-  raised, idle timeouts are cut to a quarter, so quiet connections return
-  their resources before the pool runs out.
+- **Watermarks before limits.** The connection, relay-buffer, upstream and
+  head-buffer pools each raise a pressure flag at 3/4 occupancy and lower
+  it only once drained back to 1/2; the gap stops the flag flapping around
+  a single threshold. While the connection or relay-buffer flag is raised,
+  idle timeouts are cut to a quarter, so quiet connections return their
+  resources before the pool runs out; upstream pressure does the same for
+  origin connections parked for reuse.
 - **Accept never pauses.** The kernel backlog stays drained even while
   shedding, so clients get an immediate signal instead of a timeout.
 - **`SIGTERM` drains.** Listeners close, keep-alive is no longer honoured,
@@ -2573,10 +2581,10 @@ timeouts included) and one per L4 connection.
 
 `outcome` tells you what `status` cannot: an origin answering `503` and
 zoxy shedding a request with `503` share a status code but are opposite
-events. Its values are `ok`, `rejected`, `shed`, `timed_out`,
-`upstream_failed`, `aborted` and `closed`. `closed` is for L4 connections
-and [tunnels](#websocket), which end as a relay ends,
-not as an exchange does.
+events. Its values are `ok`, `rejected`, `redirected`, `responded`,
+`shed`, `timed_out`, `upstream_failed`, `aborted` and `closed`. `closed`
+is for L4 connections and [tunnels](#websocket), which end as a relay
+ends, not as an exchange does.
 
 A connection whose client presented a verified certificate
 ([mutual TLS](#mutual-tls)) adds
