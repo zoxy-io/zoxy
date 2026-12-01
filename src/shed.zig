@@ -543,7 +543,8 @@ pub const StaticTable = struct {
 pub fn staticStatusIndex(status: u16) ?u8 {
     assert(static_statuses.len <= std.math.maxInt(u8));
     for (static_statuses, 0..) |candidate, index| {
-        assert(candidate >= 400);
+        assert(candidate >= 400); // The set is error statuses only.
+        assert(candidate <= 599);
         if (status == candidate) return @intCast(index);
     }
     return null;
@@ -640,12 +641,7 @@ pub const StaticPage = struct {
 /// the closed set above, the loader's half of the contract
 /// `reasonPhrase` enforces at comptime for the built-in statics.
 pub fn isStaticStatus(status: u16) bool {
-    for (static_statuses) |candidate| {
-        assert(candidate >= 400); // The set is error statuses only.
-        assert(candidate <= 599);
-        if (status == candidate) return true;
-    }
-    return false;
+    return staticStatusIndex(status) != null;
 }
 
 /// Whether a configured page may carry this status (#159) —
