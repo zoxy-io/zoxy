@@ -996,9 +996,7 @@ fn routesOf(
 /// A route's header predicate (#302) as JSON spells it: exactly one of
 /// `present: true` or `equals`.
 fn routeHeaderOf(header_json: *const RouteHeaderJson) ParseError!Options.Listener.RouteHeader {
-    const set: u8 = @as(u8, @intFromBool(header_json.present != null)) +
-        @intFromBool(header_json.equals != null);
-    assert(set <= 2); // The route header has two kind fields.
+    const set = oneOfCount(RouteHeaderJson, header_json);
     if (set != 1) {
         return error.RouteHeaderMatchKind;
     }
@@ -1063,10 +1061,7 @@ fn headerMatchesOf(
     for (headers_json, matches) |header_json, *match| {
         // Exactly one predicate kind per header match; which one is
         // `headerPredicateOf`'s.
-        const set: u8 = @as(u8, @intFromBool(header_json.present != null)) +
-            @intFromBool(header_json.equals != null) +
-            @intFromBool(header_json.contains != null);
-        assert(set <= 3); // The header match has three kind fields.
+        const set = oneOfCount(HeaderMatchJson, &header_json);
         if (set != 1) {
             return error.FilterHeaderMatchKind;
         }
@@ -1377,10 +1372,7 @@ fn timeoutsOf(timeouts_json: *const TimeoutsJson) Options.Timeouts {
 /// request's eight, and the same verdict — a rule naming none or two
 /// has no single action to apply.
 fn requireOneResponseActionKind(action_json: *const ResponseActionJson) ParseError!void {
-    const set: u8 = @as(u8, @intFromBool(action_json.header_set != null)) +
-        @intFromBool(action_json.header_add != null) +
-        @intFromBool(action_json.header_remove != null);
-    assert(set <= 3); // The response action object has three kind fields.
+    const set = oneOfCount(ResponseActionJson, action_json);
     if (set != 1) {
         return error.FilterActionKind;
     }
@@ -1388,22 +1380,32 @@ fn requireOneResponseActionKind(action_json: *const ResponseActionJson) ParseErr
 }
 
 /// Exactly one action field may carry the kind — the "exactly one of"
-/// fork both action translators share, so an eighth kind cannot be
-/// counted in one table and forgotten in the other.
+/// fork both action translators share, so a new kind cannot be counted
+/// in one table and forgotten in the other.
 fn requireOneActionKind(action_json: *const ActionJson) ParseError!void {
-    const set: u8 = @as(u8, @intFromBool(action_json.reject != null)) +
-        @intFromBool(action_json.redirect != null) +
-        @intFromBool(action_json.respond != null) +
-        @intFromBool(action_json.allow != null) +
-        @intFromBool(action_json.header_set != null) +
-        @intFromBool(action_json.header_add != null) +
-        @intFromBool(action_json.header_remove != null) +
-        @intFromBool(action_json.rewrite_prefix != null);
-    assert(set <= 8); // The action object has eight kind fields.
+    const set = oneOfCount(ActionJson, action_json);
     if (set != 1) {
         return error.FilterActionKind;
     }
     assert(set == 1);
+}
+
+/// How many of `T.schema_one_of`'s fields `value` sets: the loader's half
+/// of the "exactly one of" fork the schema emits as `oneOf` (#305). Read
+/// off the same list, so the loader and the schema cannot count different
+/// fields, and a kind added to the list is counted here without an edit.
+fn oneOfCount(comptime T: type, value: *const T) u8 {
+    const names = T.schema_one_of;
+    // `assertOneOfMatches` holds the list to real, defaulted fields; a
+    // fork needs two arms, and the count has to fit its `u8`.
+    comptime assert(names.len >= 2);
+    comptime assert(names.len <= std.math.maxInt(u8));
+    var set: u8 = 0;
+    inline for (names) |name| {
+        set += @intFromBool(@field(value.*, name) != null);
+    }
+    assert(set <= names.len);
+    return set;
 }
 
 /// One certificate and key, read through the file seam (#417) — an empty
