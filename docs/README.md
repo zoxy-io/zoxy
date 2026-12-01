@@ -1090,7 +1090,18 @@ refuses the handshake itself.
 
 Session resumption is on and has no settings. Every completed handshake
 gives the client two session tickets, and a client that presents one later
-resumes without a signature. Tickets are stateless, each sealed under a key
+resumes without a signature. HTTP/3 clients get the same: once a QUIC
+handshake is confirmed, the two tickets travel on QUIC's own CRYPTO stream,
+sealed under the same keys. No ticket allows 0-RTT early data, over QUIC or
+TCP. `zoxy_tls_tickets_issued` and `zoxy_tls_resumed` count TCP's tickets
+and resumptions, `zoxy_h3_tickets_issued` and `zoxy_h3_resumed` QUIC's.
+
+A listener with [mutual TLS](#mutual-tls) issues no tickets and accepts
+none. A resumed handshake asks for no certificate, so a resumed session
+would reach the origin with no client identity: on a `required` listener,
+exactly the unauthenticated session it exists to refuse.
+
+Tickets are stateless, each sealed under a key
 zoxy keeps in memory, so resumption costs no per-session memory and the
 banner's budget does not change. A restart invalidates every outstanding
 ticket, because the sealing keys are never written anywhere; each returning
