@@ -2018,20 +2018,25 @@ fn h2OriginOptions(seed: u64) Http1Bed.Options {
 test "h2 origin: an h2c origin on a socket path carries a request (#303)" {
     // The pool's own dial, the one `upstream` path a socket-path endpoint
     // reaches without the exchange's: a unix socket has no Nagle, so the
-    // dial must not ask for TCP_NODELAY — `SimIo` asserts it never does,
-    // and production would count the refusal as kernel pressure.
+    // dial must not ask for TCP_NODELAY — production would count the
+    // kernel's refusal as pressure. The simulator does not refuse it, so
+    // every option asked for fails here instead, and the pressure counter
+    // counts the asks: the client's socket is the one.
     var options = h2OriginOptions(74);
     options.unix_origin = true;
     var bed: Http1Bed = undefined;
     try bed.setUp(std.testing.allocator, options);
     defer bed.tearDown();
     bed.h2_origin.body = "hello";
+    bed.sim_io.failNextSetOption(.out_of_buffers);
+    bed.sim_io.failNextSetOption(.out_of_buffers);
 
     try bed.exchange("GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
 
     try std.testing.expect(std.mem.startsWith(u8, bed.client.response(), "HTTP/1.1 200 OK\r\n"));
     try std.testing.expectEqual(@as(u32, 1), bed.h2_origin.accepted_count);
-    try std.testing.expectEqual(@as(u64, 0), bed.server.counters.get("kernel_pressure_errors"));
+    try std.testing.expectEqual(@as(u64, 1), bed.server.counters.get("kernel_pressure_set_option"));
+    try std.testing.expectEqual(@as(u64, 1), bed.server.counters.get("kernel_pressure_errors"));
     try bed.expectDrained();
 }
 
