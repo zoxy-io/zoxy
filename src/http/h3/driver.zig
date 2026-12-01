@@ -104,7 +104,7 @@ pub fn Driver(comptime runtime: Runtime) type {
                 return server.beginTeardown(conn);
             }
             slot.driving = true;
-            expireExchanges(server, conn, now);
+            Shared.expireDue(server, conn, now);
             slot.driving = false;
             pass(server, conn);
             if (conn.state != .h3) return;
@@ -121,23 +121,6 @@ pub fn Driver(comptime runtime: Runtime) type {
         fn unheardDeadline(server: *const ServerType, conn: *const ConnType) u64 {
             assert(conn.birth_ns != 0);
             return conn.birth_ns + @as(u64, server.idleTimeoutMs()) * std.time.ns_per_ms;
-        }
-
-        /// Each exchange past its deadline gets §8's verdict. Taken before
-        /// each is offered it: an expiry can end its own exchange.
-        fn expireExchanges(server: *ServerType, conn: *ConnType, now: u64) void {
-            const streams_max = conn.multiplexedMax();
-            var cursor = conn.h2_streams;
-            var visited: u32 = 0;
-            while (cursor) |stream| {
-                assert(visited < streams_max);
-                visited += 1;
-                cursor = stream.h2_next;
-                if (stream.ending or stream.deadline_ns == 0) continue;
-                if (now < stream.deadline_ns) continue;
-                server.counters.increment("deadline_expired");
-                ServerType.Proxy.expireExchange(server, stream);
-            }
         }
 
         /// The server is draining (§8), or the request cap was reached: a

@@ -918,6 +918,27 @@ pub fn Exchange(comptime runtime: Runtime) type {
             answer(server, stream);
         }
 
+        /// Each of `conn`'s exchanges past its deadline gets §8's verdict:
+        /// what both drivers' `expire` does once the connection's timer is
+        /// due, HTTP/2's and HTTP/3's alike. The next exchange is read
+        /// before the current one is offered its verdict: an expiry can end
+        /// its own exchange and give the slot back — its own, and no other.
+        pub fn expireDue(server: *ServerType, conn: *ConnType, now: u64) void {
+            const streams_max = conn.multiplexedMax();
+            assert(streams_max >= 1);
+            var cursor = conn.h2_streams;
+            var visited: u32 = 0;
+            while (cursor) |stream| {
+                assert(visited < streams_max);
+                visited += 1;
+                cursor = stream.h2_next;
+                if (stream.ending or stream.deadline_ns == 0) continue;
+                if (now < stream.deadline_ns) continue;
+                server.counters.increment("deadline_expired");
+                Proxy.expireExchange(server, stream);
+            }
+        }
+
         /// The exchange on stream `id`, if this connection is running one.
         /// A scan of at most the advertised concurrency, once per event.
         pub fn find(conn: *ConnType, id: u31) ?*StreamType {
