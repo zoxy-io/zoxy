@@ -185,8 +185,9 @@ const DropMode = enum { wind_down, teardown };
 
 /// What the teardown latch waits for. `beginTeardown` arms exactly these
 /// two — a pending dial's `connect_cancel` and a live deadline's
-/// `timer_cancel` — and it arms them *after* a wind-down drop has already
-/// landed, which is what puts them out of that hook's reach.
+/// `timer_cancel` — and neither is ever pending where the wind-down hook
+/// looks: a cancel's callback is a post, which no backend holds, so only a
+/// latch armed before its submit can take one.
 const teardown_strand_kinds = [_]SimIo.OpKind{ .timer_cancel, .connect_cancel };
 
 comptime {
@@ -4438,27 +4439,28 @@ fn clientEnded(harness: *Harness) void {
 /// io_uring and blind to what a readiness backend did in #203.
 ///
 /// At the wind-down because that is where the ops worth stranding are
-/// armed. Measured over a 4096-seed sweep, the share of wind-downs
-/// holding at least one op of a kind: timer 98%, accept 98%, recv 53%,
-/// connect 24%, log_write 24%, timer_cancel 15%, recv_group 10%, send
-/// 1.2%, connect_cancel 1.0% — and `close` on none of them.
+/// armed. Measured over seeds 1..4096 on zev's simulator (2.1), the share
+/// of wind-downs holding at least one op of a kind: timer 99.7%, accept
+/// 97%, recv 54%, log_write 30%, recv_from 25%, connect 11%, recv_group
+/// 6%, send 5%, send_to 0.1%. A cancel or a close is never among them:
+/// its callback is a post, which no backend holds.
 ///
 /// The kind is picked here, out of what is armed, rather than drawn with
 /// the rest of the topology, and the spread above is why. A kind named
-/// before the run spends its seed whether or not the wind-down holds one:
-/// 230 of the 368 runs that drew a kind found none of it armed and
-/// stranded nothing, and the kinds armed under a fifth of the time were
-/// out of reach in practice — a blind draw finds `send` armed about once
-/// in five sweeps. Picking from the armed set makes every drawn run
-/// strand: 316 strands against 124, and 112 runs reaching the §8 give-up
-/// against 52. What it costs is a seed's strand being settled before the
-/// run starts, which nothing needed — `verify` reads what was stranded,
-/// never what was going to be.
+/// before the run spends its seed whether or not the wind-down holds one,
+/// and the kinds armed a few times in a hundred are out of reach in
+/// practice. On the retired SimIo, where the pick was chosen, 230 of the
+/// 368 runs that drew a kind found none of it armed and stranded nothing;
+/// picking from the armed set made every drawn run strand, 316 strands
+/// against 124. On zev's simulator all 173 runs that reach this hook
+/// strand, and 150 of them reach the §8 give-up. What it costs is a seed's
+/// strand being settled before the run starts, which nothing needed —
+/// `verify` reads what was stranded, never what was going to be.
 ///
 /// Uniform over *kinds* rather than over pending *ops*, deliberately:
-/// accept and timer are four fifths of everything pending, so picking a
-/// random op would spend nearly every strand on those two and reach
-/// recv_group about once in a sweep.
+/// accept and timer were four fifths of everything pending on the retired
+/// SimIo, and are held at nearly every wind-down on zev's simulator, so
+/// picking a random op would spend nearly every strand on those two.
 fn maybeStrandOps(harness: *Harness) void {
     if (harness.drop_mode != .wind_down) return;
     if (harness.drop_kind != null) return;
@@ -4485,33 +4487,37 @@ fn maybeStrandOps(harness: *Harness) void {
 /// This is the half a wind-down drop cannot reach, and the issue's own
 /// argument for it was wrong the first time round, so it is worth being
 /// exact. It is *not* that a slot which can never be released is
-/// otherwise unreachable — stranding any conn-armed op leaves one, 76
-/// runs a sweep do it. It is that `beginTeardown` arms `connect_cancel`
-/// and `deadline_cancel` *after* a wind-down drop has landed, so those
-/// two are the only ops in a connection's armed set no drop placed at the
-/// wind-down can be holding. #203 was a cancel submitted and never
-/// delivered; this hook models it where it happened.
+/// otherwise unreachable — stranding any conn-armed op leaves one. It is
+/// that a cancel is never pending where the wind-down drop looks:
+/// `beginTeardown` submits a dial's `connect_cancel` and the deadline's
+/// `timer_cancel` (the conn's `deadline_cancel`) once that drop has
+/// landed, and a cancel's callback is a post no backend holds. #203 was a
+/// cancel submitted and never delivered; this hook models it where it
+/// happened.
 ///
 /// It waits rather than takes, which is the difference from
 /// `drawStrandKind`: an op armed later is in no table to be read now, so
-/// this hook cannot know whether it will find anything. Measured over a
-/// 4096-seed sweep, 246 of the 784 runs that draw it find a cancel to
-/// take; the other 538 are held to the ordinary invariants, having taken
-/// nothing. That is the price of reaching an op that does not exist yet,
-/// and the mode is drawn twice as often as `.wind_down` to pay it.
+/// this hook cannot know whether it will find anything. Measured over
+/// seeds 1..4096 on zev's simulator, 114 of the 374 runs that arm it find
+/// a cancel to take; the other 260 are held to the ordinary invariants,
+/// having taken nothing. That is the price of reaching an op that does
+/// not exist yet, and the mode is drawn twice as often as `.wind_down` to
+/// pay it.
 ///
-/// What it buys is the sharpest signal in this issue: **all 246 reach the
-/// §8 give-up**, against 112 of the 316 wind-down strands, and 168 of
+/// What it buys is the sharpest signal in this issue: **all 114 reach the
+/// §8 give-up**, against 150 of the 173 wind-down strands, and 98 of
 /// them leave the *connection* plane stuck. A cancel armed during
 /// teardown and never delivered leaves that connection's armed set
 /// non-empty forever, and `continueTeardown` returns early for as long as
 /// that is true — a connection stuck in teardown with its slot held,
-/// which is #203 exactly. The other 78 are the prober's, which cancels a
-/// dial of its own when the drain stops it.
+/// which is #203 exactly. The other 16 are the HTTP/2 origin pool's (12)
+/// and the prober's (4), which cancels a dial of its own when the drain
+/// stops it.
 ///
 /// **Where it is armed decides what it catches**, which took two
 /// measurements to get right and is the sort of thing that rots quietly.
-/// Per run that drew the mode, and per strand it took:
+/// Per run that drew the mode, and per strand it took, on the retired
+/// SimIo:
 ///
 ///   - Armed *before* the doubles' `cancelIfStuck` burst: 82% strand, but
 ///     a fifth of those took a client double's cancel — the server's
@@ -4523,11 +4529,13 @@ fn maybeStrandOps(harness: *Harness) void {
 ///   - Armed after `beginDrain` returns: 31% strand, and 68% of those land
 ///     on conns.
 ///
-/// The last is what ships. It strands on fewer runs because the cancels
-/// submitted from inside the drain are gone by then, and that is the
-/// point: what is left is the teardown of a connection that was still
-/// working when the drain started. Armed at both drain entries, since a
-/// seed that drains mid-scenario tears its connections down there.
+/// The last is what ships; on zev's simulator it strands on 30% of the
+/// runs that arm it, and 86% of those land on conns. It strands on fewer
+/// runs because the cancels submitted from inside the drain are gone by
+/// then, and that is the point: what is left is the teardown of a
+/// connection that was still working when the drain started. Armed at
+/// both drain entries, since a seed that drains mid-scenario tears its
+/// connections down there.
 fn armTeardownStrand(harness: *Harness) void {
     if (harness.drop_mode != .teardown) return;
     if (harness.drop_latch_armed) return;
@@ -4549,10 +4557,10 @@ fn armTeardownStrand(harness: *Harness) void {
 /// `onDrainDeadline`, so a drain with no deadline has no backstop.
 /// Stranding an op there asks the proxy for a report the configuration
 /// deliberately declined — the drain waits for the last connection
-/// however long that takes, by design — and the run ends in `SimIo`'s own
-/// deadlock with no diagnostic, which is the same shape the excluded
-/// `timer` kind has and just as much a true statement about the
-/// backstop's reach rather than a defect.
+/// however long that takes, by design — and the run ends in the
+/// simulator's deadlock with no diagnostic, the shape a stranded `timer`
+/// had before #226 gave the drain a watchdog, and just as much a true
+/// statement about the backstop's reach rather than a defect.
 ///
 /// Asked at the strand rather than at the draw because the draw runs in
 /// `deriveTerminatingDraws` and the deadline is settled one call later in
@@ -4574,42 +4582,44 @@ fn giveUpCanExist(harness: *const Harness) bool {
 /// One kind out of those armed at this wind-down, or null when nothing
 /// strandable is armed at all.
 ///
-/// Nothing is excluded any more, and `timer` leaving the exclusion list is
-/// what #226 bought. Stranding one used to be the shape §8's backstop
-/// provably could not catch — `onDrainStuck` was itself a timer, so a seed
-/// that stranded the drain deadline stranded the thing that would have
-/// reported it, and the run ended in `SimIo`'s deadlock with no diagnostic
-/// at all. The watchdog under it is not an op (`alarmStart`), so it fires
-/// whether or not the backend is still delivering, and the same seeds now
-/// end in a give-up that says so.
+/// The kinds are those that can be pending when the hook looks: zev's
+/// backend ops and the seam's timers. A cancel or a close never is — its
+/// callback is a post, which `hasPending` cannot report and
+/// `strandPending` refuses — so a cancel is the teardown hook's to take
+/// (`strandNext`), and a close, the admin plane's `submitClose`, neither
+/// hook's.
 ///
-/// `close` is here for a different reason and was never an exclusion: it
-/// is simply not armed at a wind-down on any measured run, and an
-/// armed-set pick spends nothing on a kind that is not there. Its absence
-/// is a property of the teardown path — `continueTeardown` waits for
-/// `armedCount()` to reach zero and closes *synchronously*, so a
-/// connection never has a close to take away — and the admin plane's
-/// `submitClose` is the only `io.close` in the proxy.
+/// `timer` is here because of #226. Stranding one used to be the shape
+/// §8's backstop provably could not catch — `onDrainStuck` was itself a
+/// timer, so a seed that stranded the drain deadline stranded the thing
+/// that would have reported it, and the run ended in the simulator's
+/// deadlock with no diagnostic at all. The watchdog under it is not an op
+/// (`alarmStart`), so it fires whether or not the backend is still
+/// delivering, and the same seeds now end in a give-up that says so.
+///
+/// The datagram kinds are left out, as they have been since #449, when no
+/// seed bound a QUIC listener. Seeds now do — and #481's resolver binds
+/// UDP too — so a quarter of wind-downs hold a `recv_from`; adding the
+/// datagram kinds, with an arm in `strandCanExplainStuck` for the planes
+/// they can leave stuck, is open, and re-rolls the pick on every
+/// stranding seed.
 ///
 /// Drawn from the scenario stream at the wind-down, so it consumes nothing
 /// on the seeds that strand nothing and leaves their stream position — and
 /// with it the whole sweep's coverage — where it was.
 fn drawStrandKind(harness: *Harness) ?SimIo.OpKind {
     // Adding a kind here needs a matching arm in `strandCanExplainStuck`,
-    // which lists `timer` and `none` as `unreachable`: without one the new
-    // kind panics every seed that strands it, which is the loudest way to
-    // ask whoever adds it which planes it can leave stuck.
+    // which lists every kind left out of this one as `unreachable`: without
+    // one the new kind panics every seed that strands it, which is the
+    // loudest way to ask whoever adds it which planes it can leave stuck.
     const strandable = [_]SimIo.OpKind{
         .accept,
         .connect,
         .recv,
         .recv_group,
         .send,
-        .close,
         .log_write,
         .timer,
-        .timer_cancel,
-        .connect_cancel,
     };
     var armed: [strandable.len]SimIo.OpKind = undefined;
     var armed_count: usize = 0;
@@ -4717,14 +4727,16 @@ fn strandedKind(harness: *const Harness) ?SimIo.OpKind {
 /// bill was just paid once: #220's deadlock was a gate demanding an
 /// outcome the configuration had declined.
 ///
-/// Measured over a 4096-seed sweep, for the shape rather than the rule —
-/// which plane each wind-down strand left stuck, in runs: `recv` conns 46,
-/// `log_write` the log 24, `timer_cancel` conns 12 and conns+health 2,
-/// `connect` health 10 and conns 4, `recv_group` conns 10, `send` conns 2,
-/// `connect_cancel` conns 2. `accept` never leaves anything stuck at all —
-/// 88 strands, no give-up — and admin is never the stuck plane. The
-/// teardown latch adds 246 runs of its own: 168 on conns, the shape it
-/// exists for, and 78 on the prober's dial cancel.
+/// Measured over seeds 1..4096 on zev's simulator, for the shape rather
+/// than the rule — which plane each wind-down strand left stuck, in runs:
+/// `timer` health 40, conns+health 13, admin+health 6 and health+origins
+/// 1 (and conns 1, at the watchdog); `recv` conns 25, admin 6, conns+admin
+/// 2, origins 2 and conns+origins 1; `accept` listeners 33 and
+/// admin+listeners 7; `log_write` the log 11; `recv_group` conns 2. The
+/// 4 `connect` strands never reached a give-up, nor did 10 `timer`, 6
+/// `recv` and 3 `accept` ones. The teardown latch adds 114 runs of its
+/// own: 98 on conns, the shape it exists for, 12 on the HTTP/2 origin
+/// pool's deadline cancels and 4 on the prober's dial cancel.
 fn strandCanExplainStuck(harness: *const Harness) bool {
     const kind = harness.strandedKind().?;
     // Only `verifyGaveUp` calls this, and only after both of its own
@@ -4765,21 +4777,13 @@ fn strandCanExplainStuck(harness: *const Harness) bool {
         .timer, .timer_cancel => conns_stuck or admin_stuck or health_stuck or origins_stuck,
         // Only those that dial can have a connect to cancel.
         .connect_cancel => conns_stuck or health_stuck or origins_stuck,
-        // `submitClose` is the proxy's only `io.close`, and it is the admin
-        // plane's; a connection's closes are `closeNow`, which leaves no
-        // completion to strand. No seed has reached this arm — `close` has
-        // never been armed at a wind-down — and it is written out anyway,
-        // because the alternative is an exclusion list, and
-        // `drawStrandKind` records why this hook no longer keeps one.
-        .close => admin_stuck,
-        // Out of `drawStrandKind`'s list, so unreachable rather than
-        // defaulted: adding one there without giving it an arm here panics
-        // every seed that strands it, and a named arm is what makes that
-        // obvious to whoever adds the next kind.
-        .none => unreachable,
-        // #449's datagram ops: out of `drawStrandKind`'s list, since no
-        // seed binds a QUIC listener yet — unreachable on the same terms.
-        .recv_from, .send_to, .datagram_cancel => unreachable,
+        // Out of both hooks' reach, so unreachable rather than defaulted:
+        // adding one to either without giving it an arm here panics every
+        // seed that strands it, and a named arm is what makes that obvious
+        // to whoever adds the next kind. A close's callback is a post, as a
+        // cancel's is, and `strandNext` refuses one; the datagram kinds are
+        // out of `drawStrandKind`'s list, whose doc says why.
+        .none, .close, .recv_from, .send_to, .datagram_cancel => unreachable,
     };
 }
 
@@ -4797,8 +4801,9 @@ fn strandCanExplainStuck(harness: *const Harness) bool {
 /// `.teardown` gets two of the sixteen values to `.wind_down`'s one,
 /// because it strands on under a third of the seeds that draw it — see
 /// `armTeardownStrand` for why that is a property of what it waits for
-/// rather than a fixable one. The two hooks end up perturbing comparable
-/// numbers of runs: 316 wind-down strands a sweep against 246.
+/// rather than a fixable one. The two hooks end up perturbing numbers of
+/// runs of the same order: over seeds 1..4096, 173 wind-down strands
+/// against the latch's 114.
 fn deriveDropMode(clean: bool, random: std.Random) ?DropMode {
     // Adversarial seeds only, for the reason every sibling draw states:
     // a clean seed's oracle is each script's exact golden outcome, and a
