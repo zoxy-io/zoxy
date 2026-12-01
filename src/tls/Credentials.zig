@@ -38,7 +38,7 @@ inner: zssl.Credentials,
 
 pub const LoadError = error{
     NoCertificates,
-    /// The DER chain exceeds `constants.tls_cert_chain_bytes_max`.
+    /// The chain does not decode within `constants.tls_cert_chain_bytes_max`.
     /// The engine sizes its outbound staging from that bound, so a
     /// larger chain has nowhere to be staged whole.
     CertChainTooLarge,
@@ -74,12 +74,24 @@ pub fn load(
     // lives.
     if (cert_pem.len == 0) return error.NoCertificates;
     if (key_pem.len == 0) return error.UnsupportedCertKey;
+    // Bound what goes on the wire, not just what came off disk: the
+    // engine sizes its outbound staging from `tls_cert_chain_bytes_max`,
+    // because the server flight carrying the chain is staged whole
+    // before any of it is written (§5). zssl decodes the chain into
+    // storage of exactly its own `chain_bytes_max`, the same number, so
+    // its decode is where the bound is enforced: at it, or a little
+    // before, since the decode's size estimate counts a PEM's line
+    // breaks. An oversized chain is a startup error naming the limit,
+    // not a `stage` assertion on the first client to arrive.
+    comptime assert(zssl.Credentials.chain_bytes_max == constants.tls_cert_chain_bytes_max);
     const storage = try arena.alloc(u8, zssl.Credentials.chain_bytes_max);
     var inner = zssl.Credentials.load(cert_pem, key_pem, storage, options.deterministic_nonce) catch |err| switch (err) {
         // zssl reports "no usable chain" for both an empty PEM and one
         // with too many entries; zoxy's callers have always been told
         // which, and the first is the one an operator actually hits.
         error.BadCertificateChain => return error.NoCertificates,
+        // The chain's DER outgrew the storage above: the bound, by name.
+        error.BufferTooSmall => return error.CertChainTooLarge,
         error.UnsupportedKey => return error.UnsupportedCertKey,
         else => |remaining| return remaining,
     };
@@ -92,17 +104,10 @@ pub fn load(
     const decoded = inner.chain();
     assert(decoded.len >= 1);
 
-    // Bound what goes on the wire, not just what came off disk: the
-    // engine sizes its outbound staging from this, because the server
-    // flight carrying the chain is staged whole before any of it is
-    // written (§5). Caught here so an oversized chain is a startup error
-    // naming the limit, rather than a `stage` assertion on the first
-    // client to arrive.
+    // Decoded into the storage above, so it fits the wire bound.
     var chain_bytes: usize = 0;
     for (decoded) |entry| chain_bytes += entry.len;
-    if (chain_bytes > constants.tls_cert_chain_bytes_max) {
-        return error.CertChainTooLarge;
-    }
+    assert(chain_bytes <= constants.tls_cert_chain_bytes_max);
     // Parse every chain entry at load so a corrupt intermediate fails
     // here, not mid-handshake against a real client — zssl forwards
     // non-leaf entries as opaque bytes without validating them. The leaf
@@ -423,7 +428,7 @@ test "credentials: a whitespace-only certificate block is malformed" {
 // so a chain past it has nowhere to be staged whole. Catching that at
 // load makes it a startup error naming the limit, instead of a `stage`
 // assertion the first time a real client connects.
-test "credentials: a chain past the wire bound is refused at load" {
+test "credentials: a chain past zssl's entry cap is refused at load" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -437,6 +442,30 @@ test "credentials: a chain past the wire bound is refused at load" {
 
     try std.testing.expectError(
         error.NoCertificates,
+        load(arena, pem.items, fixture_key_pem, .{}),
+    );
+}
+
+test "credentials: one certificate past the wire bound is refused by name" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Under zssl's entry cap, so only the byte bound can refuse it: one
+    // block whose base64 decodes to more DER than the bound. It is never
+    // parsed as a certificate; the decode is what refuses it.
+    // 64 base64 characters a line decode to 48 bytes.
+    const lines = @divFloor(constants.tls_cert_chain_bytes_max, 48) + 2;
+    var pem: std.ArrayList(u8) = .empty;
+    try pem.appendSlice(arena, pem_cert_begin ++ "\n");
+    for (0..lines) |_| {
+        try pem.appendNTimes(arena, 'A', 64);
+        try pem.append(arena, '\n');
+    }
+    try pem.appendSlice(arena, pem_cert_end ++ "\n");
+
+    try std.testing.expectError(
+        error.CertChainTooLarge,
         load(arena, pem.items, fixture_key_pem, .{}),
     );
 }
