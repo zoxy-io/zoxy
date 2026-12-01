@@ -282,7 +282,12 @@ pub fn fillRandom(buffer: []u8) void {
         // a boot the proxy cannot serve from anyway.
         for (0..getrandom_attempts_max) |_| {
             const rc = linux.getrandom(buffer.ptr, buffer.len, 0);
-            switch (posix.errno(rc)) {
+            // `linux.errno`, not `posix.errno`: this is a raw syscall
+            // return, and with libc linked `posix.errno` reads `errno`
+            // only when the result is exactly -1 — a raw `-EINTR` would
+            // read as success and trip the length assert below instead of
+            // retrying (`fileTypeAt` has the same hazard).
+            switch (linux.errno(rc)) {
                 .SUCCESS => {
                     // At or under `random_bytes_max` a seeded pool fills the
                     // whole request, so a short answer is a broken promise,
@@ -332,12 +337,12 @@ pub fn nowWallNs() u64 {
     // from here — so the result is an invariant, asserted rather than
     // absorbed into a zero stamp that would date every line to 1970 and
     // report a fifty-year duration. The read goes through `posix.system`,
-    // so its return convention matches
-    // the `posix.errno` that checks it — on kqueue that is libc's -1 sentinel,
-    // on io_uring the raw kernel value. A bare `linux.clock_gettime` here
-    // would pair a kernel-ABI return (a positive errno, never -1) with a
-    // libc-ABI `posix.errno`, which reads .SUCCESS and lets a garbage
-    // timespec through — the macOS live-gate panic of #184.
+    // so its return convention matches the `posix.errno` that checks it:
+    // libc is linked on every target, so both speak libc's -1 sentinel.
+    // A bare `linux.clock_gettime` here would pair a kernel-ABI return (a
+    // positive errno, never -1) with a libc-ABI `posix.errno`, which reads
+    // .SUCCESS and lets a garbage timespec through — the macOS live-gate
+    // panic of #184.
     const rc = posix.system.clock_gettime(posix.CLOCK.REALTIME, &ts);
     assert(posix.errno(rc) == .SUCCESS);
     assert(ts.sec >= 0);
