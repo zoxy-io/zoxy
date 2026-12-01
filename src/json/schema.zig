@@ -102,22 +102,6 @@ fn writeObjectBody(out: *Stringify, comptime T: type, comptime with_doc: bool) W
     try writeVariants(out, T);
 }
 
-/// Emit a DTO's "exactly one of these fields" fork as `oneOf`, one
-/// `required` branch per name.
-///
-/// `oneOf` means *exactly* one branch matches, which is the rule itself:
-/// a config naming two of the fields satisfies two branches and a config
-/// naming none satisfies none, so both are rejected without the schema
-/// having to describe why. Three DTOs share this shape — the listener's
-/// `cluster`/`routes`, a header predicate's kind, a filter action's kind
-/// — and each used to concede the rule in prose ("enforced by the
-/// loader, not this schema"). They are the cheap third of #305's eight
-/// admissions: expressible all along, just never expressed.
-///
-/// The branches carry no `properties` of their own, so the enclosing
-/// `additionalProperties: false` is unaffected — in draft 2020-12 that
-/// keyword only considers `properties` declared in the same schema
-/// object, never a sibling subschema's.
 /// Emit a DTO's discriminated forks (#305): one `oneOf` per declared
 /// fork, conjoined under `allOf` when there is more than one.
 ///
@@ -186,6 +170,25 @@ fn writeVariantBranch(
     try out.endObject();
 }
 
+/// Emit a DTO's "exactly one of these fields" fork as `oneOf`, one
+/// `required` branch per name.
+///
+/// `oneOf` means *exactly* one branch matches, which is the rule itself:
+/// a config naming two of the fields satisfies two branches and a config
+/// naming none satisfies none, so both are rejected without the schema
+/// having to describe why. Eight DTOs declare this shape: a listener's
+/// `http`/`l4`, both listener kinds' `cluster`/`routes`, both header
+/// predicates' kinds, both action tables' kinds, and a body's
+/// `file`/`inline`. The first three emitted — the listener's
+/// `cluster`/`routes`, a header predicate's kind, a filter action's kind
+/// — each used to concede the rule in prose ("enforced by the loader,
+/// not this schema"). They were the cheap third of #305's eight
+/// admissions: expressible all along, just never expressed.
+///
+/// The branches carry no `properties` of their own, so the enclosing
+/// `additionalProperties: false` is unaffected — in draft 2020-12 that
+/// keyword only considers `properties` declared in the same schema
+/// object, never a sibling subschema's.
 fn writeOneOf(out: *Stringify, comptime T: type) Writer.Error!void {
     if (!@hasDecl(T, "schema_one_of")) return;
     // `assertOneOfMatches` proved this at comptime; restated where the
@@ -593,7 +596,7 @@ fn upperToken(comptime name: []const u8) [name.len]u8 {
 // ---------------------------------------------------------------------------
 
 /// Render the schema into `buffer` and return the written slice. The document
-/// is about 64 KiB; the tests' buffers are 128 KiB. A too-small
+/// is about 70 KiB; the tests' buffers are 128 KiB. A too-small
 /// buffer fails the render with `error.WriteFailed` (a fixed writer does not
 /// spill), so truncation surfaces as a test failure rather than silent loss.
 fn renderInto(buffer: []u8) Writer.Error![]const u8 {

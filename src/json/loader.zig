@@ -1477,7 +1477,7 @@ pub const ConfigJson = struct {
     /// a listener and a cluster, and tuning is what an operator opts
     /// into.
     timeouts: TimeoutsJson = .{},
-    /// Optional pool sizes and the CQ-fill headroom knob (§5, §8); absent
+    /// Optional pool sizes and the CQ-fill headroom knob (§5); absent
     /// fields take the lean defaults, not the compiled ceilings.
     limits: LimitsJson = .{},
     /// Optional admin/metrics listener (§8); absent
@@ -2325,9 +2325,6 @@ pub const HeaderMatchJson = struct {
     };
 };
 
-/// One action object carries exactly one field (the action's kind), the
-/// same "struct of optionals, validate exactly-one" shape the listener's
-/// cluster/routes fork uses — no JSON union parsing.
 /// What a #175 response rule may do: edit headers, and nothing else.
 ///
 /// A type of its own rather than `ActionJson` with five of its members
@@ -2380,6 +2377,9 @@ pub const ResponseActionJson = struct {
     }
 };
 
+/// One action object carries exactly one field (the action's kind), the
+/// same "struct of optionals, validate exactly-one" shape the listener's
+/// cluster/routes fork uses — no JSON union parsing.
 pub const ActionJson = struct {
     reject: ?u16 = null,
     redirect: ?RedirectJson = null,
@@ -3553,9 +3553,6 @@ pub const ClustersJson = struct {
 /// emitted as its wire tokens rather than its Zig names.
 pub const SchemaItems = enum { http_method, alpn_protocol };
 
-/// The attribute keys a `schema_fields` entry may carry beyond `.desc`.
-/// `assert_meta_matches` rejects any other key at comptime, so a typo'd
-/// attribute is a compile error, not silently-ignored data.
 /// One arm of a discriminated block: the value of the deciding field,
 /// and what that value makes required or impossible (#305).
 ///
@@ -3599,6 +3596,9 @@ pub const SchemaVariants = struct {
     branches: []const SchemaVariant,
 };
 
+/// The attribute keys a `schema_fields` entry may carry beyond `.desc`.
+/// `assert_meta_matches` rejects any other key at comptime, so a typo'd
+/// attribute is a compile error, not silently-ignored data.
 const schema_attributes = [_][]const u8{
     "desc",       "minimum",         "maximum",         "min_items", "max_items",
     "min_length", "max_length",      "const_true",      "enum_type", "int_values",
@@ -3650,16 +3650,6 @@ pub fn assert_meta_matches(comptime T: type) void {
     assertVariantsMatch(T);
 }
 
-/// A DTO's optional `schema_one_of` — the fields of which exactly one may
-/// be present — held to the shape the emitter turns into JSON Schema's
-/// `oneOf`.
-///
-/// The checks are what make the emitted fork *true* rather than merely
-/// present. A name that is not a field would emit a branch nothing can
-/// satisfy; a name that is a *required* field (no Zig default) is already
-/// in `required`, so every branch would match at once and `oneOf` — which
-/// means exactly one — would reject every config. Both are silent in JSON
-/// Schema and loud here.
 /// Hold a DTO's declared forks to its real fields (#305), the way
 /// `assertOneOfMatches` holds its `schema_one_of`.
 ///
@@ -3747,6 +3737,16 @@ fn defaultOf(comptime T: type, comptime name: []const u8) ?void {
     return null;
 }
 
+/// A DTO's optional `schema_one_of` — the fields of which exactly one may
+/// be present — held to the shape the emitter turns into JSON Schema's
+/// `oneOf`.
+///
+/// The checks are what make the emitted fork *true* rather than merely
+/// present. A name that is not a field would emit a branch nothing can
+/// satisfy; a name that is a *required* field (no Zig default) is already
+/// in `required`, so every branch would match at once and `oneOf` — which
+/// means exactly one — would reject every config. Both are silent in JSON
+/// Schema and loud here.
 fn assertOneOfMatches(comptime T: type) void {
     if (!@hasDecl(T, "schema_one_of")) return;
     const names = T.schema_one_of;
@@ -5465,7 +5465,7 @@ test "config: limits shrink pools below the ceilings, never past them" {
     try expectParseError(error.LimitCqFillOutOfRange, head ++ tail ++ "\"limits\":{\"cq_fill_eighths\":8}}");
     // A fill tighter than the ceiling was derived at cannot serve the full
     // ceiling shape — the completion queue it would need exceeds the
-    // compiled ring, so the combination is rejected (§8). Both pools are
+    // compiled ring, so the combination is rejected (§5). Both pools are
     // named at their ceiling because that is the shape the derivation
     // budgets for: the pair is pinned, so a conn slot's worst case
     // includes the upstream slot it may hold (see `conn_slots_max`).
@@ -5596,7 +5596,7 @@ fn expectSchemaAgrees(expected: ParseError, json_bytes: []const u8) !void {
 
 /// Why the schema cannot reject a config the loader refuses.
 ///
-/// Not an excuse list: the categories are the argument. Seven of them
+/// Not an excuse list: the categories are the argument. Eight of them
 /// are closed — a schema describes documents, and no document grammar
 /// can parse an address, sum a list of weights, or read another block —
 /// so entries there are permanent and correct. Two are **debt** — a fork
@@ -5799,8 +5799,9 @@ const schema_gaps = [_]SchemaGapEntry{
 };
 
 comptime {
-    // 81 rows against 146 error members is ~12k comparisons, well past
-    // the default budget and still trivial at compile time.
+    // Every row against every error member is tens of thousands of
+    // comparisons, well past the default budget and still trivial at
+    // compile time.
     @setEvalBranchQuota(200_000);
     // Every name here must be a real member, or a renamed error would
     // leave a row that excuses nothing and hides its successor.
@@ -5830,10 +5831,11 @@ fn schemaGapOf(expected: ParseError) ?SchemaGap {
 
 test "config: the schema's debt to the loader only ever falls (#305)" {
     // The measurable definition of the freeze being done, and it now
-    // reads zero. Seven gap categories are closed by what a schema *is*
+    // reads zero. Eight gap categories are closed by what a schema *is*
     // — no grammar parses an address, sums a list, resolves a name into
     // another block, computes canonical equality, reads the filesystem,
-    // bounds an object key, or holds two blocks at once. These two are
+    // asks a resolver, bounds an object key, or holds two blocks at once.
+    // These two are
     // what the emitter *could* express, and everything that was in them
     // has been expressed: the forks became `SchemaVariants`, the bounds
     // became `maxLength` and its per-item form, and two rows that looked
@@ -5870,7 +5872,7 @@ fn isValidationError(expected: ParseError) bool {
 ///
 /// A cache would outlive the test that filled it and every allocator
 /// this suite runs under would call that a leak — which it would be. The
-/// document is 60 KiB and this is a test path, so re-rendering is the
+/// document is about 70 KiB and this is a test path, so re-rendering is the
 /// cheaper mistake to make.
 var schema_storage: [128 * 1024]u8 = undefined;
 
@@ -6469,7 +6471,7 @@ test "config: listeners that overflow the ring budget are refused at load" {
     // listeners: 23 fit, and the 24th is one too many. A config that did
     // configure 16 checked endpoints would find that slack already spent
     // and be refused at two — which is the effective-versus-ceiling split
-    // (§5, §8) showing up as a real difference between two configs, not
+    // (§5) showing up as a real difference between two configs, not
     // an accounting detail.
     //
     // The pair moved by one when #311's loop-watchdog tick joined the
@@ -9155,10 +9157,10 @@ test "config: the head budget is derived from its neighbours, never fixed" {
         );
         try std.testing.expectEqual(@as(u32, 2), parsed.head_timeout_ms);
     }
-    // The shape a flat default would have broken *silently*: a dial budget
-    // above the default. The head budget would have sat below it, and the
-    // lazy timer cannot lengthen at the re-base — so the dial would have
-    // been cut to ten seconds by a field the operator never set.
+    // The other shape a flat default would have broken: a dial budget
+    // above the default. The head budget would have sat below it, an
+    // inversion resolving refuses, so a config that never named the field
+    // would have stopped loading.
     {
         var arena_state: std.heap.ArenaAllocator = undefined;
         defer arena_state.deinit();
@@ -9184,9 +9186,8 @@ test "config: head_ms must sit strictly above the dial and at or below the idle"
         try std.testing.expectEqual(@as(u32, 9000), parsed.head_timeout_ms);
     }
     // Both inversions are rejected rather than clamped, on the same
-    // grounds as `connect_ms < idle_ms`: the single lazy timer only ever
-    // moves earlier, so either one would leave the wider value quietly in
-    // force and the config would behave differently than it reads.
+    // grounds as `connect_ms < idle_ms` (`validateHeadOrder`): either one
+    // would make the config behave differently than it reads.
     try expectParseError(error.TimeoutOrderInvalid, head ++ "5000" ++ tail);
     try expectParseError(error.TimeoutOrderInvalid, head ++ "4000" ++ tail);
     try expectParseError(error.TimeoutOrderInvalid, head ++ "60001" ++ tail);

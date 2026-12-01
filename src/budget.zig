@@ -1,4 +1,4 @@
-//! The startup budget (DESIGN.md §5, §8): the closed form that prices
+//! The startup budget (DESIGN.md §5): the closed form that prices
 //! every pool this process holds for its life, the fd and ring demands
 //! the *effective* config makes, and the banner that prints both.
 //!
@@ -40,7 +40,7 @@ pub fn Budget(comptime runtime: Runtime) type {
         const UpstreamType = upstream_module.UpstreamPool(IoType).Upstream;
 
         /// What the effective config demands of the process before a
-        /// single connection is admitted (§8): both are pre-budgeted
+        /// single connection is admitted (§5): both are pre-budgeted
         /// rather than shed, so both are known here and neither is ever
         /// a ladder rung.
         pub const Demands = struct {
@@ -67,7 +67,7 @@ pub fn Budget(comptime runtime: Runtime) type {
             id_suffix: []const u8 = "",
         };
 
-        /// The §5/§8 demands of the *effective* config, not the compiled
+        /// The §5 demands of the *effective* config, not the compiled
         /// ceilings — a lean deployment neither demands the c10k
         /// `RLIMIT_NOFILE` nor asks the kernel for a 65536-deep ring.
         pub fn demandsFor(config: *const config_module.Config) Demands {
@@ -105,7 +105,7 @@ pub fn Budget(comptime runtime: Runtime) type {
                 ),
             };
             // The effective config never exceeds the compiled ceilings
-            // (§8): the pools, the ring and the fd demand all fit what
+            // (§5): the pools, the ring and the fd demand all fit what
             // the constants proved. A demand of zero would mean a proxy
             // that reserved nothing — the closed form broke.
             assert(demands.cq_entries <= constants.completion_queue_entries);
@@ -211,7 +211,7 @@ pub fn Budget(comptime runtime: Runtime) type {
                     0
                 else
                     @sizeOf(upstream_module.HeadBuffer) + limits.head_buffer_bytes,
-                // Zero unless a cluster speaks h2c (§7).
+                // Zero unless a cluster speaks HTTP/2, `h2c` or `h2` (§7).
                 .h2_origin_connections = limits.h2_origin_connections,
                 .h2_origin_bytes = ServerType.h2OriginBytes(config),
                 .h2_origin_streams = limits.h2_origin_streams,
@@ -333,7 +333,7 @@ pub fn Budget(comptime runtime: Runtime) type {
         ) std.Io.Writer.Error!void {
             assert(config.listeners.len >= 1);
             assert(demands.fds > 0);
-            // Every budget reflects the *effective* config (§5, §8): the
+            // Every budget reflects the *effective* config (§5): the
             // config may shrink the pools, the fd demand and the
             // requested ring below the compiled ceilings, and all three
             // are shown as actually sized.
@@ -404,7 +404,7 @@ pub fn Budget(comptime runtime: Runtime) type {
         /// pastes, so "why did traffic keep going to a dead backend?"
         /// becomes answerable without a round trip; a warning on a valid
         /// config would decay into noise and take the rest of stderr with
-        /// it. §8's own line for the same idea: the budget is printed,
+        /// it. It is §5's idea applied to a gap: the budget is printed,
         /// not hoped for.
         fn failureDetectionFact(
             config: *const config_module.Config,
