@@ -139,6 +139,7 @@ pub fn TestOriginSized(comptime IoType: type, comptime conns_max_value: u32) typ
         health_answered: u32 = 0,
         /// The last request's pseudo-headers and a few fields, as received.
         last_method: Text = .{},
+        last_scheme: Text = .{},
         last_path: Text = .{},
         last_authority: Text = .{},
         last_te: Text = .{},
@@ -261,6 +262,7 @@ pub fn TestOriginSized(comptime IoType: type, comptime conns_max_value: u32) typ
                 for (request.fields) |*field| {
                     const value = field.value;
                     if (std.mem.eql(u8, field.name, ":method")) origin.last_method.set(value);
+                    if (std.mem.eql(u8, field.name, ":scheme")) origin.last_scheme.set(value);
                     if (std.mem.eql(u8, field.name, ":path")) {
                         path = value;
                         origin.last_path.set(value);
