@@ -160,13 +160,18 @@ pub const Config = struct {
     /// asks — a name's A records, its AAAA records, or both. What its
     /// query table, its sends and the slots it fills are sized from.
     pub fn dnsQueries(config: *const Config) u32 {
-        var queries: u32 = 0;
-        for (config.clusters) |*cluster| {
-            const dns = cluster.dns orelse continue;
-            queries += dns.queries();
-        }
+        const queries = dnsQueriesOf(config.clusters);
         if (config.resolver == null) assert(queries == 0);
         return queries;
+    }
+
+    /// The resolver's share of the ring (#481): `constants.resolverOps`
+    /// of its sockets and queries, none without a resolver. One
+    /// derivation, shared with the load-time check `resolveCqFill` runs.
+    pub fn resolverOps(config: *const Config) u32 {
+        const ops = resolverOpsOf(config.resolver, config.clusters);
+        assert((ops == 0) == (config.resolver == null));
+        return ops;
     }
 
     /// The resolver's UDP sockets (#481): one per address family its
@@ -1398,12 +1403,22 @@ pub fn resolve(arena: std.mem.Allocator, options: *const Options) ResolveError!C
 /// its nameservers need and the queries the clusters ask.
 fn resolverOpsOf(resolver: ?Config.Resolver, clusters: []const Config.Cluster) u32 {
     const stated = resolver orelse return 0;
-    var queries: u32 = 0;
-    for (clusters) |*cluster| {
-        if (cluster.dns) |dns| queries += dns.queries();
-    }
+    const queries = dnsQueriesOf(clusters);
     assert(queries >= 1); // `resolveResolver` refuses a resolver nothing asks.
     return constants.resolverOps(socketsFor(stated.nameservers), queries);
+}
+
+/// The queries the clusters that follow names ask between them (#481):
+/// `Config.Dns.queries` summed, for `dnsQueries` and `resolverOpsOf`.
+fn dnsQueriesOf(clusters: []const Config.Cluster) u32 {
+    var queries: u32 = 0;
+    for (clusters) |*cluster| {
+        const dns = cluster.dns orelse continue;
+        const asked = dns.queries();
+        assert(asked >= 1); // `resolveDns` refuses a cluster that names none.
+        queries += asked;
+    }
+    return queries;
 }
 
 /// What `resolve` compiled, gathered for `configOf`.

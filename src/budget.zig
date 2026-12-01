@@ -100,7 +100,7 @@ pub fn Budget(comptime runtime: Runtime) type {
                     health_probes,
                     config.limits.h2_origin_connections,
                     ServerType.quicListenerCount(config),
-                    constants.resolverOps(config.dnsSockets(), config.dnsQueries()),
+                    config.resolverOps(),
                     config.limits.cq_fill_eighths,
                 ),
             };
@@ -345,7 +345,7 @@ pub fn Budget(comptime runtime: Runtime) type {
                 config.healthProbes(),
                 limits.h2_origin_connections,
                 ServerType.quicListenerCount(config),
-                constants.resolverOps(config.dnsSockets(), config.dnsQueries()),
+                config.resolverOps(),
             );
             const access_log_bytes = constants.accessLogBytes(limits.access_log_buffer_bytes);
             const sizes = poolSizesFor(config);
