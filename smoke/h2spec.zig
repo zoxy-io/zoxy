@@ -19,6 +19,7 @@
 
 const std = @import("std");
 
+const harness_module = @import("harness.zig");
 const origin_module = @import("origin.zig");
 
 const Io = std.Io;
@@ -111,7 +112,7 @@ pub fn main(init: std.process.Init) !u8 {
     try askTls13(arena, init.environ_map);
     return run(arena, io, &flags, init.environ_map) catch |err| {
         std.debug.print("FAIL: the h2spec run could not finish ({t})\n", .{err});
-        printZoxyLog(io);
+        harness_module.printZoxyLog(io, zoxy_log_path);
         return 1;
     };
 }
@@ -153,7 +154,7 @@ fn run(arena: std.mem.Allocator, io: Io, flags: *const Flags, environ: *const st
         passed = false;
     }
     if (!passed) {
-        printZoxyLog(io);
+        harness_module.printZoxyLog(io, zoxy_log_path);
         return 1;
     }
     std.debug.print(
@@ -469,20 +470,6 @@ fn awaitListening(io: Io, port: u16) !void {
     assert(attempt == attempts_max);
     std.debug.print("h2spec: zoxy never listened on port {d}\n", .{port});
     return error.ZoxyNeverListened;
-}
-
-/// The head of zoxy's captured output, for a failing run. Best-effort:
-/// an unreadable log must not replace the failure being reported.
-fn printZoxyLog(io: Io) void {
-    var buffer: [16 * 1024]u8 = undefined;
-    const file = Io.Dir.cwd().openFile(io, zoxy_log_path, .{}) catch return;
-    defer file.close(io);
-    var read_buffer: [4096]u8 = undefined;
-    var file_reader = file.reader(io, &read_buffer);
-    const read = file_reader.interface.readSliceShort(&buffer) catch return;
-    assert(read <= buffer.len);
-    if (read == 0) return;
-    std.debug.print("-- {s} --\n{s}\n", .{ zoxy_log_path, buffer[0..read] });
 }
 
 fn parseFlags(args: []const [:0]const u8) !Flags {

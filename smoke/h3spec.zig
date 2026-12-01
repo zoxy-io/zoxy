@@ -22,6 +22,7 @@
 
 const std = @import("std");
 
+const harness_module = @import("harness.zig");
 const origin_module = @import("origin.zig");
 
 const Io = std.Io;
@@ -89,7 +90,7 @@ pub fn main(init: std.process.Init) !u8 {
     const flags = try parseFlags(args);
     return run(arena, io, &flags) catch |err| {
         std.debug.print("FAIL: the h3spec run could not finish ({t})\n", .{err});
-        printZoxyLog(io);
+        harness_module.printZoxyLog(io, zoxy_log_path);
         return 1;
     };
 }
@@ -101,7 +102,10 @@ fn run(arena: std.mem.Allocator, io: Io, flags: *const Flags) !u8 {
     try checkVersion(arena, io, flags.h3spec_path);
     try origin.start(io, 8);
     defer origin.stop();
-    const port = try reservePort(io);
+    // Free for TCP when it is asked. The QUIC binding takes the same
+    // number on UDP, which a collision there would fail loudly at zoxy's
+    // start.
+    const port = try harness_module.reservePort(io);
     try writeConfig(arena, io, port, origin.port);
     var child = try spawnZoxy(io, flags.zoxy_path);
     var running = true;
@@ -121,7 +125,7 @@ fn run(arena: std.mem.Allocator, io: Io, flags: *const Flags) !u8 {
         passed = false;
     }
     if (!passed) {
-        printZoxyLog(io);
+        harness_module.printZoxyLog(io, zoxy_log_path);
         return 1;
     }
     std.debug.print(
@@ -348,18 +352,6 @@ fn writeConfig(arena: std.mem.Allocator, io: Io, port: u16, origin_port: u16) !v
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = config_path, .data = config });
 }
 
-/// Kernel-assigned, as smoke's are: free for TCP when it is asked. The QUIC
-/// binding takes the same number on UDP, which a collision there would
-/// fail loudly at zoxy's start.
-fn reservePort(io: Io) !u16 {
-    var address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
-    var listener = try address.listen(io, .{ .mode = .stream });
-    const port = listener.socket.address.getPort();
-    listener.deinit(io);
-    assert(port != 0);
-    return port;
-}
-
 fn spawnZoxy(io: Io, zoxy_path: []const u8) !std.process.Child {
     assert(zoxy_path.len >= 1);
     const log_file = try Io.Dir.cwd().createFile(io, zoxy_log_path, .{});
@@ -395,19 +387,6 @@ fn awaitListening(io: Io, port: u16) !void {
     assert(attempt == attempts_max);
     std.debug.print("h3spec: zoxy never listened on port {d}\n", .{port});
     return error.ZoxyNeverListened;
-}
-
-/// The head of zoxy's captured output, for a failing run.
-fn printZoxyLog(io: Io) void {
-    var buffer: [16 * 1024]u8 = undefined;
-    const file = Io.Dir.cwd().openFile(io, zoxy_log_path, .{}) catch return;
-    defer file.close(io);
-    var read_buffer: [4096]u8 = undefined;
-    var file_reader = file.reader(io, &read_buffer);
-    const read = file_reader.interface.readSliceShort(&buffer) catch return;
-    assert(read <= buffer.len);
-    if (read == 0) return;
-    std.debug.print("-- {s} --\n{s}\n", .{ zoxy_log_path, buffer[0..read] });
 }
 
 fn parseFlags(args: []const [:0]const u8) !Flags {
