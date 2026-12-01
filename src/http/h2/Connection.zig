@@ -202,20 +202,7 @@ pub fn Driver(comptime runtime: Runtime) type {
             // other streams, or the connection, under this scan. What the
             // expiries staged goes out in one pass after it.
             slot.driving = true;
-            const streams_max = slot.session.config.concurrent_streams_max;
-            var cursor = conn.h2_streams;
-            var visited: u32 = 0;
-            while (cursor) |stream| {
-                assert(visited < streams_max);
-                visited += 1;
-                // Taken first: an expiry can end its own exchange and give
-                // the slot back — its own, and no other.
-                cursor = stream.h2_next;
-                if (stream.ending or stream.deadline_ns == 0) continue;
-                if (now < stream.deadline_ns) continue;
-                server.counters.increment("deadline_expired");
-                ServerType.Proxy.expireExchange(server, stream);
-            }
+            ExchangeType.expireDue(server, conn, now);
             slot.driving = false;
             assert(conn.state == .h2);
             ServerType.refreshH2Deadline(conn);
