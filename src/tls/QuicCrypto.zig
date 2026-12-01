@@ -14,9 +14,15 @@
 //! set serves them all and no call re-enters another; the simulation runs
 //! its seeds on several threads, and each makes its own set.
 //!
-//! HKDF is `std.crypto`'s HMAC, as zssl's own key schedule is: hash-based
-//! and free of the table lookups that make a software AES leak, so there
-//! is no constant-time argument for libcrypto there.
+//! HKDF and HMAC are `std.crypto`'s, over zssl's SHA-2 (`zssl.backend`),
+//! exactly as zssl's own key schedule is. They are hash-based and free of
+//! the table lookups that make a software AES leak, so there is no
+//! constant-time argument for libcrypto there. The hash is libcrypto's for
+//! speed (#528): std picks its SHA-NI code at compile time, which a
+//! release built for a baseline CPU never names, and libcrypto picks at
+//! run time. Measured at 2.1.0 on an `x86_64_v3+aes+pclmul` build, a
+//! connection's derivations cost 3.1 µs that way, against 13.7 over std's
+//! own SHA-2.
 //!
 //! The signatures are h3's contract's exactly, written out rather than
 //! imported: h3 may only be imported under `src/http/h3/` and zssl only
@@ -219,10 +225,12 @@ pub fn chacha20Keystream(out: []u8, key: *const [32]u8, counter: u32, nonce: *co
     context.writeKeystream(&iv, out) catch @panic("libcrypto failed a QUIC header keystream");
 }
 
-// -- key derivation (RFC 5869): h3's contract, over std.crypto's HMAC --
+// -- key derivation (RFC 5869): h3's contract, std.crypto's HMAC over zssl's SHA-2 --
 
-const HkdfSha256 = std.crypto.kdf.hkdf.HkdfSha256;
-const HkdfSha384 = std.crypto.kdf.hkdf.Hkdf(std.crypto.auth.hmac.sha2.HmacSha384);
+const HmacSha256 = std.crypto.auth.hmac.Hmac(zssl.backend.Sha256);
+const HmacSha384 = std.crypto.auth.hmac.Hmac(zssl.backend.Sha384);
+const HkdfSha256 = std.crypto.kdf.hkdf.Hkdf(HmacSha256);
+const HkdfSha384 = std.crypto.kdf.hkdf.Hkdf(HmacSha384);
 
 /// RFC 5869 extract over SHA-256: RFC 9001 §5.2's Initial secret.
 pub fn hkdfSha256Extract(prk: *[32]u8, salt: []const u8, ikm: []const u8) void {
@@ -245,11 +253,14 @@ pub const hmac_message_bytes_max: u32 = 64;
 /// HMAC-SHA-256 over a short message, for zoxy's own QUIC tokens (#449) —
 /// a Retry token's integrity and a stateless reset's token — rather than
 /// one of h3's primitives, whose extract only ever takes a connection ID.
-/// std.crypto's, as the key schedule's HMAC is.
+/// On the same libcrypto-backed SHA-2 as the derivations above: a reset
+/// token is derived per connection ID and per stateless reset sent, and a
+/// Retry token is minted and checked per Initial under pressure (RFC 9000
+/// §8.1.2), which is when a flood of them arrives.
 pub fn hmacSha256(out: *[32]u8, key: *const [32]u8, message: []const u8) void {
     assert(message.len >= 1);
     assert(message.len <= hmac_message_bytes_max);
-    std.crypto.auth.hmac.sha2.HmacSha256.create(out, message, key);
+    HmacSha256.create(out, message, key);
 }
 
 /// RFC 5869 expand over SHA-384, for AES-256-GCM's schedule.
@@ -302,4 +313,19 @@ test "QuicCrypto: the header block and keystream are libcrypto's AES and ChaCha2
     var expected: [5]u8 = @splat(0);
     std.crypto.stream.chacha.ChaCha20IETF.xor(&expected, &expected, 9, key32, nonce);
     try std.testing.expectEqualSlices(u8, &expected, &stream);
+}
+
+test "QuicCrypto: the token HMAC is HMAC-SHA-256, at every length it takes" {
+    // h3's conformance suite holds the HKDF functions to std's; this one
+    // is zoxy's own, so std's HMAC over std's SHA-2 is its oracle here.
+    const key: [32]u8 = @splat(0x5a);
+    var message: [hmac_message_bytes_max]u8 = undefined;
+    for (&message, 0..) |*byte, index| byte.* = @truncate(index *% 29 +% 3);
+    for (1..hmac_message_bytes_max + 1) |length| {
+        var ours: [32]u8 = undefined;
+        hmacSha256(&ours, &key, message[0..length]);
+        var theirs: [32]u8 = undefined;
+        std.crypto.auth.hmac.sha2.HmacSha256.create(&theirs, message[0..length], &key);
+        try std.testing.expectEqualSlices(u8, &theirs, &ours);
+    }
 }
