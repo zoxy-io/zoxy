@@ -125,17 +125,17 @@ resets at every point in every exchange, delayed and black-holed connects. A
 failing seed prints itself and replays exactly.
 
 Beside it, a live gate runs the actual binary against an actual origin on every
-change, in under a second, and asserts equalities on what it wrote: N requests
+change, in seconds, and asserts equalities on what it wrote: N requests
 produce exactly N access-log lines, the counters scraped off `/metrics` reconcile
 with each other and with the log, memory does not move across two identical load
 passes, and SIGTERM drains cleanly. It is there because a virtual clock cannot
 catch a bug whose only symptom is a wrong *rate*.
 
 > [!NOTE]
-> The bench harness is always built ReleaseFast, but it measures the
-> `zig-out/bin/zoxy` you last built — and plain `zig build` produces a
-> Debug binary. Run `zig build -Doptimize=fast` first before
-> quoting numbers against haproxy.
+> `zig build bench` measures its own ReleaseSafe build of zoxy, the
+> configuration releases ship, whatever `-Doptimize` says, so it needs no
+> release build first. The harness and zrk are built ReleaseFast: they
+> generate the load and are not what is measured.
 
 ## License
 
