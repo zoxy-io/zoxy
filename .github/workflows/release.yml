@@ -20,7 +20,8 @@ permissions:
   contents: write
 
 jobs:
-  # One runner per target, natively.
+  # One runner per target, on that target's own OS: natively, except
+  # x86_64-macos, which an Apple Silicon runner cross-compiles (below).
   #
   # These used to cross-compile from a single Linux runner, which stopped
   # working the moment zoxy gained a C dependency: `linkSystemLibrary("crypto")`
@@ -31,9 +32,9 @@ jobs:
   # one — including both macOS targets, whose SIGTERM hang (#203) was the very
   # thing that release existed to fix.
   #
-  # Building natively also means every artifact is produced on the platform it
-  # runs on, which is the only way the release checklist's "smoke the actual
-  # artifact" step can ever stop being manual.
+  # Building on the target's OS also means every artifact runs where it was
+  # built — x86_64-macos under Rosetta 2 — which is the only way the release
+  # checklist's "smoke the actual artifact" step can ever stop being manual.
   build:
     name: build ${{ matrix.label }}
     strategy:
@@ -96,10 +97,10 @@ jobs:
             zig_target: aarch64-macos
             cpu: ''
             # Darwin has no static libc, so a macOS binary cannot be fully
-            # static and must not ask to be. libcrypto still comes from the
-            # archive pkg-config names — what stays dynamic is libSystem,
-            # which every macOS machine has. The OS-libraries-only check
-            # below is what holds that distinction to its promise.
+            # static and must not ask to be. libcrypto is still the static
+            # archive Zig builds for the target — what stays dynamic is
+            # libSystem, which every macOS machine has. The OS-libraries-only
+            # check below is what holds that distinction to its promise.
             static: false
     runs-on: ${{ matrix.os }}
     steps:
@@ -446,11 +447,10 @@ jobs:
               strategy :github_latest
             end
 
-            # Apple Silicon only. There is no Intel macOS bottle from
-            # 0.2.0 on: building one needs an Intel macOS runner, and
-            # GitHub's is retired. Homebrew on an Intel Mac will report
-            # that no bottle is available rather than download one that
-            # cannot run, which is the failure worth having.
+            # Both Mac architectures. The Intel binary is cross-compiled on
+            # Apple Silicon and smoke-tested there under Rosetta 2, so it
+            # keeps the default x86_64 baseline rather than the Linux
+            # build's x86_64_v3.
             on_macos do
               on_arm do
                 url "https://github.com/zoxy-io/zoxy/releases/download/$tag/zoxy-$version-aarch64-macos.tar.gz"

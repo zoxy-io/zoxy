@@ -111,7 +111,7 @@ jobs:
           block=$(( SHARDS * SEEDS ))
           if [ -n "$START_OVERRIDE" ]; then
             # The sim refuses seed 0, its "between seeds" sentinel; say so
-            # here rather than as eight shards that each fail at once.
+            # here rather than as every shard failing at once.
             if [ "$START_OVERRIDE" -lt 1 ]; then
               echo "::error::start_seed must be at least 1"
               exit 1
@@ -194,21 +194,18 @@ jobs:
 
       # The pinned Zig without Nix — see ci.yml for why and how. The shards
       # deliberately share one cache key (no `cache-key: shard`): they build
-      # the identical Debug binary, so the first shard to finish saves the
-      # next night's warm build and packages, and the rest find the key
+      # the identical ReleaseSafe binary, so the first shard to finish saves
+      # the next night's warm build and packages, and the rest find the key
       # taken and skip — one entry instead of a copy per shard.
       - name: Install Zig
         uses: mlugg/setup-zig@v2
 
-      # Debug, deliberately, and do not "optimize" this. Measured
-      # 2026-07-28 on the dev box, 20k seeds: Debug 25 s, ReleaseSafe
-      # 88 s, ReleaseFast 3 s. ReleaseFast is the tempting one and is
-      # exactly wrong — it compiles `std.debug.assert` out, and the
-      # assertions are most of what this soak checks, so it would sweep
-      # eight times the seeds while verifying a fraction of the
-      # invariants: a green gate that stopped looking. ReleaseSafe keeps
-      # the assertions but is slower than Debug here, so Debug wins on
-      # both counts and there is no trade left to make.
+      # ReleaseSafe (see the flag's note below), and never ReleaseFast.
+      # ReleaseFast is the tempting one and is exactly wrong — it compiles
+      # `std.debug.assert` out, and the assertions are most of what this
+      # soak checks, so it would sweep many times the seeds while
+      # verifying a fraction of the invariants: a green gate that stopped
+      # looking.
       #
       # Retried, because this step is where the night meets the network —
       # on a cold cache the first `zig build` fetches packages — and a
@@ -225,14 +222,14 @@ jobs:
       # when configure asks for them, and this job never runs load. Sweep
       # must pass it too, or its own configure would ask and fetch.
       #
-      # `-Doptimize=ReleaseSafe`, on both steps for the same reason: the
+      # `-Doptimize=safe`, on both steps for the same reason: the
       # configuration release.yml ships, with every assertion and safety
       # check Debug has, and a seed costs about a third of what it does in
       # Debug. The sim runs its seeds on one thread per cpu besides.
       - name: Build
         run: |
           for attempt in 1 2 3; do
-            if zig build -Dbench=false -Doptimize=ReleaseSafe; then
+            if zig build -Dbench=false -Doptimize=safe; then
               exit 0
             fi
             if [ "$attempt" -lt 3 ]; then
@@ -258,7 +255,7 @@ jobs:
           # with the rate) into this step's live log, so a slow shard can
           # be told from a hung one while it runs. The sim's watchdog ends
           # a sweep whose seed has not finished in 60 s, and names it.
-          zig build -Dbench=false -Doptimize=ReleaseSafe sim -- "$shard_start" "$SEEDS" keep-going 2>&1 \
+          zig build -Dbench=false -Doptimize=safe sim -- "$shard_start" "$SEEDS" keep-going 2>&1 \
             | tee "sweep-${SHARD}.log"
           status=${PIPESTATUS[0]}
           set -e
