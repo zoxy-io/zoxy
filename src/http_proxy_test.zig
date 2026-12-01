@@ -2055,6 +2055,7 @@ test "h2 origin: an HTTP/1.1 request reaches an h2c origin as HTTP/2, and its an
         // What the origin heard: the request line and Host as pseudo-headers,
         // and the one TE HTTP/2 allows.
         try std.testing.expectEqualStrings("GET", bed.h2_origin.last_method.slice());
+        try std.testing.expectEqualStrings("http", bed.h2_origin.last_scheme.slice());
         try std.testing.expectEqualStrings("/greet?x=1", bed.h2_origin.last_path.slice());
         try std.testing.expectEqualStrings("a", bed.h2_origin.last_authority.slice());
         try std.testing.expectEqualStrings("trailers", bed.h2_origin.last_te.slice());
@@ -2469,6 +2470,9 @@ test "h2 origin over TLS: a verified origin is reached by its name, h2 selected,
         try std.testing.expect(std.mem.startsWith(u8, response, "HTTP/1.1 200 OK\r\n"));
         try std.testing.expect(std.mem.endsWith(u8, response, "6\r\nsealed\r\n0\r\ngrpc-status: 0\r\n\r\n"));
         try std.testing.expectEqualStrings("GET", bed.h2_origin.last_method.slice());
+        // The scheme the client asked over is not the one the origin is
+        // dialed by: a sealed leg is `https`, whatever the client spoke.
+        try std.testing.expectEqualStrings("https", bed.h2_origin.last_scheme.slice());
         try std.testing.expectEqual(@as(u64, 0), bed.server.counters.get("h2_origin_tls_failed"));
         try std.testing.expectEqual(@as(u32, 0), bed.h2_origin.tls_failures);
         try bed.expectDrained();
@@ -8159,6 +8163,7 @@ test "health: a grpc probe over TLS names its service and the cluster's server" 
         // Field 1, nine octets: `HealthCheckRequest{service: "zoxy.Echo"}`.
         try std.testing.expectEqualStrings("\x00\x00\x00\x00\x0b\x0a\x09zoxy.Echo", bed.h2_origin.last_body.slice());
         try std.testing.expectEqualStrings("origin.zoxy.test", bed.h2_origin.last_authority.slice());
+        try std.testing.expectEqualStrings("https", bed.h2_origin.last_scheme.slice());
         try bed.expectDrained();
     }
 }

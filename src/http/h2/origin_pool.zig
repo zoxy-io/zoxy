@@ -620,10 +620,9 @@ pub fn Mux(comptime runtime: Runtime) type {
                 cursor = leg.next;
                 if (leg.phase != .waiting) continue;
                 if (!slot.session.openable()) return;
-                const cluster = &server.config.clusters[slot.cluster_index];
                 const fields = [_]hpack.Field{
                     .{ .name = ":method", .value = "POST" },
-                    .{ .name = ":scheme", .value = if (cluster.tls != null) "https" else "http" },
+                    .{ .name = ":scheme", .value = schemeOf(server, slot) },
                     .{ .name = ":authority", .value = leg.authority },
                     .{ .name = ":path", .value = "/grpc.health.v1.Health/Check" },
                     .{ .name = "content-type", .value = "application/grpc" },
@@ -758,6 +757,16 @@ pub fn Mux(comptime runtime: Runtime) type {
 
         // -- the request -------------------------------------------------
 
+        /// The `:scheme` every stream on this slot's connection carries —
+        /// a probe's and a proxied request's alike: `https` exactly when
+        /// the cluster dials its origins over TLS (RFC 9113 §8.3.1).
+        fn schemeOf(server: *const ServerType, slot: *const Slot) []const u8 {
+            assert(slot.cluster_index < server.config.clusters.len);
+            const cluster = &server.config.clusters[slot.cluster_index];
+            assert(cluster.protocol.http2());
+            return if (cluster.tls != null) "https" else "http";
+        }
+
         /// Open the waiting legs whose heads have arrived, in order, while
         /// the session can open a stream.
         fn openWaiting(server: *ServerType, slot: *Slot) void {
@@ -784,7 +793,7 @@ pub fn Mux(comptime runtime: Runtime) type {
             const head = leg.send.bytes;
             assert(head.len >= 1);
             const scratch = &server.h2_origin_scratch;
-            const request = origin.requestFields(head, "http", &scratch.headers, &.{
+            const request = origin.requestFields(head, schemeOf(server, slot), &scratch.headers, &.{
                 .fields = scratch.fields,
                 .bytes = scratch.bytes,
             }) catch {
