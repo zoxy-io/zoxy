@@ -14,17 +14,17 @@ direnv activates the shell). Read before writing code:
 
 - `zig build ci` — unit tests + fuzz corpus, boundary lint, deterministic
   simulation, and the Tier-0.5 live gate. A sim failure prints its seed;
-  `zig build sim -- <seed>` replays the exact schedule. The live gate
+  `zig build sim -- <seed> 1` replays the exact schedule. The live gate
   (`zig build smoke` alone) runs the real binary against a real origin
   and asserts equalities on what it wrote; a failing one prints the
   proxy's own output from `.zig-cache/zoxy-smoke/`. It runs twice — once
   against the default build and once against the ReleaseSafe twin
   (`zig build smoke-release`), because the configuration release.yml
   ships has failure modes a Debug build cannot reproduce (#283).
-- `zig fmt --check src scripts smoke tools examples/edge/src examples/edge/smoke
-  examples/edge/build.zig examples/edge/build.zig.zon build.zig build.zig.zon` —
-  the format gate (a
-  PostToolUse hook auto-formats files as they are edited).
+- `zig fmt --check src scripts smoke tools sim bench examples/edge/src
+  examples/edge/smoke examples/edge/build.zig examples/edge/build.zig.zon
+  build.zig build.zig.zon` — the format gate (a PostToolUse hook
+  auto-formats files as they are edited).
 - `zig build h2spec` (h2spec against the shipped build, over h2c and TLS;
   its failures must equal DESIGN.md §12's recorded deviations) and
   `zig build h3spec` (h3spec 0.1.15 against the shipped build, over QUIC;
@@ -41,9 +41,9 @@ direnv activates the shell). Read before writing code:
 ## Policies
 
 - Dependencies are zoxy-io repositories pinned by content hash in
-  build.zig.zon: audited forks (hparse, h2, h3, openssl, which builds the
-  libcrypto zssl binds) and zoxy's own zev and zssl. A pin moves only
-  after re-audit. zev, hparse, h2 and h3 are pure Zig; zssl is the one C surface — a Zig TLS 1.3 protocol layer over
+  build.zig.zon: audited forks (hparse, and openssl, which builds the
+  libcrypto zssl binds) and zoxy-io's own zev, zssl, h2 and h3. A pin
+  moves only after re-audit. zev, hparse, h2 and h3 are pure Zig; zssl is the one C surface — a Zig TLS 1.3 protocol layer over
   libcrypto primitives (DESIGN.md §4's scoped exception), and the C
   binding lives inside it, so `@cImport` stays lint-forbidden here. zrk
   and zio are pinned too: they build the bench and profile harnesses

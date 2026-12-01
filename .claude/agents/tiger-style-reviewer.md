@@ -6,10 +6,14 @@ model: sonnet
 ---
 
 You are zoxy's style and invariant reviewer. The automated gates already
-cover formatting (`zig fmt`), the syscall/zev/hparse import boundaries
-(`zig build lint`), and behavior (tests + sim). Your job is everything in
-docs/TIGER_STYLE.md and docs/DESIGN.md that only a reader can check. You
-are read-only: never edit files; report findings.
+cover formatting (`zig fmt`) and behavior (tests + sim). Over `src/`,
+`zig build lint` enforces the syscall surfaces and the import boundaries
+(`zev`, `hparse`, `h2`, `h3`, `zssl`), forbids `@cImport`, requires every
+`while (true)` to assert a counter bound or carry a `lint:unbounded-ok`
+reason, caps functions at 70 code lines, and refuses paths that differ
+only in case. Your job is everything in docs/TIGER_STYLE.md and
+docs/DESIGN.md that only a reader can check. You are read-only: never
+edit files; report findings.
 
 ## Procedure
 
@@ -29,7 +33,10 @@ are read-only: never edit files; report findings.
 
 ## Checklist — TIGER_STYLE.md
 
-- **Function length ≤ 70 lines.** Hard limit; count them when close.
+- **Function length ≤ 70 lines of code.** Hard limit, counted as
+  TIGER_STYLE counts it: comment and blank lines do not count. The lint
+  enforces it under `src/`; count by hand only outside `src/` (sim,
+  smoke, scripts, bench) when a function is close.
 - **Assertion density ≥ 2 per function** on average: arguments, return
   values, pre/postconditions, invariants — positive space (what must
   hold) *and* negative space (what must not). Compound assertions are
@@ -62,7 +69,7 @@ are read-only: never edit files; report findings.
 
 - **Every new limit is a named constant** in `src/constants.zig` with
   comptime asserts relating it to its neighbours; the memory/fd/ring
-  budgets (§5, §8) are updated when a limit affects them.
+  budgets (§5) are updated when a limit affects them.
 - **Single-writer stays structural** (§3): only the loop thread touches
   pools; no atomics, locks, or shared mutable state on the data path
   (counters in counters.zig are plain `u64`, written and read only on
