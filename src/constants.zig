@@ -1074,9 +1074,9 @@ pub const health_probe_ops_max: u32 = 3;
 /// Sixteen because the cost is a rounding error and the benefit is the
 /// whole gap: it prices 48 ring ops (16 × `health_probe_ops_max`) out of
 /// the ⅞-CQ budget `conn_slots_max` is derived from, 45 more than the
-/// serial sweep's one probe, which costs that ceiling eleven slots —
-/// while turning ten black-holed endpoints at a 5 s budget from 50 s of
-/// added sweep into 5 s.
+/// serial sweep's one probe, so the ceiling is eleven slots lower — while
+/// turning ten black-holed endpoints at a 5 s budget from 50 s of added
+/// sweep into 5 s.
 pub const health_probe_concurrency_max: u32 = 16;
 
 /// How many probes a given config's prober actually runs: one per
@@ -2200,8 +2200,8 @@ comptime {
     assert(request_body_bytes_default >= 1);
     assert(request_body_bytes_default <= request_body_bytes_max);
     // The head-read budget sits between the dial budget and the idle
-    // window (§4, §5): the first byte re-bases the idle deadline *down* to
-    // this, and the dial re-bases the head deadline *down* to
+    // window (§4, §5): the first partial head re-bases the idle deadline
+    // *down* to this, and the dial re-bases the head deadline *down* to
     // `connect_ms`. The armed timer never moves earlier on its own, so
     // each handoff is a narrowing a re-base pays for; `validateTimeouts`
     // refuses an operator's inversion, and these pin the defaults.

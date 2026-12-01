@@ -60,8 +60,9 @@ pub const Config = struct {
     /// Distinct from `idle_timeout_ms`, which bounds a *quiet* connection
     /// — the two want opposite values, and one number serving both meant
     /// the head-read budget inherited whatever the keep-alive window was
-    /// tuned to. Rebased down from the idle deadline at the first byte,
-    /// and down again to `connect_timeout_ms` at the dial.
+    /// tuned to. Rebased down from the idle deadline at the first partial
+    /// head (`installHeadBudget`), and down again to `connect_timeout_ms`
+    /// at the dial.
     ///
     /// No struct default, on the same terms as `request_timeout_ms`: the
     /// loader *derives* one from this config's own neighbours, and a flat
@@ -4884,10 +4885,10 @@ fn validateTunnelTimeout(tunnel_ms: u32) ValidationError!void {
 /// Both exist for the reason `connect_ms < idle_ms` does: the single lazy
 /// timer never moves *earlier* on its own once armed (§4) — a later
 /// target is honoured by re-arming for the remainder, an earlier one only
-/// by a re-base. The first byte re-bases the idle deadline down to the
-/// head budget, and the dial re-bases the head budget down to the connect
-/// one — so a head budget above `idle_ms` would never take effect (the
-/// read is held to the tighter of the two), and one at or below
+/// by a re-base. The first partial head re-bases the idle deadline down
+/// to the head budget, and the dial re-bases the head budget down to the
+/// connect one — so a head budget above `idle_ms` would never take effect
+/// (the read is held to the tighter of the two), and one at or below
 /// `connect_ms` would turn the dial's re-base from the narrowing it is
 /// written for into a lengthening. Rejected rather than clamped, like its
 /// sibling: a config that reads one way and behaves another is what these
