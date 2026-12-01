@@ -125,25 +125,6 @@ fn keepServerKey(client: *QuicClient) void {
     client.server_key_bytes = @intCast(key.len);
 }
 
-/// Copy a NewSessionTicket out, with the PSK it opens to (RFC 8446
-/// §4.6.1), derived now while the session that issued it is alive. One
-/// past the identity's room is not kept, as the TCP test client keeps
-/// none.
-fn keepTicket(client: *QuicClient, issued: *const zssl.ClientHandshake.Ticket) void {
-    assert(client.ticket.identity_bytes == 0);
-    if (issued.ticket.len > client.ticket.identity.len) return;
-    assert(issued.ticket.len >= 1);
-    var psk_buffer: [zssl.cipher_suite.hash_bytes_max]u8 = undefined;
-    const psk = client.hs.resumptionPsk(issued.nonce, &psk_buffer);
-    assert(psk.len == 32 or psk.len == 48);
-    @memcpy(client.ticket.identity[0..issued.ticket.len], issued.ticket);
-    client.ticket.identity_bytes = @intCast(issued.ticket.len);
-    @memset(&client.ticket.psk, 0);
-    @memcpy(client.ticket.psk[0..psk.len], psk);
-    client.ticket.psk_bytes = @intCast(psk.len);
-    client.ticket.obfuscated_age = issued.age_add;
-}
-
 pub fn deinit(client: *QuicClient) void {
     client.hs.deinit();
 }
@@ -163,7 +144,7 @@ pub fn deliver(client: *QuicClient, level: Engine.QuicLevel, bytes: []const u8, 
                 client.tickets += 1;
                 // The first only: a server issues several, and they are
                 // interchangeable.
-                if (client.ticket.identity_bytes == 0) client.keepTicket(&issued);
+                if (client.ticket.identity_bytes == 0) _ = client.ticket.capture(&client.hs, &issued);
             },
             .connected => {
                 assert(!client.connected);

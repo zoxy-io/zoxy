@@ -85,6 +85,30 @@ pub const SessionTicket = struct {
             .psk_bytes = ticket.psk_bytes,
         };
     }
+
+    /// Copy a NewSessionTicket out of `hs`, with the PSK it opens to (RFC
+    /// 8446 §4.6.1), derived now while the session that issued it is
+    /// alive — for this client and the QUIC one alike. One past the
+    /// identity's room is not kept: false, and the ticket stays empty.
+    pub fn capture(
+        ticket: *SessionTicket,
+        hs: *const zssl.ClientHandshake,
+        issued: *const zssl.ClientHandshake.Ticket,
+    ) bool {
+        assert(ticket.identity_bytes == 0);
+        if (issued.ticket.len > ticket.identity.len) return false;
+        assert(issued.ticket.len >= 1);
+        var psk_buffer: [zssl.cipher_suite.hash_bytes_max]u8 = undefined;
+        const psk = hs.resumptionPsk(issued.nonce, &psk_buffer);
+        assert(psk.len == 32 or psk.len == 48);
+        @memcpy(ticket.identity[0..issued.ticket.len], issued.ticket);
+        ticket.identity_bytes = @intCast(issued.ticket.len);
+        @memset(&ticket.psk, 0);
+        @memcpy(ticket.psk[0..psk.len], psk);
+        ticket.psk_bytes = @intCast(psk.len);
+        ticket.obfuscated_age = issued.age_add;
+        return true;
+    }
 };
 
 /// zoxy seals its own tickets at `Tickets.ticket_bytes`, comfortably
@@ -700,17 +724,8 @@ pub fn TestClient(comptime IoType: type) type {
         /// that issued the ticket to still be the live one.
         fn captureTicket(client: *Self, issued: *const zssl.ClientHandshake.Ticket) void {
             assert(!client.ticket_captured);
-            if (issued.ticket.len > ticket_identity_bytes_max) return;
-            var psk_buffer: [zssl.cipher_suite.hash_bytes_max]u8 = undefined;
-            const psk = client.hs.resumptionPsk(issued.nonce, &psk_buffer);
-            assert(psk.len == 32 or psk.len == 48);
-            @memcpy(client.ticket.identity[0..issued.ticket.len], issued.ticket);
-            client.ticket.identity_bytes = @intCast(issued.ticket.len);
-            @memset(&client.ticket.psk, 0);
-            @memcpy(client.ticket.psk[0..psk.len], psk);
-            client.ticket.psk_bytes = @intCast(psk.len);
-            client.ticket.obfuscated_age = issued.age_add;
-            client.ticket_captured = true;
+            client.ticket_captured = client.ticket.capture(&client.hs, issued);
+            if (client.ticket_captured) assert(client.ticket.identity_bytes == issued.ticket.len);
         }
 
         fn feed(client: *Self, wire: []const u8) !void {

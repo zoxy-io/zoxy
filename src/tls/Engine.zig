@@ -533,8 +533,17 @@ fn chooseCertificate(engine: *Engine) void {
         .invalid => .{ .server_name = null },
         .ok => |hello| hello,
     };
+    engine.chooseFor(&hello);
+}
+
+/// The choice itself, once a hello is parsed — over TCP or QUIC alike:
+/// select by `hello` and, unless the default won, restart the handshake
+/// under the chosen certificate.
+fn chooseFor(engine: *Engine, hello: *const client_hello.Hello) void {
+    assert(!engine.certificate_chosen);
+    assert(engine.chosen_certificate == 0);
     engine.certificate_chosen = true;
-    const chosen = certificate_set.select(engine.certificates, &hello);
+    const chosen = certificate_set.select(engine.certificates, hello);
     assert(chosen < engine.certificates.len);
     if (chosen == 0) return;
     engine.chosen_certificate = chosen;
@@ -615,20 +624,14 @@ fn chooseQuicCertificate(engine: *Engine, hello_message: []const u8) void {
         .invalid => .{ .server_name = null },
         .ok => |hello| hello,
     };
-    engine.certificate_chosen = true;
-    const chosen = certificate_set.select(engine.certificates, &hello);
-    assert(chosen < engine.certificates.len);
-    if (chosen == 0) return;
-    engine.chosen_certificate = chosen;
-    engine.hs.deinit();
-    engine.startHandshake(engine.certificates[chosen].credentials);
+    engine.chooseFor(&hello);
 }
 
 /// A NewSessionTicket for a QUIC client (#449): the bare message, which
 /// the caller frames as CRYPTO at the application level at once — it
 /// lives in the engine's `out` buffer, valid only until the engine's next
-/// call. Sealed exactly as `sendSessionTicket` seals one over TCP, and
-/// never with early data.
+/// call. Made by `newSessionTicket`, as `sendSessionTicket`'s is over TCP,
+/// and never with early data.
 pub fn quicSessionTicket(
     engine: *Engine,
     ticket_nonce: []const u8,
@@ -638,19 +641,7 @@ pub fn quicSessionTicket(
     assert(engine.isQuic());
     assert(engine.isConnected());
     assert(ticket_nonce.len >= 1);
-    const tickets = engine.tickets orelse return error.NoTicketKeys;
-    var psk_buffer: [Tickets.psk_bytes_max]u8 = undefined;
-    const psk = engine.hs.resumptionPsk(ticket_nonce, &psk_buffer);
-    var ticket: [Tickets.ticket_bytes]u8 = undefined;
-    const sealed = try tickets.seal(&ticket, psk, engine.hs.cipherSuite(), engine.now_unix, seal_nonce);
-    const message = try engine.hs.sendNewSessionTicket(&.{
-        .lifetime_s = constants.tls_ticket_lifetime_s,
-        .age_add = age_add,
-        .ticket_nonce = ticket_nonce,
-        .ticket = sealed,
-    }, &engine.out);
-    assert(message.len >= 1);
-    return message;
+    return engine.newSessionTicket(ticket_nonce, age_add, seal_nonce);
 }
 
 /// Where the next read's ciphertext goes. Reading straight into the
@@ -810,26 +801,35 @@ pub fn sendSessionTicket(
     assert(engine.isConnected());
     assert(ticket_nonce.len >= 1);
     assert(engine.outboundRoom() >= session_ticket_record_bytes_max);
-    const tickets = engine.tickets orelse return error.NoTicketKeys;
+    const wire = try engine.newSessionTicket(ticket_nonce, age_add, seal_nonce);
+    engine.stage(wire);
+}
 
+/// One NewSessionTicket, over either transport: this session's
+/// resumption PSK derived and sealed into a ticket only this server can
+/// open, and the message zssl makes of it — a sealed record over TCP, a
+/// bare message for QUIC's CRYPTO — in `out` until the engine's next call.
+fn newSessionTicket(
+    engine: *Engine,
+    ticket_nonce: []const u8,
+    age_add: u32,
+    seal_nonce: [Tickets.nonce_bytes]u8,
+) ![]const u8 {
+    assert(engine.isConnected());
+    assert(ticket_nonce.len >= 1);
+    const tickets = engine.tickets orelse return error.NoTicketKeys;
     var psk_buffer: [Tickets.psk_bytes_max]u8 = undefined;
     const psk = engine.hs.resumptionPsk(ticket_nonce, &psk_buffer);
     var ticket: [Tickets.ticket_bytes]u8 = undefined;
-    const sealed = try tickets.seal(
-        &ticket,
-        psk,
-        engine.hs.cipherSuite(),
-        engine.now_unix,
-        seal_nonce,
-    );
-    const wire = try engine.hs.sendNewSessionTicket(&.{
+    const sealed = try tickets.seal(&ticket, psk, engine.hs.cipherSuite(), engine.now_unix, seal_nonce);
+    const message = try engine.hs.sendNewSessionTicket(&.{
         .lifetime_s = constants.tls_ticket_lifetime_s,
         .age_add = age_add,
         .ticket_nonce = ticket_nonce,
         .ticket = sealed,
     }, &engine.out);
-    assert(wire.len > 0);
-    engine.stage(wire);
+    assert(message.len >= 1);
+    return message;
 }
 
 /// True when this handshake resumed a previous session rather than
