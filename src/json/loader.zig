@@ -4427,10 +4427,10 @@ test "config: an sni table reaches only clusters an l4 relay can speak to" {
     const timeouts = "\"timeouts\":{\"connect_ms\":1,\"idle_ms\":2,\"drain_deadline_ms\":1}}";
     try expectParseError(error.ClusterH2cOnL4Listener, routes ++ "\"clusters\":{" ++ plain ++
         ",\"origin\":{\"endpoints\":[\"127.0.0.1:3\"],\"protocol\":\"h2c\"}}," ++ timeouts);
-    try expectH2ParseError(error.ClusterTlsOnL4Listener, routes ++ "\"clusters\":{" ++ plain ++
+    try expectParseError(error.ClusterTlsOnL4Listener, routes ++ "\"clusters\":{" ++ plain ++
         ",\"origin\":{\"endpoints\":[\"127.0.0.1:3\"]," ++
         "\"tls\":{\"server_name\":\"origin.zoxy.test\",\"ca\":{\"path\":\"/ca.pem\"}}}}," ++ timeouts);
-    try expectH2ParseError(error.ClusterH2cOnL4Listener, routes ++ "\"clusters\":{" ++ plain ++
+    try expectParseError(error.ClusterH2cOnL4Listener, routes ++ "\"clusters\":{" ++ plain ++
         ",\"origin\":{\"endpoints\":[\"127.0.0.1:3\"],\"protocol\":\"h2\"," ++
         "\"tls\":{\"server_name\":\"origin.zoxy.test\",\"ca\":{\"path\":\"/ca.pem\"}}}}," ++ timeouts);
 }
@@ -8324,12 +8324,6 @@ const TestCaFiles = struct {
     const source: FileSource = .{ .read = read };
 };
 
-fn expectH2ParseError(expected: ParseError, json_bytes: []const u8) !void {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    try std.testing.expectError(expected, parseWithFiles(arena_state.allocator(), json_bytes, TestCaFiles.source));
-}
-
 test "config: a listener may hold more certificates, counted across the process (#297)" {
     const tail = "\"http\":{\"cluster\":\"a\"}}],\"clusters\":{\"a\":{\"endpoints\":[\"127.0.0.1:2\"]}}," ++
         "\"timeouts\":{\"connect_ms\":1,\"idle_ms\":2,\"drain_deadline_ms\":1}}";
@@ -8399,9 +8393,9 @@ test "config: a listener's client_ca is read at load, required unless it says op
         const parsed = try parseWithFiles(arena_state.allocator(), head ++ tail, TestCaFiles.source);
         try std.testing.expect(parsed.listeners[0].tls.?.client_ca == null);
     }
-    try expectH2ParseError(error.ListenerTlsClientVerifyUnknown, head ++ ",\"client_ca\":{\"path\":\"/client-ca.pem\",\"verify\":\"maybe\"}" ++ tail);
-    try expectH2ParseError(error.ListenerTlsClientCaUnreadable, head ++ ",\"client_ca\":{\"path\":\"/missing.pem\"}" ++ tail);
-    try expectH2ParseError(error.ListenerTlsClientCaInvalid, head ++ ",\"client_ca\":{\"path\":\"/garbage.pem\"}" ++ tail);
+    try expectParseError(error.ListenerTlsClientVerifyUnknown, head ++ ",\"client_ca\":{\"path\":\"/client-ca.pem\",\"verify\":\"maybe\"}" ++ tail);
+    try expectParseError(error.ListenerTlsClientCaUnreadable, head ++ ",\"client_ca\":{\"path\":\"/missing.pem\"}" ++ tail);
+    try expectParseError(error.ListenerTlsClientCaInvalid, head ++ ",\"client_ca\":{\"path\":\"/garbage.pem\"}" ++ tail);
 }
 
 test "config: an h2 cluster names the server its origins prove and the CA they reach, read at load (§7)" {
@@ -8421,20 +8415,20 @@ test "config: an h2 cluster names the server its origins prove and the CA they r
         try std.testing.expect(parsed.limits.h2_origin_connections >= 1);
     }
     // h2 is TLS's, and h2c is not.
-    try expectH2ParseError(error.ClusterH2WithoutTls, head ++ "\"protocol\":\"h2\"" ++ tail);
-    try expectH2ParseError(error.ClusterTlsOnH2c, head ++ "\"protocol\":\"h2c\"," ++ tls ++ tail);
+    try expectParseError(error.ClusterH2WithoutTls, head ++ "\"protocol\":\"h2\"" ++ tail);
+    try expectParseError(error.ClusterTlsOnH2c, head ++ "\"protocol\":\"h2c\"," ++ tls ++ tail);
     // A name that is no DNS name, a bundle that cannot be read, or holds
     // no certificate.
     inline for (.{ "", "10.0.0.1", "bad_name.test", "-a.test", "a..test" }) |name| {
-        try expectH2ParseError(error.ClusterTlsServerNameInvalid, head ++ "\"protocol\":\"h2\"," ++
+        try expectParseError(error.ClusterTlsServerNameInvalid, head ++ "\"protocol\":\"h2\"," ++
             "\"tls\":{\"server_name\":\"" ++ name ++ "\",\"ca\":{\"path\":\"/ca.pem\"}}" ++ tail);
     }
-    try expectH2ParseError(error.ClusterTlsCaUnreadable, head ++ "\"protocol\":\"h2\"," ++
+    try expectParseError(error.ClusterTlsCaUnreadable, head ++ "\"protocol\":\"h2\"," ++
         "\"tls\":{\"server_name\":\"origin.zoxy.test\",\"ca\":{\"path\":\"/missing.pem\"}}" ++ tail);
-    try expectH2ParseError(error.ClusterTlsCaInvalid, head ++ "\"protocol\":\"h2\"," ++
+    try expectParseError(error.ClusterTlsCaInvalid, head ++ "\"protocol\":\"h2\"," ++
         "\"tls\":{\"server_name\":\"origin.zoxy.test\",\"ca\":{\"path\":\"/garbage.pem\"}}" ++ tail);
     // The libcrypto heap holds every TLS session: listeners' and origins'.
-    try expectH2ParseError(error.LimitUpstreamH2TlsOverEngines, head ++ "\"protocol\":\"h2\"," ++ tls ++
+    try expectParseError(error.LimitUpstreamH2TlsOverEngines, head ++ "\"protocol\":\"h2\"," ++ tls ++
         "}},\"limits\":{\"upstream_h2_connections\":4096}," ++
         "\"timeouts\":{\"connect_ms\":1,\"idle_ms\":2,\"drain_deadline_ms\":1}}");
 }
@@ -8470,19 +8464,19 @@ test "config: an HTTPS cluster verifies its origins over HTTP/1.1, sized and ref
     }
     // The prober speaks no TLS; an l4 listener and a tunnel would carry the
     // socket around the session.
-    try expectH2ParseError(error.ClusterTlsHttpCheck, listener ++ cluster_head ++ tls ++
+    try expectParseError(error.ClusterTlsHttpCheck, listener ++ cluster_head ++ tls ++
         ",\"check\":{\"type\":\"http\",\"path\":\"/health\"}}}," ++ timeouts ++ "}");
-    try expectH2ParseError(error.ClusterTlsOnL4Listener, "{\"listeners\":[{\"bind\":\"127.0.0.1:1\"," ++
+    try expectParseError(error.ClusterTlsOnL4Listener, "{\"listeners\":[{\"bind\":\"127.0.0.1:1\"," ++
         "\"l4\":{\"cluster\":\"a\"}}]," ++ cluster_head ++ tls ++ "}}," ++ timeouts ++ "}");
-    try expectH2ParseError(error.ClusterTlsWithUpgrades, "{\"listeners\":[{\"bind\":\"127.0.0.1:1\"," ++
+    try expectParseError(error.ClusterTlsWithUpgrades, "{\"listeners\":[{\"bind\":\"127.0.0.1:1\"," ++
         "\"http\":{\"cluster\":\"a\",\"upgrades\":{\"websocket\":true}}}]," ++ cluster_head ++ tls ++
         "}}," ++ timeouts ++ ",\"limits\":{\"tunnels\":4}}");
     // The session pool is the HTTPS clusters', within the slots and the heap.
-    try expectH2ParseError(error.LimitUpstreamTlsSessionsWithoutTls, listener ++ cluster_head ++
+    try expectParseError(error.LimitUpstreamTlsSessionsWithoutTls, listener ++ cluster_head ++
         "\"protocol\":\"http1\"}}," ++ timeouts ++ ",\"limits\":{\"upstream_tls_sessions\":2}}");
-    try expectH2ParseError(error.LimitUpstreamTlsSessionsOverUpstreamSlots, https ++
+    try expectParseError(error.LimitUpstreamTlsSessionsOverUpstreamSlots, https ++
         ",\"limits\":{\"upstream_slots\":4,\"upstream_tls_sessions\":5}}");
-    try expectH2ParseError(error.LimitUpstreamTlsOverEngines, "{\"listeners\":[{\"bind\":\"127.0.0.1:1\"," ++
+    try expectParseError(error.LimitUpstreamTlsOverEngines, "{\"listeners\":[{\"bind\":\"127.0.0.1:1\"," ++
         "\"http\":{\"cluster\":\"a\"},\"tls\":{\"cert\":\"/c.pem\",\"key\":\"/k.pem\"}}]," ++
         cluster_head ++ tls ++ "}}," ++ timeouts ++
         ",\"limits\":{\"tls_engines\":1000,\"upstream_slots\":1024,\"upstream_tls_sessions\":100}}");
