@@ -1,7 +1,8 @@
-//! The h1 → h2 boundary for responses (#275): the HTTP/1.1 response head
-//! the exchange rendered for its client, read back by
-//! `parser.parseResponseHead` and said again as the field section HTTP/2
-//! sends — the mirror of `downgrade.zig`, and for the same reason.
+//! The h1 → h2 boundary for responses (#275), and h1 → h3 (#449): the
+//! HTTP/1.1 response head the exchange rendered for its client, read back
+//! by `parser.parseResponseHead` and said again as the field section
+//! HTTP/2 sends — and HTTP/3 too, QPACK-encoded where HTTP/2 HPACK-encodes
+//! it. The mirror of `downgrade.zig`, and for the same reason.
 //!
 //! The exchange already renders a response head with every §7 decision
 //! applied: the origin's hop-by-hop fields stripped, the listener's

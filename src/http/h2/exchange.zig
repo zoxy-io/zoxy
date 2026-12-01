@@ -1,6 +1,10 @@
-//! An HTTP/2 stream's exchange (#275): the request a `.request` event
-//! delivered, run through §7 on a shared stream slot, and the answer the
-//! exchange gives handed back to the session as frames.
+//! A multiplexed stream's exchange, HTTP/2's (#275) and HTTP/3's (#449):
+//! the request a stream opened with — a `.request` event, or HTTP/3's
+//! HEADERS — run through §7 on a shared stream slot, and the answer the
+//! exchange gives handed back to the session as frames. The few calls
+//! that ask the session differ by protocol: HTTP/3's are
+//! `../h3/exchange.zig`'s, as is opening its requests. Where the two
+//! differ, what follows describes HTTP/2's.
 //!
 //! The exchange itself is the HTTP/1.1 one, unchanged. Its request is the
 //! head `downgrade.zig` writes out and the HTTP/1.1 parser reads back, so
@@ -46,8 +50,8 @@ const Io = @import("../../io/io.zig");
 const hpack = h2.hpack;
 const assert = std.debug.assert;
 
-/// Where a rendered head is mapped to the field section HTTP/2 sends
-/// (`response.Out`): room for every header the parser admits and the
+/// Where a rendered head is mapped to the field section HTTP/2 or HTTP/3
+/// sends (`response.Out`): room for every header the parser admits and the
 /// `:status` before them, for the lowercased names of a head as long as a
 /// head buffer, and for the parse that reads the head back — its own, not
 /// the server's header scratch, which the request's §7 pass holds while a
@@ -82,7 +86,8 @@ pub const Scratch = struct {
         return scratch;
     }
 
-    /// A deployment that speaks no HTTP/2 reserves none.
+    /// A deployment where no shared stream can run — no listener speaks
+    /// HTTP/2 or HTTP/3 — reserves none.
     pub const empty: Scratch = .{ .fields = &.{}, .bytes = &.{}, .headers = undefined, .lent = false };
 
     fn lend(scratch: *Scratch) response.Out {

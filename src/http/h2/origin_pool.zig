@@ -1,6 +1,7 @@
-//! HTTP/2 to an origin (§7): a cluster that speaks `h2c` is reached over a
-//! pooled connection that many exchanges share, each on a stream of its
-//! own, rather than over a socket leased to one exchange at a time.
+//! HTTP/2 to an origin (§7): a cluster that speaks `h2c`, or `h2` over
+//! TLS, is reached over a pooled connection that many exchanges share,
+//! each on a stream of its own, rather than over a socket leased to one
+//! exchange at a time.
 //!
 //! The exchange does not learn it. Its upstream half is the HTTP/1.1 one,
 //! ops and all: it sends a rendered request head and a framed body, and
@@ -20,7 +21,7 @@
 //! A leg's op completes on the exchange's own completion, through a
 //! zero-delay timer, never inside the call that armed it: whatever an
 //! exchange arms delivers on a later tick, as a socket op would, so the
-//! ring charge per exchange is the one it always had (§8).
+//! ring charge per exchange is the one it always had (§5).
 //!
 //! What arrives for a stream is staged in a buffer of the leg's own, so a
 //! connection is never held for one stream's slow client: the stream's

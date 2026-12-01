@@ -215,8 +215,8 @@ pub const Rule = struct {
 /// collapsed to one op plus the (config-validated) name and value. The
 /// renderer suppresses source copies of a `set`/`remove` name and appends
 /// a line for each `set`/`add`; `value` is unused for a `remove`. This is
-/// the render's input contract — `collectHeaderEdits` produces it from the
-/// rules a request matched.
+/// the render's input contract — `collectForward` and `collectResponseEdits`
+/// produce it from the rules a request or a response matched.
 pub const AppliedHeaderEdit = struct {
     kind: Kind,
     name: []const u8,
@@ -332,7 +332,7 @@ fn responseMatches(match: ResponseMatch, view: ResponseView) bool {
 /// responses that make sense as a policy verdict. This array is the single
 /// source of truth: config rejects any other value at load, the proxy's
 /// filter-reject dispatch matches on exactly this set, and
-/// `shed.staticResponse` must support each. Extend it in one place.
+/// `shed.staticTemplate` must support each. Extend it in one place.
 pub const reject_statuses = [_]u16{ 400, 403, 404, 429 };
 
 pub fn isRejectStatus(status: u16) bool {
