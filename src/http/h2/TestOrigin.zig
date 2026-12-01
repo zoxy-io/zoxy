@@ -474,9 +474,9 @@ pub fn TestOriginSized(comptime IoType: type, comptime conns_max_value: u32) typ
             }
         };
 
-        /// Listen on `address`, the sessions' buffers carved from `arena`.
-        /// Listen on `address`: an IP port, or a socket path for a
-        /// scenario whose endpoint is one (#303).
+        /// Listen on `address` — an IP port, or a socket path for a
+        /// scenario whose endpoint is one (#303) — the sessions' buffers,
+        /// and the TLS servers where `tls` is set, carved from `arena`.
         pub fn start(origin: *Self, arena: std.mem.Allocator, io: *IoType, address: *const Io.Address) !void {
             origin.io = io;
             if (origin.tls) {

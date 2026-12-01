@@ -539,11 +539,6 @@ const Staging = struct {
     }
 };
 
-/// Appends every end-to-end header as `Name: value\r\n`, preserving the
-/// sender's name casing and value bytes. A §7 filter `set`/`remove` edit
-/// suppresses the source copies of its name; each `set`/`add` edit then
-/// appends its own line after the surviving source headers. Bounded by
-/// `headers_max` and `header_edits_max`.
 /// Which proxy-written headers are replacing their inbound copies on
 /// this hop (§7). Each is `true` only where the caller has already
 /// written, or is about to write, its own line — so the header reaches
@@ -596,6 +591,11 @@ const Suppress = struct {
     }
 };
 
+/// Appends every end-to-end header as `Name: value\r\n`, preserving the
+/// sender's name casing and value bytes. A §7 filter `set`/`remove` edit
+/// suppresses the source copies of its name; each `set`/`add` edit then
+/// appends its own line after the surviving source headers. Bounded by
+/// `headers_max` and `edits_max`.
 fn appendEndToEndHeaders(
     staging: *Staging,
     headers: []const parser.Header,
