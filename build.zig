@@ -54,14 +54,15 @@ pub fn build(b: *std.Build) void {
     build_options.addOption([]const u8, "version", zoxy_version);
     build_options.addOption([]const u8, "build_id", resolveBuildId(b));
 
-    // Release builds link libcrypto statically; everything else links the
-    // shared one its shell provides. See `static_link` for why the
-    // distinction is not cosmetic, and for why the *choice of libcrypto*
-    // is made through pkg-config rather than here.
-    static_link = b.option(
+    // The Linux release artifacts link the whole executable statically,
+    // libc included, so the binary needs nothing on the box it lands on
+    // (see the executable's `.linkage` below). libcrypto is not what this
+    // decides: `linkLibcrypto` links the Zig-built archive into every
+    // build, so it is static either way.
+    const static_link = b.option(
         bool,
         "static",
-        "link the executable statically, libcrypto included (release artifacts)",
+        "link the executable statically, libc included (release artifacts)",
     ) orelse false;
 
     // zev, the event loop (DESIGN.md §4), pinned by content hash to a
@@ -218,9 +219,8 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run zoxy");
     run_step.dependOn(&run_command.step);
 
-    // The four test gates of DESIGN.md §9 exist as steps from the first
-    // commit; a step whose harness has not landed yet is inert and says so
-    // in its description. A feature without its gate is not done.
+    // The gates of DESIGN.md §9 are steps below, and `ci` gathers the
+    // per-change ones. A feature without its gate is not done.
     const lint_exe = b.addExecutable(.{
         .name = "zoxy-lint",
         .root_module = b.createModule(.{
@@ -601,14 +601,17 @@ pub fn build(b: *std.Build) void {
     ci_step.dependOn(tls_heap_proof_step);
     ci_step.dependOn(lint_step);
     ci_step.dependOn(sim_step);
-    // Every platform. On its first CI run the gate found that the macOS
-    // leg answered *nothing* to its first L7 request — accepted, then
-    // closed with no response and no diagnostic (#184). The cause was
+    // Every platform `ci` runs on. On its first CI run the gate found that
+    // the macOS leg answered *nothing* to its first L7 request — accepted,
+    // then closed with no response and no diagnostic (#184). The cause was
     // `nowWallNs` reading CLOCK_REALTIME through the Linux-kernel ABI on a
     // libc-linked build, so a garbage timespec tripped an assert on the
     // first logged request; the read now goes through `posix.system` like
-    // every other syscall here. This unconditional line is that fix's
-    // acceptance test — kqueue's failure modes only surface at runtime.
+    // every other syscall here. kqueue's failure modes only surface at
+    // runtime, and CI no longer runs `ci` on macOS (its `backends` job
+    // only compiles kqueue), so this line is that fix's acceptance test
+    // wherever a developer runs `ci` on a Mac; release.yml's macOS legs
+    // run the artifact.
     ci_step.dependOn(smoke_step);
     // And once more against the configuration that ships. This list ran
     // green on the change that gave zoxy a Zig-built libcrypto (#279) and
@@ -922,7 +925,7 @@ fn addBenchHarness(
 /// drives zrk load, and folds perf into a flamegraph — stays
 /// ReleaseFast, same reasoning as `addBenchHarness`. Linux-only —
 /// perf/flamegraph/nginx live in the dev shell. Tooling in Zig, not
-/// bash (TIGER_STYLE §Tooling).
+/// bash (TIGER_STYLE's Project policy).
 fn addProfileHarness(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
@@ -959,13 +962,15 @@ fn addProfileHarness(
                 //     error: file exists in modules 'zssl' and 'zssl0'
                 //     note: files must belong to only one module
                 //
-                // That reason is live again now that zrk pins the same
-                // zssl this file does: one TLS package reached from both
-                // sides at two optimize modes is exactly the collision
-                // above. It briefly had a second reason — while zrk still
-                // linked ztls over the pre-split openssl, the harness
-                // would have carried two pins of the same C library — and
-                // that is closed, but the first reason alone is enough.
+                // That reason is live: zrk pins the same h2 this file
+                // does (build.zig.zon), so the one codec package reached
+                // from both sides at two optimize modes is exactly the
+                // collision above, under h2's name. (Their zssl pins have
+                // since parted.) It briefly had a second reason — while
+                // zrk still linked ztls over the pre-split openssl, the
+                // harness would have carried two pins of the same C
+                // library — and that is closed, but the first reason
+                // alone is enough.
                 //
                 // Importing a leaf that depends on nothing but `std` keeps
                 // both optimize choices, which are deliberate, and takes
@@ -997,24 +1002,12 @@ fn addProfileHarness(
 /// `libcrypto.so.3` at runtime — that shipped unnoticed the moment TLS
 /// termination (#125) gave zoxy a C dependency. And pkg-config answers only
 /// for the host, so every other target failed to link, which is why
-/// release.yml builds natively on one runner per target and why
-/// x86_64-macos has been absent since 0.2.0.
+/// release.yml moved to one runner per target and why x86_64-macos was
+/// missing from 0.2.0 until #280 brought it back in 0.6.0.
 fn linkLibcrypto(module: *std.Build.Module, lib: *std.Build.Step.Compile) void {
     module.link_libc = true;
     module.linkLibrary(lib);
 }
-
-/// Set from `-Dstatic` in `build`, read where the executable is declared.
-/// A file global because that is the only other place it is needed and a
-/// parameter would have to travel through code that does not care.
-///
-/// This no longer decides anything about libcrypto. It used to matter that
-/// `-Dstatic` and pkg-config agreed, because pkg-config was the only lever
-/// that reached **ztls's** own `linkSystemLibrary("crypto")` inside a
-/// pinned dependency. `linkLibcrypto` now hands both halves the same
-/// Zig-built archive, so libcrypto is static on every build and
-/// `PKG_CONFIG_PATH` reaches nothing.
-var static_link: bool = false;
 
 /// The JSON front-end module over one build of the library (#417). One
 /// per library build, because the ReleaseSafe twin's front-end must reach

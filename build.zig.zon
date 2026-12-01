@@ -74,8 +74,8 @@
         // **A tag, v3.0.1, and still an exception to the paragraph
         // above.** The comparability rule wants this pin to match
         // zoxy-io/benchmark's, and it does not: the benchmark repo runs
-        // v2.4.2. So a local band measured today is **not comparable to a
-        // fleet number** until that repo moves. Read the nightly report,
+        // v3.0.5. So a local band measured today is **not comparable to a
+        // fleet number** until the two pins meet. Read the nightly report,
         // not a local figure, while this says so.
         //
         // It moved because it had to: no 2.x builds on Zig 0.17, and
@@ -90,16 +90,16 @@
         // both harnesses. A C surface in the *measurement* binaries, never
         // the proxy — no `src/` file imports zrk.
         //
-        // The two are two zssl commits apart: v3.0.1 pins 827c7e5, and
-        // this file moved to 5f5c582 for #271's server-side ALPN, then to
-        // 69fa0aa for zoxy-io/zssl#23, then to 10464cb for #449's QUIC
-        // mode, then to a0395bd for the client's cipher-suite offer (see the
-        // zssl record). Harmless for
-        // the reason it was harmless before: neither binary holds both —
-        // the harnesses link zrk's, the proxy under test is a separate
-        // process linking this one — and both reach the one
-        // zoxy-io/openssl 0377b65. Of the commits between them, 5f5c582
-        // touches only the server, which zrk never runs, and 69fa0aa
+        // The two are nine zssl commits apart, merges aside: v3.0.1 pins
+        // 827c7e5, and this file moved to 5f5c582 for #271's server-side
+        // ALPN, then to 69fa0aa for zoxy-io/zssl#23, then to 10464cb for
+        // #449's QUIC mode, then to a0395bd for the client's cipher-suite
+        // offer (see the zssl record). Harmless for the reason it was
+        // harmless before: neither binary holds both — the harnesses link
+        // zrk's, the proxy under test is a separate process linking this
+        // one — and both reach the one zoxy-io/openssl 0377b65. Of the
+        // commits between them, 5f5c582 touches only the server, which zrk
+        // never runs, and 69fa0aa
         // refuses a peer's RSA key of 8k+1 bits, which zrk's client never
         // meets: the bench serves only `cert.pem`, a P-256 leaf. 10464cb's
         // QUIC mode adds machines zrk's TCP path never calls, and refuses
@@ -489,9 +489,9 @@
         //
         // This is what buys back cross-compilation. `linkSystemLibrary("crypto")`
         // resolved libcrypto out of the *host's* nix store, so every target but
-        // the host's own failed to link — the reason release.yml builds natively
-        // on one runner per target, and the reason x86_64-macos has been absent
-        // since 0.2.0 for want of an Intel runner.
+        // the host's own failed to link — the reason release.yml moved to one
+        // runner per target, and the reason x86_64-macos was absent from 0.2.0
+        // for want of an Intel runner, until #280 cross-compiled it in 0.6.0.
         //
         // OpenSSL, not BoringSSL: the BoringSSL family has no
         // `CRYPTO_set_mem_functions`, so `tls/libcrypto_heap.zig`'s `install`
