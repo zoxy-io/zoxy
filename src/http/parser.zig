@@ -46,8 +46,10 @@ pub const Method = enum(u8) {
     extension,
 };
 
-/// HTTP/1.0 and HTTP/1.1 are served; anything else is malformed (§1
-/// defers HTTP/2 and beyond).
+/// HTTP/1.0 and HTTP/1.1 heads are parsed; any other version on a request
+/// line is malformed. HTTP/2 and HTTP/3 requests never arrive as one: their
+/// field sections are written out as HTTP/1.1 heads (`h2/downgrade.zig`)
+/// and parsed as such (§7).
 pub const Version = enum(u1) {
     http_1_0,
     http_1_1,

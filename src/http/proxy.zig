@@ -1,4 +1,7 @@
-//! The L7 HTTP/1.1 reverse-proxy state machine (DESIGN.md §7). Generic
+//! The L7 reverse-proxy state machine (DESIGN.md §7). It speaks HTTP/1.1,
+//! and HTTP/2 and HTTP/3 streams run it too: their requests reach it as
+//! the HTTP/1.1 heads `h2/downgrade.zig` writes out, and the response it
+//! renders is mapped back to their frames (`h2/exchange.zig`). Generic
 //! over the Io backend and driven by the Server's helpers (pools,
 //! counters, deadline, teardown), exactly as `net/relay.zig` drives the
 //! L4 path — L7 lives here, never inlined into the L4 relay.
@@ -3363,9 +3366,12 @@ pub fn Proxy(comptime runtime: Runtime) type {
             return .repicked;
         }
 
-        /// This render's full edit set: the #175 filter edits, plus —
-        /// when the verdict owes the client an announcement — the #178
-        /// stamp in the one buffer slot reserved past the filter budget.
+        /// This render's full edit set: the route's #424 response
+        /// policies' edits, the #175 filter edits and the listener's
+        /// policies' edits — in the order they run on the way out, and
+        /// composed (`policy_edits.compose`) where any policy edited —
+        /// plus, when the verdict owes the client an announcement, the
+        /// #178 stamp in the one buffer slot reserved past all of them.
         /// The stamp is an `add`, so an origin's own Set-Cookie lines
         /// ride beside it untouched. The composed value lives in the
         /// caller's scratch: it must survive exactly until the render
@@ -5205,7 +5211,8 @@ pub fn Proxy(comptime runtime: Runtime) type {
                 },
                 .response_excess => return sendResponseExcess(server, stream),
                 .response_body => return afterResponseExcess(server, stream),
-                // No upgrade reaches HTTP/2 (RFC 9113 §8.6).
+                // No upgrade reaches a multiplexed stream: neither HTTP/2
+                // nor HTTP/3 has one (RFC 9113 §8.6, RFC 9114 §4.5).
                 .tunnel_start => unreachable,
             }
             // A static answer's endings, said for a stream: the redirect's

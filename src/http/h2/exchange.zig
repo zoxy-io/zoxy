@@ -358,7 +358,7 @@ pub fn Exchange(comptime runtime: Runtime) type {
                 .response_excess => stream.l7.response_excess_len == 0 and Proxy.framingDone(stream),
                 .response_body => Proxy.framingDone(stream),
                 .interim_sent => false,
-                .tunnel_start => unreachable, // No upgrade reaches HTTP/2.
+                .tunnel_start => unreachable, // No upgrade reaches HTTP/2 or HTTP/3.
             };
         }
 

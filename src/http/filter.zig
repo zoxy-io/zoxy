@@ -131,9 +131,10 @@ pub const Redirect = struct {
     };
 
     pub const Composed = struct {
-        /// Required, never guessed: behind a TLS terminator "keep the
-        /// request's scheme" is wrong exactly when it matters, since
-        /// every hop this proxy sees is plaintext (§1).
+        /// Required, never guessed: behind a TLS terminator in front of
+        /// this proxy, "keep the request's scheme" is wrong exactly when
+        /// it matters, since the hop a plaintext listener sees is http
+        /// whatever the client spoke.
         scheme: Scheme,
         /// Replacement canonical host, or null to keep the request's.
         host: ?[]const u8 = null,
