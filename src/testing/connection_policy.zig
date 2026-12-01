@@ -29,7 +29,6 @@ pub const ScriptedConnectionPolicy = struct {
     /// port: a PROXY header's, on a listener that takes one.
     addressed: u32 = 0,
     last_client_port: u16 = 0,
-    last_listener: u16 = 0,
     /// Connections it read at an SNI route's phase, and the last one's
     /// name, copied out — the view is valid only for the call.
     routed: u32 = 0,
@@ -80,7 +79,6 @@ pub const ScriptedConnectionPolicy = struct {
         assert(connection.now_ns >= policy.seen_now_ns);
         policy.seen_now_ns = connection.now_ns;
         policy.evaluated += 1;
-        policy.last_listener = connection.listener_index;
         policy.seen_tag = connection.tag;
         if (connection.route_index != null) policy.noteRouted(connection);
         if (connection.client) |client| {

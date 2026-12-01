@@ -34,7 +34,6 @@
 //! and issue #75 already measured the cost of the one it has.
 
 const std = @import("std");
-const io_module = @import("../io/io.zig");
 
 const config_module = @import("../config.zig");
 const constants = @import("../constants.zig");
@@ -52,7 +51,6 @@ const repeat = @import("../testing/bytes.zig").repeat;
 
 const ServerSim = server_module.Server(.{ .Io = SimIo });
 const ConnSim = conn_module.Conn(.{ .Io = SimIo });
-const ConnType = ConnSim;
 const StreamType = ConnSim.StreamType;
 const Direction = ConnSim.StreamType.Direction;
 
@@ -157,15 +155,13 @@ fn Base(comptime direction: Direction) type {
         /// L4 policy does: the transform is invisible here, which is the
         /// seam's whole point.
         pub fn feed(stream: *StreamType, chunk: []const u8) pump.FeedResult {
-            const conn = stream.conn;
-            _ = conn;
+            _ = stream;
             assert(chunk.len >= 1);
             return .{ .consumed = @intCast(chunk.len), .done = false, .malformed = false };
         }
 
         pub fn framingDone(stream: *StreamType) bool {
-            const conn = stream.conn;
-            _ = conn;
+            _ = stream;
             return false;
         }
 
@@ -205,16 +201,14 @@ fn Base(comptime direction: Direction) type {
         }
 
         pub fn onDrained(server: *ServerSim, stream: *StreamType) void {
-            const conn = stream.conn;
             _ = server;
-            _ = conn;
+            _ = stream;
             unreachable; // `feed` consumes every byte it is given.
         }
 
         pub fn onComplete(server: *ServerSim, stream: *StreamType) void {
-            const conn = stream.conn;
             _ = server;
-            _ = conn;
+            _ = stream;
             unreachable; // `framingDone` is always false.
         }
     };
@@ -235,8 +229,7 @@ const ToUpstreamPolicy = struct {
     /// The end marker arrived with no whole frame in front of it, so there
     /// is nothing to forward first.
     pub fn transformEnded(stream: *StreamType) bool {
-        const conn = stream.conn;
-        _ = conn;
+        _ = stream;
         return scratch.inbound_ended;
     }
 
@@ -245,8 +238,7 @@ const ToUpstreamPolicy = struct {
     /// where the pump learns the stream ended, once the bytes that shared
     /// the read with the marker are on their way.
     pub fn framingDone(stream: *StreamType) bool {
-        const conn = stream.conn;
-        _ = conn;
+        _ = stream;
         return scratch.inbound_ended;
     }
 
@@ -270,8 +262,7 @@ const ToUpstreamPolicy = struct {
 
     /// After whatever fragment the last read left, never the relay buffer.
     pub fn recvBuffer(stream: *StreamType) []u8 {
-        const conn = stream.conn;
-        _ = conn;
+        _ = stream;
         // A whole frame always fits, so the scratch cannot fill without a
         // frame completing and freeing it.
         assert(scratch.inbound_len < scratch.inbound.len);
@@ -363,8 +354,7 @@ const ToClientPolicy = struct {
     /// sends. Empty once drained, which is how the pump asks "anything left
     /// to write?".
     pub fn sendSlice(stream: *StreamType) []const u8 {
-        const conn = stream.conn;
-        _ = conn;
+        _ = stream;
         const left = scratch.outbound_len - scratch.outbound_sent;
         if (left == 0) return &.{};
         return scratch.outbound[scratch.outbound_sent..][0..@min(left, wire_window_max)];
@@ -592,7 +582,7 @@ const Harness = struct {
     routes: [1]router.Route = undefined,
     listeners: [1]config_module.Config.Listener = undefined,
     clusters: [1]config_module.Config.Cluster = undefined,
-    endpoints: [1]io_module.Address = undefined,
+    endpoints: [1]Io.Address = undefined,
     config: config_module.Config = undefined,
 
     client_listener: SimIo.Listener = undefined,

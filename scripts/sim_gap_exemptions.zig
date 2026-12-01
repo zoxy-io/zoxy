@@ -130,9 +130,6 @@ const balance_shape = "a balancing input the sweep's clusters never present — 
     "on a header's or cookie's bytes, a tier below the lowest, a health-steered pick past what " ++
     "two endpoints decide, a cap no endpoint is under, a panic that narrows; balancer's tests " ++
     "drive it";
-const kcov_line = "a statement the sweep does run that kcov reports unrun: its instructions land " ++
-    "on the lines around it — an argument line of the gRPC probe's call, an assert folded into " ++
-    "the check that precedes it, an `inline for` header whose body is unrolled";
 const kcov_line_x86 = "a statement the sweep runs on every architecture — arm64's kcov sees it " ++
     "run, and a seed's schedule is the same on both — that x86_64's kcov reports unrun, its " ++
     "instructions attributed to the lines around it";

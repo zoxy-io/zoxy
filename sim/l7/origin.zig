@@ -199,7 +199,6 @@ pub fn HttpOrigin(comptime IoType: type) type {
             /// forwarded bytes are read and discarded.
             drain_only: bool = false,
             response_sent: u32 = 0,
-            requests_served: u32 = 0,
             done: bool = false,
 
             fn armRecv(conn: *Conn) void {
@@ -742,7 +741,6 @@ pub fn HttpOrigin(comptime IoType: type) type {
                     conn.armSend();
                     return;
                 }
-                conn.requests_served += 1;
                 conn.answer_override = null;
                 if (conn.close_after_response) {
                     // The FIN is the delimiter (until-close), or the

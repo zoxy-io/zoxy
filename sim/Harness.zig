@@ -260,11 +260,6 @@ clusters: [2]zoxy.Options.Cluster,
 /// a route-phase policy, which only the `route_policy_reject` script
 /// reaches — and #434's handler route, which answers `/handled` itself.
 routes_http: [5]zoxy.Options.Listener.Route,
-request_filters_http: [12]zoxy.Options.Listener.Filter,
-/// The #175 response rules beside them: the always-on stamp the client
-/// oracle requires on every proxied 200, and the 5xx rule whose edit
-/// must never appear (the scripted origin answers no 5xx).
-response_filters_http: [4]zoxy.Options.Listener.ResponseFilter,
 /// On an http draw the plaintext listener's two routes, guarded route
 /// included — a terminator runs the http chain whole.
 routes_tls: [5]zoxy.Options.Listener.Route,
@@ -2445,19 +2440,9 @@ const error_pages = [_]zoxy.Options.ErrorPage{.{ .status = 403, .body = error_bo
 const log_request_headers = [_][]const u8{l7.canon.log_request_header};
 const log_response_headers = [_][]const u8{l7.canon.log_response_header};
 
-/// The §7 request rules and the #175 response rules the http listener
-/// runs — and, on the seeds whose tls listener terminates http, that one
-/// too (#215). Split from `wireListeners` when attaching the second
-/// listener's chain took it past the length limit; the two halves are
-/// what a listener is made of, in the order the config reads.
-fn wireFilters(harness: *Harness) void {
-    harness.request_filters_http = request_filters_sim;
-    harness.response_filters_http = response_filters_sim;
-    assert(harness.request_filters_http.len == request_filters_sim.len);
-    assert(harness.response_filters_http.len == response_filters_sim.len);
-}
-
-/// The request rules, in the order the walk meets them.
+/// The §7 request rules the http listener runs — and, on the seeds whose
+/// tls listener terminates http, that one too (#215) — in the order the
+/// walk meets them.
 const request_filters_sim = [_]zoxy.Options.Listener.Filter{
     // Decoys first, each the root prefix every request meets and one
     // predicate none does: a predicate that misfired would answer
@@ -2540,7 +2525,8 @@ const request_filters_sim = [_]zoxy.Options.Listener.Filter{
     },
 };
 
-/// #175 response rules, always on: every response the render forwards
+/// #175 response rules, always on, on the listeners the request rules
+/// are: every response the render forwards
 /// gains the stamp — so the client can require it on every 200 and
 /// refuse it on every static, which is what separates the two render
 /// paths from outside — and the 5xx rule matches a class the scripted
@@ -2571,7 +2557,6 @@ const response_filters_sim = [_]zoxy.Options.Listener.ResponseFilter{
 };
 
 fn wireListeners(harness: *Harness, forwarded: ?zoxy.config.Config.Listener.Forwarded) void {
-    harness.wireFilters();
     harness.listener_options = .{
         .{
             .bind = .{ .ip = bindAddress(harness.ip6_clients) },
@@ -2589,10 +2574,10 @@ fn wireListeners(harness: *Harness, forwarded: ?zoxy.config.Config.Listener.Forw
             .connection_policies = &harness.connection_policy_selections,
             .protocol = .{ .http = .{
                 .target = .{ .routes = &harness.routes_http },
-                .request_filters = &harness.request_filters_http,
+                .request_filters = &request_filters_sim,
                 .request_policies = harness.requestPolicies(),
                 .response_policies = &harness.response_policy_selections,
-                .response_filters = &harness.response_filters_http,
+                .response_filters = &response_filters_sim,
                 .forwarded = forwarded,
                 .upgrades = .{ .websocket = harness.upgrades_http },
                 .h2c = harness.h2c_http,
@@ -2645,10 +2630,10 @@ fn terminatingListener(harness: *Harness) zoxy.Options.Listener {
             .http => .{
                 .http = .{
                     .target = .{ .routes = &harness.routes_tls },
-                    .request_filters = &harness.request_filters_http,
+                    .request_filters = &request_filters_sim,
                     .request_policies = harness.requestPolicies(),
                     .response_policies = &harness.response_policy_selections,
-                    .response_filters = &harness.response_filters_http,
+                    .response_filters = &response_filters_sim,
                     // No #236 body cap, stated rather than inherited: the cap
                     // is a *plaintext-leg* draw, and a terminated run of a
                     // body-carrying script is judged by `terminating_pair`'s
