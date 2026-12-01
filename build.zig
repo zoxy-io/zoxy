@@ -490,30 +490,14 @@ pub fn build(b: *std.Build) void {
     // CI's `conformance` job installs from its release, pinned by digest.
     // Same TLS fixture as smoke, and smoke's own origin; nothing here
     // links the proxy.
-    const h2spec_exe = b.addExecutable(.{
-        .name = "zoxy-h2spec",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("smoke/h2spec.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    h2spec_exe.root_module.addAnonymousImport("tls_cert_pem", .{
-        .root_source_file = b.path("src/tls/testdata/cert.pem"),
-    });
-    h2spec_exe.root_module.addAnonymousImport("tls_key_pem", .{
-        .root_source_file = b.path("src/tls/testdata/key.pem"),
-    });
-    const h2spec_run = b.addRunArtifact(h2spec_exe);
-    h2spec_run.addArg("--zoxy");
-    h2spec_run.addArtifactArg(release_zoxy);
-    h2spec_run.addPassthruArgs();
-    h2spec_run.has_side_effects = true;
-    const h2spec_step = b.step(
+    const h2spec_exe = addConformanceHarness(
+        b,
+        target,
+        optimize,
+        release_zoxy,
         "h2spec",
         "HTTP/2 conformance: h2spec against the ReleaseSafe twin, failures equal to §12's deviations",
     );
-    h2spec_step.dependOn(&h2spec_run.step);
 
     // The HTTP/3 conformance gate (#449, DESIGN.md §9, §12): h3spec 0.1.15
     // against the shipped build, over QUIC, its failures held equal to the
@@ -521,30 +505,14 @@ pub fn build(b: *std.Build) void {
     // Outside `ci`, as h2spec is, and in CI's `conformance` job beside it:
     // a Haskell binary, run from PATH or from where `--h3spec` points.
     // Same fixture, smoke's own origin.
-    const h3spec_exe = b.addExecutable(.{
-        .name = "zoxy-h3spec",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("smoke/h3spec.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    h3spec_exe.root_module.addAnonymousImport("tls_cert_pem", .{
-        .root_source_file = b.path("src/tls/testdata/cert.pem"),
-    });
-    h3spec_exe.root_module.addAnonymousImport("tls_key_pem", .{
-        .root_source_file = b.path("src/tls/testdata/key.pem"),
-    });
-    const h3spec_run = b.addRunArtifact(h3spec_exe);
-    h3spec_run.addArg("--zoxy");
-    h3spec_run.addArtifactArg(release_zoxy);
-    h3spec_run.addPassthruArgs();
-    h3spec_run.has_side_effects = true;
-    const h3spec_step = b.step(
+    const h3spec_exe = addConformanceHarness(
+        b,
+        target,
+        optimize,
+        release_zoxy,
         "h3spec",
         "HTTP/3 conformance: h3spec 0.1.15 against the ReleaseSafe twin, failures equal to §12's deviations",
     );
-    h3spec_step.dependOn(&h3spec_run.step);
 
     // §9 Tier 1 and the Tier-0 profile: the two harnesses that drive zrk.
     // Registered whatever `-Dbench` says, so `zig build -l` lists them
@@ -807,6 +775,43 @@ fn resolveBuildId(b: *std.Build) []const u8 {
         .ignore,
     ) catch return "";
     return std.mem.trim(u8, described, " \t\r\n");
+}
+
+/// One conformance gate (DESIGN.md §9, §12): the harness in
+/// `smoke/<name>.zig`, given smoke's TLS fixture, runs an external suite
+/// against the ReleaseSafe twin as `zig build <name>`. The harness is
+/// returned so `ci` can compile it without running the suite, which needs
+/// a binary `ci` does not have. The run is never cached: its verdict also
+/// depends on that suite binary, which is no input of the build.
+fn addConformanceHarness(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    release_zoxy: *std.Build.Step.Compile,
+    comptime name: []const u8,
+    description: []const u8,
+) *std.Build.Step.Compile {
+    const harness = b.addExecutable(.{
+        .name = "zoxy-" ++ name,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("smoke/" ++ name ++ ".zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    harness.root_module.addAnonymousImport("tls_cert_pem", .{
+        .root_source_file = b.path("src/tls/testdata/cert.pem"),
+    });
+    harness.root_module.addAnonymousImport("tls_key_pem", .{
+        .root_source_file = b.path("src/tls/testdata/key.pem"),
+    });
+    const run = b.addRunArtifact(harness);
+    run.addArg("--zoxy");
+    run.addArtifactArg(release_zoxy);
+    run.addPassthruArgs();
+    run.has_side_effects = true;
+    b.step(name, description).dependOn(&run.step);
+    return harness;
 }
 
 /// The steps that need zrk: the two load-driving harnesses, which `ci`
