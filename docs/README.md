@@ -2134,9 +2134,9 @@ zoxy --help                # usage summary (-h)
 zoxy --version             # print the version (-V)
 ```
 
-A release build prints its bare version, `zoxy 2.1.0`. A build from source
+A release build prints its bare version, `zoxy 2.1.1`. A build from source
 after a release adds a suffix that identifies it,
-`zoxy 2.1.0 (v2.1.0-5-gabc1234)`, plus `-dirty` if the tree had uncommitted
+`zoxy 2.1.1 (v2.1.1-5-gabc1234)`, plus `-dirty` if the tree had uncommitted
 changes, so the version in a bug report names the exact build. Packagers
 can name a build with `zig build -Dbuild-id=…`. The startup banner opens
 with the same line.
@@ -2176,7 +2176,7 @@ demand against `RLIMIT_NOFILE`. Then it exits without binding a port:
 
 ```console
 $ zoxy --check config.json
-zoxy 2.1.0
+zoxy 2.1.1
 budgets (DESIGN.md §5/§8; closed-form except where marked):
   memory  total 48004 KiB = conn slots 1386 x 624 B + stream slots 1386 x 1936 B
           + relay buffers 1386 x 32808 B
