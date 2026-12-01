@@ -143,7 +143,8 @@ pub fn deliver(client: *QuicClient, level: Engine.QuicLevel, bytes: []const u8, 
             .ticket => |issued| {
                 client.tickets += 1;
                 // The first only: a server issues several, and they are
-                // interchangeable.
+                // interchangeable. One too long to keep is skipped, not an
+                // error: the next ticket is offered the same room.
                 if (client.ticket.identity_bytes == 0) _ = client.ticket.capture(&client.hs, &issued);
             },
             .connected => {

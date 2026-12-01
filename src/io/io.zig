@@ -16,9 +16,10 @@
 //!   listenClose(io, listener) void                      (sync; cancels accept)
 //!   accept(io, listener, c, U, u, cb(u, AcceptError!Socket))
 //!   connect(io, address, c, U, u, cb(u, ConnectError!Socket))
-//!   connectCancel(io, connect_c, cancel_c, U, u, cb(u))  (teardown of a
-//!       pending connect — a black-holed dial must still reach a terminal
-//!       completion or its slot could never be released, §5)
+//!   connectCancel(io, connect_c, cancel_c, U, u, cb(u))  (teardown, or
+//!       the §8 dial-timeout verdict, aborting a pending connect — a
+//!       black-holed dial must still reach a terminal completion or its
+//!       slot could never be released, §5)
 //!   recv(io, socket, buffer, c, U, u, cb(u, RecvError!u32))
 //!   recvGroup(io, socket, c, U, u, cb(u, RecvGroupError!GroupRecv))
 //!       (a recv that carries no buffer: the backend binds one from its
