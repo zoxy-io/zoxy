@@ -151,6 +151,10 @@ pub fn build(b: *std.Build) void {
         .optimize = std.lang.Optimize.safe,
     });
     const libcrypto_fast = openssl_fast_dependency.artifact("crypto");
+    // The same guard: everything built on the ReleaseSafe twin (smoke-release,
+    // h2spec, h3spec, bench, profile, bench-micro) links this archive, not
+    // the one above, and would die the same silent death.
+    guardNativeLibc(b, target, libcrypto_fast);
     // Same reason, and this is the archive that matters most: the twin
     // linking it is the one built the way the release is.
     libcrypto_fast.root_module.sanitize_c = .off;
