@@ -1613,25 +1613,21 @@ pub const Labeled = struct {
         labeled.cluster_labels = try arena.alloc([]const u8, cluster_count);
         labeled.endpoint_counts = try arena.alloc(u16, cluster_count);
         labeled.cluster_checked = try arena.alloc(bool, cluster_count);
-        labeled.connect_failed = try allocValues(arena, keys.count);
-        labeled.responses = try allocValues(arena, keys.count);
-        labeled.no_response = try allocValues(arena, keys.count);
-        labeled.health_down = try allocValues(arena, keys.count);
-        labeled.health_up = try allocValues(arena, keys.count);
-        labeled.l7_shed_inflight = try allocValues(arena, cluster_count);
+        // One table per family, walked off the same enums `tableBytes`
+        // counts, so a family added to either is allocated and priced as
+        // one change.
+        inline for (comptime std.enums.values(EndpointFamily)) |family| {
+            @field(labeled, @tagName(family)) = try allocValues(arena, keys.count);
+        }
+        inline for (comptime std.enums.values(ClusterFamily)) |family| {
+            @field(labeled, @tagName(family)) = try allocValues(arena, cluster_count);
+        }
         labeled.cluster_responses =
             try allocValues(arena, cluster_count * StatusClass.count);
         labeled.cluster_duration_buckets =
             try allocValues(arena, cluster_count * duration_bucket_count);
         labeled.cluster_duration_sum_ns = try allocValues(arena, cluster_count);
         labeled.cluster_duration_count = try allocValues(arena, cluster_count);
-        labeled.l4_shed_inflight = try allocValues(arena, cluster_count);
-        labeled.ejected_picks = try allocValues(arena, cluster_count);
-        labeled.panic_picks = try allocValues(arena, cluster_count);
-        labeled.standby_picks = try allocValues(arena, cluster_count);
-        labeled.fallback_picks = try allocValues(arena, cluster_count);
-        labeled.l7_shed_total_inflight = try allocValues(arena, cluster_count);
-        labeled.l4_shed_total_inflight = try allocValues(arena, cluster_count);
         // Holes stay empty — the one answer to "what did init leave
         // here", and the tripwire `incrementEndpoint` asserts against.
         @memset(labeled.endpoint_labels, "");
@@ -1790,12 +1786,11 @@ pub const Labeled = struct {
         return writer.buffered();
     }
 
-    /// The per-endpoint tables `init` allocates — connects failed,
-    /// responses, no response, health down, health up — and the
-    /// per-cluster ones: the two inflight sheds, the four pick families,
-    /// and the two total-cap sheds.
-    const endpoint_tables: u64 = 5;
-    const cluster_tables: u64 = 8;
+    /// The per-endpoint and per-cluster tables `init` allocates, one per
+    /// family: counted off the enums `init` walks, so there is no count
+    /// here to fall behind them.
+    const endpoint_tables: u64 = @typeInfo(EndpointFamily).@"enum".field_names.len;
+    const cluster_tables: u64 = @typeInfo(ClusterFamily).@"enum".field_names.len;
 
     /// What `init` takes from the startup arena for this config (§5):
     /// the value tables, the label slice headers and the label bytes
@@ -1816,9 +1811,10 @@ pub const Labeled = struct {
         total += cluster_count * @sizeOf([]const u8); // cluster_labels
         total += cluster_count * @sizeOf(u16); // endpoint_counts
         total += cluster_count * @sizeOf(bool); // cluster_checked
-        // Every table `init` allocates, counted one by one: the families
-        // grew past these terms once without the price following, and a
-        // test now holds the two to agree exactly.
+        // Every family table `init` allocates: the families once grew
+        // past hand-counted terms without the price following, which is
+        // why the counts come off the enums, and a test now holds the two
+        // to agree exactly.
         total += endpoint_tables * @as(u64, keys.count) * @sizeOf(Value);
         total += cluster_tables * cluster_count * @sizeOf(Value);
         // #299's four tables, priced here because `init` allocates them:
