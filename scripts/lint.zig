@@ -596,17 +596,12 @@ fn lintFunctionLengths(contents: []const u8, path: []const u8) u32 {
     return violation_count;
 }
 
-/// The count without the report — what the tests below assert on, the
-/// same split `nextUnboundedLoop` has.
-fn countOverlongFunctions(contents: []const u8) u32 {
-    return countOverlongFunctionsAt(contents, function_code_lines_max);
-}
-
-/// The same count against an arbitrary limit. The threshold is a
-/// parameter so the tests can state a fixture in five readable lines
-/// instead of seventy: what they are checking is where the boundary
-/// falls and what counts toward it, neither of which is a property of
-/// the number 70.
+/// The count without the report, against an arbitrary limit — what the
+/// tests below assert on, the same split `nextUnboundedLoop` has. The
+/// threshold is a parameter so the tests can state a fixture in five
+/// readable lines instead of seventy: what they are checking is where
+/// the boundary falls and what counts toward it, neither of which is a
+/// property of the number 70.
 fn countOverlongFunctionsAt(contents: []const u8, limit: u32) u32 {
     var count: u32 = 0;
     var scan: FunctionScan = .{ .contents = contents };
