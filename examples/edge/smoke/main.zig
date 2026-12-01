@@ -4,7 +4,7 @@
 //! by SIGTERM. The proxy runs on `ZevIo` — zev's io_uring on Linux — so this is
 //! the one place this package's extensions meet a real kernel.
 //!
-//! Its own origins, in this process: three, each answering every request
+//! Its own origins, in this process: four, each answering every request
 //! with `200` and its own address, which is how a response says which
 //! endpoint a pick chose, and with the `x-edge-tenant` lines it was sent,
 //! which is how a response says what the edge forwarded. Each also names

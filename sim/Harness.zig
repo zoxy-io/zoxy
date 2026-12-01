@@ -559,7 +559,7 @@ clock_jumped: bool,
 /// drew and what it did are different facts, and `verify` needs the
 /// second to decide whether a stuck drain was asked for. The kind is
 /// never part of the draw; both modes take what the schedule armed rather
-/// than what a die named (`drawStrandKind`, `armDropNext`).
+/// than what a die named (`drawStrandKind`, `armTeardownStrand`).
 drop_mode: ?DropMode,
 drop_kind: ?SimIo.OpKind,
 /// Whether the teardown mode's latch has been armed, so the second
@@ -808,7 +808,7 @@ pub fn setUp(harness: *Harness, arena: std.mem.Allocator, seed: u64) !void {
         .buffer_group_count = harness.head_buffers,
         // #206: a stranded seed reaches the §8 give-up on purpose, and
         // the operator forensics it prints there are two hundred lines
-        // apiece. The sweep's verdict is `abortedWith`, not the wording,
+        // apiece. The sweep's verdict is `aborted_with`, not the wording,
         // and a gate whose output scrolls is a gate nobody reads.
         .dump_on_abort = false,
     });
@@ -1117,8 +1117,10 @@ fn deriveAdversary(random: std.Random, clean: bool) Adversary {
         // instant; some stall it past a whole scenario.
         //
         // It does *not* reach the drop rung, whatever a stall's length: a
-        // scenario emits single-digit lines against staging buffers
-        // holding ~130, so there is nothing to overflow. The sweep's
+        // scenario emits single-digit lines against staging buffers each
+        // sized for at least one worst-case line (`deriveAccessLogBuffer`),
+        // many times the width of the lines it writes, so there is nothing
+        // to overflow. The sweep's
         // census names `access_log_dropped` as uncovered for exactly that
         // reason, and src/access_log_test.zig drives the burst instead.
         .log_write_stall_ns = if (random.uintLessThan(u8, 4) == 0)
@@ -1988,20 +1990,23 @@ fn deriveSticky(harness: *Harness, random: std.Random) zoxy.config.Config.Cluste
     return .source_ip;
 }
 
-/// The §8 per-endpoint cap for one cluster, or null for uncapped.
-///
-/// Only adversarial seeds cap, and the reason is the oracle rather than
-/// the mechanism: a refusal is a `503` an L7 script did not ask for and a
-/// close an L4 client did not expect, both of which a clean seed's golden
-/// outcomes forbid. Under the adversary they are ordinary fates — the
-/// prefix oracles already tolerate a cut, and a cap-shed `503` is the
-/// same shape as the pool-exhaustion one those seeds already produce.
-///
-/// The value is drawn *below* the client population on purpose. A cap
-/// the scenario cannot reach exercises the comparison and nothing else;
-/// at one or two against up to six clients, both refusal paths run
-/// against real contention, and every seed still crosses back under the
-/// cap as connections finish — so the recovery side runs too.
+/// The widest a single delivery can be: the simulator's default socket
+/// buffer (`socket_buffer_bytes`), which this harness never widens. A cap
+/// at or above it cannot be exceeded by the bytes that arrive alongside
+/// the head, whatever the schedule chops them into.
+const first_delivery_bytes_max: u64 = 4096;
+
+/// How wide the streaming range is. Named because the two bounds below
+/// are one claim, not two: the cap must land above every byte a first
+/// delivery can carry and below what `post_chunked_big` sends, and a
+/// script whose body stopped clearing that gap would make the streaming
+/// rung silently unreachable rather than fail here.
+const body_cap_stream_span: u64 = 1024;
+comptime {
+    assert(l7.scripts.chunked_big_body_bytes >
+        first_delivery_bytes_max + body_cap_stream_span);
+}
+
 /// The #236 body cap, drawn only under the adversary and for the same
 /// reason `deriveMaxInflight` caps only there: a `413` is a status an L7
 /// script did not ask for, and a clean seed's golden outcomes forbid it.
@@ -2024,23 +2029,6 @@ fn deriveSticky(harness: *Harness, random: std.Random) zoxy.config.Config.Cluste
 /// and this range is the cap — starting just above the widest a single
 /// delivery can be, so the first always passes under it, and staying a
 /// kilobyte wide so it stays far below that script's six thousand.
-/// The widest a single delivery can be: the simulator's default socket
-/// ring, which this harness never widens. A cap at or above it cannot be
-/// exceeded by the bytes that arrive alongside the head, whatever the
-/// schedule chops them into.
-const first_delivery_bytes_max: u64 = 4096;
-
-/// How wide the streaming range is. Named because the two bounds below
-/// are one claim, not two: the cap must land above every byte a first
-/// delivery can carry and below what `post_chunked_big` sends, and a
-/// script whose body stopped clearing that gap would make the streaming
-/// rung silently unreachable rather than fail here.
-const body_cap_stream_span: u64 = 1024;
-comptime {
-    assert(l7.scripts.chunked_big_body_bytes >
-        first_delivery_bytes_max + body_cap_stream_span);
-}
-
 fn deriveMaxBodyBytes(clean: bool, random: std.Random) u64 {
     if (clean) return 0;
     if (random.uintLessThan(u8, 3) != 0) return 0;
@@ -2134,6 +2122,20 @@ fn deriveSlowStart(random: std.Random, max_inflight: ?u32, ejects: bool) ?u32 {
     return window_ms;
 }
 
+/// The §8 per-endpoint cap for one cluster, or null for uncapped.
+///
+/// Only adversarial seeds cap, and the reason is the oracle rather than
+/// the mechanism: a refusal is a `503` an L7 script did not ask for and a
+/// close an L4 client did not expect, both of which a clean seed's golden
+/// outcomes forbid. Under the adversary they are ordinary fates — the
+/// prefix oracles already tolerate a cut, and a cap-shed `503` is the
+/// same shape as the pool-exhaustion one those seeds already produce.
+///
+/// The value is drawn *below* the client population on purpose. A cap
+/// the scenario cannot reach exercises the comparison and nothing else;
+/// at one or two against up to six clients, both refusal paths run
+/// against real contention, and every seed still crosses back under the
+/// cap as connections finish — so the recovery side runs too.
 fn deriveMaxInflight(clean: bool, random: std.Random) ?u32 {
     if (clean) return null;
     if (random.uintLessThan(u8, 3) != 0) return null;
@@ -2838,8 +2840,8 @@ fn derivePoolOptions(harness: *const Harness, random: std.Random) ServerSim.Init
             .stream_slots = harness.stream_slots,
             .quic_connections = harness.quic_connections,
             .access_log_buffer_bytes = access_log_buffer_bytes,
-            // Clean seeds size every pool at `clean_pool_capacity`
-            // (watermark 41 of 54, over at most 27 exchanges); the
+            // Clean seeds size every pool at `clean_pool_capacity`,
+            // whose §8 watermark sits above `exchanges_max`; the
             // comptime block at the top proves the margin, so a
             // population bump fails there. The upstream margin also
             // rides the single-endpoint topology (checkout-before-
@@ -3306,9 +3308,6 @@ comptime {
     assert(sni_choices_count <= zoxy.constants.tls_certificates_max);
 }
 
-/// Half of seeds give the terminating listener `sni_certificates`, and
-/// then each slot draws a name from `sni_names`; the rest name the default
-/// alone, as every seed did before. A stream of its own.
 /// What a TLS slot answers a #304 CertificateRequest with.
 const ClientPresents = enum(u8) {
     /// Nothing: an unauthenticated session where the CA is optional, a
@@ -3402,6 +3401,9 @@ fn verifyClientCertificate(harness: *Harness, client: *const TlsClient, index: u
     return true;
 }
 
+/// Half of seeds give the terminating listener `sni_certificates`, and
+/// then each slot draws a name from `sni_names`; the rest name the default
+/// alone, as every seed did before. A stream of its own.
 fn drawSni(harness: *Harness, seed: u64) void {
     var sni_prng = std.Random.DefaultPrng.init(seed ^ 0x0297_0297_0297_0297);
     const random = sni_prng.random();
@@ -3756,13 +3758,6 @@ fn startServerAndOrigins(harness: *Harness, arena: std.mem.Allocator, random: st
     }
 }
 
-/// The terminating population's per-scenario state: the storage, the
-/// slot bookkeeping the resuming client grows, and one echo token per
-/// slot.
-///
-/// A plaintext seed draws nothing here, which is what keeps its stream
-/// position — and so the whole sweep's plaintext coverage — exactly
-/// where it was before TLS existed.
 /// One client's script, drawn uniformly except that a clean seed never
 /// gets `dribbled_head`.
 ///
@@ -3786,6 +3781,13 @@ fn drawScript(random: std.Random, clean: bool) l7.Script {
     return drawn;
 }
 
+/// The terminating population's per-scenario state: the storage, the
+/// slot bookkeeping the resuming client grows, and one echo token per
+/// slot.
+///
+/// A plaintext seed draws nothing here, which is what keeps its stream
+/// position — and so the whole sweep's plaintext coverage — exactly
+/// where it was before TLS existed.
 fn populateTlsClients(harness: *Harness, random: std.Random) void {
     harness.tls_clients_storage = @splat(undefined);
     harness.tls_clients_live = harness.tls_clients;
@@ -4084,7 +4086,7 @@ fn drawH3Plan(random: std.Random) l7.H2Plan {
 }
 
 /// The header an L4 client opens with when the listener requires one
-/// (#142), or "" — the gate off, or one draw in six sending nothing so
+/// (#142), or "" — the gate off, or one draw in nine sending nothing so
 /// the sweep reaches the refusal too (the random token then opens the
 /// stream, and `require` closes on its first byte; the rare token that
 /// happens to open like a header meets the connect-budget reap instead).
@@ -4801,7 +4803,7 @@ fn strandCanExplainStuck(harness: *const Harness) bool {
 /// stranded run trades every other oracle for the one it exists to check,
 /// since a drain that cannot finish leaves pools held and counters
 /// unreconciled by design. Which kind is taken is not decided here;
-/// `drawStrandKind` and `armDropNext` take what the schedule armed.
+/// `drawStrandKind` and `armTeardownStrand` take what the schedule armed.
 ///
 /// One draw for both modes, and `.wind_down` keeps the value that used to
 /// mean "strand": the sweep's whole stream position hangs off how many
@@ -5671,7 +5673,7 @@ fn tallyAccessLog(sink: []const u8) !LineTally {
 ///
 /// Not `conn_policy_rejected` (#425), though a refused http connection
 /// logs an http line: the counter is shared with l4 refusals, and no sim
-/// http connection is refused — its peers are TEST-NET-2, the policy
+/// http connection is refused — its peers dial from loopback, the policy
 /// refuses TEST-NET-1, and only l4 listeners take a PROXY header. A sweep
 /// that refuses one on an http listener needs its own term here.
 fn l7OutcomeTotal(counters: *const zoxy.counters.Counters) u64 {

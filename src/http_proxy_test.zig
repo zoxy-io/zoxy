@@ -3,8 +3,8 @@
 //! ingestion and static-response rejects (before any dial), and the full
 //! upstream leg against a scripted HTTP origin: request head + framed
 //! body forwarded, response head + framed body relayed back, byte-exact
-//! under 1-byte adversarial delivery. Every scenario ends with counters
-//! reconciled and all pools drained.
+//! under short transfers. Every scenario ends with counters reconciled
+//! and all pools drained.
 
 const std = @import("std");
 
@@ -721,6 +721,8 @@ const Http1Bed = struct {
 
     const Options = struct {
         seed: u64,
+        /// The simulator's short transfers (`simulated.short_transfers`):
+        /// half of all sends and receives cut short, at a uniform length.
         partial_io: bool = false,
         /// Terminate TLS on the one listener (#125). The bed loads the
         /// checked-in fixtures and hands them over before `start`,
@@ -729,12 +731,13 @@ const Http1Bed = struct {
         tls: bool = false,
         /// #304: the TLS listener's client CA, when `tls` is set.
         tls_client_ca: ?config_module.Config.Listener.ClientCa = null,
-        /// Socket-ring size, null for the simulator's 4 KiB (§9). The default
-        /// is narrower than a head buffer, so no delivery can fill one in a
-        /// single read; a scenario that needs the shape production takes
-        /// raises it. Independent of `partial_io`, which fragments what the
-        /// ring was willing to carry.
-        inbox_bytes: ?u32 = null,
+        /// A socket's receive buffer, the most one receive can deliver,
+        /// null for the simulator's 4 KiB (§9). The default is narrower
+        /// than a head buffer, so no delivery can fill one in a single
+        /// read; a scenario that needs the shape production takes raises
+        /// it. Independent of `partial_io`, which cuts short what the
+        /// buffer was willing to carry.
+        socket_buffer_bytes: ?u32 = null,
         origin_response: []const u8 = "",
         /// The bed's origin speaks HTTP/2 by prior knowledge (§7): the
         /// cluster is `h2c`, and `h2_origin` answers in place of `origin`.
@@ -1037,7 +1040,7 @@ const Http1Bed = struct {
         try bed.sim_io.initSim(arena, .{
             .seed = options.seed,
             .faults = faults,
-            .socket_buffer_bytes = options.inbox_bytes orelse 4096,
+            .socket_buffer_bytes = options.socket_buffer_bytes orelse 4096,
             .buffer_group_count = head_buffers,
             .buffer_group_bytes = options.head_buffer_bytes,
         });
@@ -1381,7 +1384,7 @@ test "h2c: a GOAWAY its client never reads is given one window more, then the co
     // A one-octet socket the client never reads: the server's SETTINGS
     // never get out, so neither does the idle window's GOAWAY behind them.
     var options = h2BedOptions(9);
-    options.inbox_bytes = 1;
+    options.socket_buffer_bytes = 1;
     var bed: Http1Bed = undefined;
     try bed.setUp(std.testing.allocator, options);
     defer bed.tearDown();
@@ -2921,7 +2924,7 @@ test "h2: an origin's answer for a connection its session already ended ends the
     // is in: the stream's answer arrives for a session that can say
     // nothing more, on a connection not yet tearing down.
     var options = h2BedOptions(120);
-    options.inbox_bytes = 1;
+    options.socket_buffer_bytes = 1;
     options.origin_mute = true;
     var bed: Http1Bed = undefined;
     try bed.setUp(std.testing.allocator, options);
@@ -4855,7 +4858,7 @@ test "l7: a request the filter does not match is proxied untouched" {
     try bed.expectDrained();
 }
 
-test "l7: a filter reject survives 1-byte adversarial delivery across seeds" {
+test "l7: a filter reject survives short transfers across seeds" {
     // A header-matched 429 must land whole however the head is chopped up.
     const rules = [_]filter.Rule{.{
         .match = .{ .headers = &.{.{ .name = "X-Env", .kind = .equals, .value = "prod" }} },
@@ -5135,7 +5138,7 @@ test "l7: a reject closes when the client pipelined the next request" {
     try bed.setUp(std.testing.allocator, .{
         .seed = 62,
         .request_filters = &rules,
-        .inbox_bytes = 4096,
+        .socket_buffer_bytes = 4096,
     });
     defer bed.tearDown();
 
@@ -5156,11 +5159,11 @@ test "l7: a reject closes when the client pipelined the next request" {
 }
 
 test "l7: a reject closes when the body has not arrived with the head" {
-    // The framing-done condition on its own. Under 1-byte delivery the head
-    // completes on the read that carries its final byte, so at reject time
-    // nothing is past the head — `head_len == request_head_len` — and the
-    // *only* thing standing between this and a kept connection is the
-    // request's own declared body, still unread on the socket.
+    // The framing-done condition on its own. Where a short read ends at
+    // the head's final byte, nothing is past the head at reject time —
+    // `head_len == request_head_len` — and the *only* thing standing
+    // between this and a kept connection is the request's own declared
+    // body, still unread on the socket.
     const rules = [_]filter.Rule{.{
         .match = .{ .path_prefix = "/admin" },
         .actions = &.{.{ .reject = 403 }},
@@ -5420,9 +5423,9 @@ test "l7: a filter rewrite changes only the forwarded path, not the route" {
 }
 
 test "l7: a header edit reaches the origin exactly once under adversarial delivery" {
-    // The §9 "edit reaches the origin exactly once" oracle under 1-byte
-    // adversarial fragmentation across seeds: no fragmentation may drop,
-    // duplicate, or corrupt the injected header.
+    // The §9 "edit reaches the origin exactly once" oracle under short
+    // transfers across seeds: no fragmentation may drop, duplicate, or
+    // corrupt the injected header.
     const rules = [_]filter.Rule{.{
         .match = .{},
         .actions = &.{.{ .header_set = .{ .name = "X-Env", .value = "prod" } }},
@@ -5450,9 +5453,9 @@ test "l7: a header edit reaches the origin exactly once under adversarial delive
 }
 
 test "l7: a path rewrite forwards the rewritten path under adversarial delivery" {
-    // The §9 "path edit reaches the origin" oracle under 1-byte adversarial
-    // fragmentation across seeds: the origin sees the canonical rewritten
-    // path, whole, however the head was chopped up.
+    // The §9 "path edit reaches the origin" oracle under short transfers
+    // across seeds: the origin sees the canonical rewritten path, whole,
+    // however the head was chopped up.
     const rules = [_]filter.Rule{.{
         .match = .{},
         .actions = &.{.{ .rewrite_prefix = .{ .from = "/old", .to = "/new" } }},
@@ -5573,10 +5576,11 @@ test "l7: a body coalesced with the head, larger than a relay buffer, forwards i
 }
 
 test "l7: a coalesced excess too large to ride the rendered head is written separately" {
-    // The origin's delivery fills upstream.head exactly, so the coalesced
-    // body sits flush against the 8 KiB bound; the `Connection: close`
-    // injection then grows the render past it and the excess cannot ride
-    // along — it leaves as a second write straight from upstream.head (§7).
+    // The origin's delivery fills the upstream's head buffer exactly, so
+    // the coalesced body sits flush against the 8 KiB bound; the
+    // `Connection: close` injection then grows the render past it and the
+    // excess cannot ride along — it leaves as a second write straight from
+    // the head buffer (§7).
     // Sizes derive from the bound rather than being spelled out, so a change
     // to `head_buffer_bytes_default` fails here loudly instead of quietly sliding the
     // scenario off the branch it exists to cover (#77).
@@ -5597,11 +5601,12 @@ test "l7: a coalesced excess too large to ride the rendered head is written sepa
         byte.* = @intCast('a' + (index % 26));
     }
 
-    // Whole deliveries only: under 1-byte adversarial delivery the head
-    // parses long before the excess lands, and the excess rides the head
-    // write like every other response — a different path, covered elsewhere.
-    // The seeds still vary the clock jitter that orders the two head reads
-    // this response needs, so the branch must not depend on their timing.
+    // Whole deliveries only: under short transfers the head parses long
+    // before the excess lands, and the excess rides the head write like
+    // every other response — a different path, covered elsewhere. With no
+    // faults the seeds vary only zoxy's own draws, not the order of the two
+    // head reads this response needs; the sweep keeps the branch from
+    // resting on one seed's.
     var seed: u64 = 40;
     while (seed < 44) : (seed += 1) {
         var bed: Http1Bed = undefined;
@@ -5633,12 +5638,12 @@ test "l7: a coalesced excess too large to ride the rendered head is written sepa
 
 test "l7: the coalesced excess in the shape production delivers it" {
     // The same branch as the test above, reached the way production reaches
-    // it: a 41-byte head with a body large enough that one read fills
-    // upstream.head outright. The test above has to grow the *head* to 8 KiB
-    // instead, because the default socket ring is half a head buffer and can
-    // never hand over more than that at once — the branch is common in
-    // production and unrepresentable in the simulator until a scenario opens
-    // the ring (#90).
+    // it: a 41-byte head with a body large enough that one read fills the
+    // upstream's head buffer outright. The test above has to grow the
+    // *head* to 8 KiB instead, because the default socket buffer is half a
+    // head buffer and can never hand over more than that at once — the
+    // branch is common in production and unrepresentable in the simulator
+    // until a scenario widens the buffer (#90).
     const body_len = 9000;
     const head = std.fmt.comptimePrint(
         "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\n\r\n",
@@ -5654,7 +5659,7 @@ test "l7: the coalesced excess in the shape production delivers it" {
     var bed: Http1Bed = undefined;
     try bed.setUp(std.testing.allocator, .{
         .seed = 12,
-        .inbox_bytes = constants.head_buffer_bytes_default,
+        .socket_buffer_bytes = constants.head_buffer_bytes_default,
         .origin_response = &response_bytes,
     });
     defer bed.tearDown();
@@ -5799,10 +5804,11 @@ test "l7: an origin response head the proxy cannot parse is 502" {
 }
 
 test "l7: an origin head that no longer fits once the close is injected is 502" {
-    // The origin's head is legal and exactly fills upstream.head; the render
-    // then has to add `Connection: close` and has nowhere to put it. The
-    // proxy cannot forward a head it cannot render, so the exchange fails
-    // like any other upstream failure — 502, not a truncated response (#87).
+    // The origin's head is legal and exactly fills the upstream's head
+    // buffer; the render then has to add `Connection: close` and has
+    // nowhere to put it. The proxy cannot forward a head it cannot render,
+    // so the exchange fails like any other upstream failure — 502, not a
+    // truncated response (#87).
     const prefix = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-Pad: ";
     const suffix = "\r\n\r\n";
     var response_bytes: [constants.head_buffer_bytes_default]u8 = undefined;
@@ -6569,7 +6575,7 @@ test "l7: a hung dial fires 504 at the connect budget, not the idle timeout" {
     try bed.expectDrained();
 }
 
-test "l7: rejects survive 1-byte adversarial delivery across seeds" {
+test "l7: rejects survive short transfers across seeds" {
     var seed: u64 = 1;
     while (seed <= 15) : (seed += 1) {
         var bed: Http1Bed = undefined;
@@ -6704,9 +6710,12 @@ test "l7: a dial re-basing an already-expired deadline defers past the cancel" {
     // at the same instant (the clock never advances mid-batch, and never
     // at all while a cancel is pending, so a re-based target can only be
     // in the past if the cap already is). Only a minority of schedules
-    // then order the batch the way the race needs — seeds 88 and 93
-    // today — so the sweep is the coverage: pinning one seed would let an
-    // unrelated shift in the PRNG draws silently stop reaching the path.
+    // then order the batch the way the race needs, so the sweep is the
+    // coverage: pinning one seed would let an unrelated shift in the PRNG
+    // draws silently stop reaching the path. The retired SimIo's
+    // scheduler reached it on seeds 88 and 93; on zev's simulator none of
+    // these hundred seeds reaches the guard (measured for 2.1), so what
+    // this test still pins is the clamped expiry and the drain after it.
     const cap_ms: u32 = 25;
     var seed: u64 = 1;
     while (seed <= 100) : (seed += 1) {
@@ -7459,7 +7468,7 @@ test "l7: the replay budget is one — a second early failure answers 502" {
     try bed.expectDrained();
 }
 
-test "l7: the stale replay survives 1-byte adversarial delivery across seeds" {
+test "l7: the stale replay survives short transfers across seeds" {
     var seed: u64 = 80;
     while (seed <= 83) : (seed += 1) {
         var bed: Http1Bed = undefined;
@@ -8270,8 +8279,8 @@ test "l7: forwarded replace states the observed peer and discards a forged chain
     );
     try bed.expectDrained();
 
-    // SimIo hands each virtual client a distinct address from the
-    // TEST-NET-2 block; the port is deliberately absent from the value.
+    // The simulator's clients dial from loopback; the port is
+    // deliberately absent from the value.
     const seen = (try forwardedForSeenByOrigin(&bed)).?;
     try std.testing.expectEqualStrings("127.0.0.1", seen);
 }
@@ -8328,7 +8337,7 @@ test "l7: an oversize inbound chain fails safe to the observed peer, and is coun
         .seed = 43,
         .origin_response = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
         .forwarded = .append,
-        .inbox_bytes = constants.head_buffer_bytes_default,
+        .socket_buffer_bytes = constants.head_buffer_bytes_default,
     });
     defer bed.tearDown();
 

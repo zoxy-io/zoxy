@@ -1,11 +1,10 @@
-//! Directed Server scenarios over SimIo (§9). With the relay in place
-//! (slice 8) these prove the actual L4 promise: a client's bytes reach
-//! the origin and the echo comes back byte-exact through the proxy,
-//! under 1-byte partial deliveries and adversarial ordering; FINs relay
-//! in both directions; idle connections meet the deadline; every §8
-//! exhaustion rung is witnessed by its counter and by what the shed
-//! client observes on the wire (RST vs FIN); and counters reconcile
-//! with pools drained after every scenario.
+//! Directed Server scenarios over SimIo (§9). These prove the actual L4
+//! promise: a client's bytes reach the origin and the echo comes back
+//! byte-exact through the proxy, under short transfers and adversarial
+//! ordering; FINs relay in both directions; idle connections meet the
+//! deadline; every §8 exhaustion rung is witnessed by its counter and by
+//! what the shed client observes on the wire (RST vs FIN); and counters
+//! reconcile with pools drained after every scenario.
 
 const std = @import("std");
 
@@ -278,8 +277,9 @@ pub const TestBed = struct {
     /// The origin at index 0, then `blackholed_endpoints` addresses no
     /// dial ever completes against (#132). Four is what the concurrency
     /// scenarios need — enough endpoints that a serial sweep and a
-    /// concurrent one finish at times a test can tell apart — and it
-    /// fits `SimIo`'s own `blackholed_addresses_max`.
+    /// concurrent one finish at times a test can tell apart — and its
+    /// three black holes fit the simulator's own bound on them
+    /// (`aimed_faults_max`, eight).
     endpoints: [4]io_module.Address,
     endpoints_count: u16,
     /// #428's slot table, when a scenario reserves endpoint slots.
@@ -911,7 +911,7 @@ test "watchdog: a loop that stops delivering is ended by the alarm it stopped re
     // (`ZevIo.alarmStart`, over the simulated twin).
     //
     // Stranding the timer plane is how a stall is provoked here, and it
-    // is the same shape as the real one: `dropPendingOps(.timer)` takes
+    // is the same shape as the real one: `strandPending(.timer)` takes
     // the armed watchdog tick and never delivers it, exactly as a loop
     // parked in a blocking syscall never gets round to it. Nothing else
     // in the run can end it — that is what makes the assertion below
@@ -953,7 +953,7 @@ test "watchdog: an uncapped drain is not killed by the watchdog that was serving
     //
     // The discriminator is that the run *ends by draining*. The watchdog
     // bound is shorter than the drain this scenario takes, so a watchdog
-    // that kept its alarm would have fired first and `alarmFired` would
+    // that kept its alarm would have fired first and `alarm_fired` would
     // say so.
     var bed: TestBed = undefined;
     try bed.setUp(std.testing.allocator, .{
@@ -2182,8 +2182,8 @@ test "health: consecutive refusals eject the endpoint" {
     defer bed.tearDown();
 
     // Nothing listens at the endpoint: every probe is refused. The third
-    // consecutive miss (constants.health_probe_fall) ejects; later misses
-    // keep counting probes but never re-eject.
+    // consecutive miss (constants.health_probe_fall_default) ejects; later
+    // misses keep counting probes but never re-eject.
     // Timed from the first sweep, which #395 starts at a random
     // offset into the first interval.
     bed.sim_io.simProcess().scheduleSignal(.terminate, bed.server.health.first_sweep_at_ns + 200 * std.time.ns_per_ms);
@@ -2213,7 +2213,7 @@ test "health: rise restores an ejected endpoint after passing probes" {
     // Three injected dial faults fail exactly the first three probes —
     // ejecting the endpoint and witnessing §8 kernel pressure on the
     // probe path — then the listening origin answers, and the second
-    // consecutive pass (constants.health_probe_rise) restores it.
+    // consecutive pass (constants.health_probe_rise_default) restores it.
     bed.sim_io.failNextDial(&.{ .ip = TestBed.originAddress() }, .out_of_buffers);
     bed.sim_io.failNextDial(&.{ .ip = TestBed.originAddress() }, .out_of_buffers);
     bed.sim_io.failNextDial(&.{ .ip = TestBed.originAddress() }, .out_of_buffers);

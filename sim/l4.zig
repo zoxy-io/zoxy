@@ -30,7 +30,8 @@ comptime {
     assert(random_token_bytes_max <= token_bytes_max);
 }
 /// Fits every header shape the harness scripts (#142): the longest is a
-/// v1 TCP4 line at 46 bytes; v2 LOCAL and INET are 16 and 28.
+/// v2 INET6 header at 52 bytes; a v1 line is at most 50 (TCP6), and v2 LOCAL
+/// and INET are 16 and 28.
 pub const prefix_bytes_max: u8 = 64;
 
 /// A minimal ClientHello in one record (RFC 8446 §4.1.2), naming `name` in

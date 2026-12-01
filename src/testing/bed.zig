@@ -14,8 +14,10 @@
 //! - listeners are plaintext HTTP bound to IP addresses — no TLS, no l4 —
 //!   and endpoints are IP addresses (a `unix:` endpoint is the stock
 //!   simulator's to cover);
-//! - no adversary: no injected resets, faults or short reads, so the seed
-//!   shapes delivery order and timer jitter, not failures;
+//! - no adversary: no injected resets, faults, short reads or delays, so
+//!   the simulator delivers in one order whatever the seed, and the seed
+//!   shapes only what the server draws from its entropy (a probe sweep's
+//!   start offset), not delivery or failures;
 //! - a client sends its bytes as given and closes once one response is
 //!   complete; the last client to finish begins the drain, which is what
 //!   ends `run` — so a bed runs once;

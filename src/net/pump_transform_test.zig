@@ -1,11 +1,11 @@
 //! The transform seam under a real, non-identity transform (§4, §6, §9).
 //!
-//! `pump.zig`'s transform hooks are identity for every production policy,
+//! `pump.zig`'s transform hooks are identity for every plaintext policy,
 //! and identity proves nothing about the property they exist for: that the
 //! bytes on the wire can be a different count, in a different buffer, from
-//! the bytes framing measured. This file is the seam's first real user —
-//! deterministic and crypto-free — so those mechanics are exercised before
-//! TLS depends on them.
+//! the bytes framing measured. TLS termination (§4) is their production
+//! user; this file drives them with a toy of its own — deterministic and
+//! crypto-free — so those mechanics are pinned apart from the engine.
 //!
 //! The toy mirrors TLS's shape: the *client* side of the connection speaks
 //! frames (`[u16 big-endian length][payload]`) while framing and the upstream
@@ -27,11 +27,11 @@
 //!   3. a transform may yield *nothing* from a read (a frame split across
 //!      deliveries) without that meaning end of message.
 //!
-//! The oracle is byte-exactness in both directions under the adversary's
-//! 1-byte deliveries across a spread of seeds: the payload must reach the
-//! origin whole, and the origin's echo must come back framed and whole. The
-//! scratch lives here rather than on `Conn` — a slot does not grow a field
-//! for a test, and issue #75 already measured the cost of the one it has.
+//! The oracle is byte-exactness in both directions under short transfers
+//! across a spread of seeds: the payload must reach the origin whole, and
+//! the origin's echo must come back framed and whole. The scratch lives
+//! here rather than on `Conn` — a slot does not grow a field for a test,
+//! and issue #75 already measured the cost of the one it has.
 
 const std = @import("std");
 const io_module = @import("../io/io.zig");
@@ -716,8 +716,8 @@ const Harness = struct {
         assert(scratch.isClean());
         const conn = bed.server.conns.acquire().?;
         // One stream per connection (#274), like the admission tail this
-        // bed stands in for: the pump seam does not read it yet, but the
-        // release rule this harness asserts at teardown does.
+        // bed stands in for: the pump runs on the stream, and the release
+        // rule this harness asserts at teardown reads it too.
         const stream = bed.server.streams.acquire().?;
         stream.prepare(conn);
         conn.stream = stream;

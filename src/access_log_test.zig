@@ -255,8 +255,9 @@ test "access log: a failed sink write stops the log and is witnessed once" {
 }
 
 test "access log: a short write resumes rather than losing its tail" {
-    // The sink takes one byte at a time, so a single line needs as many
-    // completions as it has bytes — the resume path, driven to its limit.
+    // Every sink write of more than a byte moves less than it asked, at a
+    // uniform length, so a single line takes several completions — the
+    // resume path, on every write.
     var harness: Harness = undefined;
     try harness.setUp(testing.allocator, constants.access_log_buffer_bytes_min, 0);
     defer harness.tearDown();

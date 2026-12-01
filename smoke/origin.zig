@@ -4,10 +4,11 @@
 //!
 //! It is Zig rather than nginx on purpose. Tier 1 spawns nginx because a
 //! *band* wants a production-grade origin to measure against; a
-//! per-change gate wants the opposite trade. nginx in the CI closure is a
-//! new dependency to fetch on every run — devenv.nix keeps that closure
-//! to zig plus kcov deliberately — and the gate's verdicts are equalities
-//! on zoxy's own output, which no property of the origin's C makes truer.
+//! per-change gate wants the opposite trade. nginx in CI is a new
+//! dependency to fetch on every run — the job that runs this gate
+//! installs the pinned Zig and nothing else, deliberately — and the
+//! gate's verdicts are equalities on zoxy's own output, which no property
+//! of the origin's C makes truer.
 //! Owning the origin also makes its *deliveries* something the gate can
 //! shape, which some of what this tier reaches (a response filling zoxy's
 //! head buffer, §7) is a property of.

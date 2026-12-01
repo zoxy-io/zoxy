@@ -4,11 +4,11 @@
 //! itself still links nothing of zssl or libcrypto: it spawns this as it
 //! spawns the proxy, and judges the one line this prints.
 //!
-//! Independent HTTP/3 implementations are the merge tier's — h3spec, and
-//! curl over ngtcp2 by hand. What this adds is the every-change claim: the
-//! shipped build, on a real kernel, serves an HTTP/3 request end to end —
-//! datagrams, the handshake, the session, the origin and back — and the
-//! ReleaseSafe twin does too.
+//! Independent HTTP/3 implementations are checked outside `ci` — h3spec
+//! in CI's `conformance` job, and curl over ngtcp2 by hand. What this
+//! adds is the `ci` claim: the shipped build, on a real kernel, serves an
+//! HTTP/3 request end to end — datagrams, the handshake, the session, the
+//! origin and back — and the ReleaseSafe twin does too.
 
 const std = @import("std");
 const zoxy = @import("zoxy");
