@@ -47,7 +47,19 @@ jobs:
             # default baseline is plain SSE2, which caps hparse's vector width
             # at 128 bits (std.simd.suggestVectorLength keys off target CPU
             # features, DESIGN.md §7); v3 doubles it to 256.
-            cpu: x86_64_v3
+            #
+            # Plus AES-NI and PCLMULQDQ, which every Intel and AMD CPU at the
+            # v3 level has but the level itself does not name. std.crypto
+            # picks its AES and GHASH at compile time from these features, so
+            # without them the session-ticket AES-256-GCM
+            # (src/tls/Tickets.zig) runs bitsliced software AES on every full
+            # handshake: 4.7% of zoxy's cycles per handshake, measured at
+            # 2.1.0 on a P-256, x25519 TLS 1.3 handshake. TLS records are
+            # unaffected either way: libcrypto dispatches its AES-NI on cpuid
+            # at runtime. SHA-NI is deliberately not added: Intel parts before
+            # Ice Lake (Skylake and Cascade Lake Xeons included) lack it, and
+            # a binary built with it dies on SIGILL there.
+            cpu: x86_64_v3+aes+pclmul
             static: true
           - label: aarch64-linux
             os: ubuntu-24.04-arm
