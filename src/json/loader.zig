@@ -1736,16 +1736,16 @@ pub const LimitsJson = struct {
                 "92 KiB plus a plaintext buffer), so a TLS deployment's " ++
                 "memory follows this number. Zero exactly when no listener " ++
                 "terminates TLS.",
-            .minimum = 1,
+            .minimum = 0,
             .maximum = constants.tls_engines_max,
         },
         .tunnels = .{
             .desc = "Concurrent tunnelled upgrades. Each holds its own relay " ++
                 "buffer and upstream socket for its whole life, so tunnels never " ++
-                "draw on the pools ordinary traffic shares. Required when some " ++
-                "listener allows an upgrade and rejected otherwise; there is no " ++
-                "default.",
-            .minimum = 1,
+                "draw on the pools ordinary traffic shares. Required, and at " ++
+                "least 1, when some listener allows an upgrade; zero or absent " ++
+                "otherwise. There is no default.",
+            .minimum = 0,
             .maximum = constants.tunnels_max,
         },
         .h2_connections = .{
@@ -5727,8 +5727,10 @@ const schema_gaps = [_]SchemaGapEntry{
     .{ .name = "LimitRelayBuffersOverConnSlots", .gap = .budget },
     .{ .name = "LimitH2StreamsRequired", .gap = .budget },
     .{ .name = "LimitH2StreamsWithoutHttp2", .gap = .budget },
+    .{ .name = "LimitTlsEnginesOutOfRange", .gap = .budget },
     .{ .name = "LimitTlsEnginesOverConnSlots", .gap = .budget },
     .{ .name = "LimitTlsEnginesWithoutTlsListener", .gap = .budget },
+    .{ .name = "LimitTunnelsOutOfRange", .gap = .budget },
     .{ .name = "LimitTunnelsOverConnSlots", .gap = .budget },
     .{ .name = "LimitTunnelsRequired", .gap = .budget },
     .{ .name = "LimitTunnelsWithoutUpgrades", .gap = .budget },
@@ -8705,6 +8707,17 @@ test "config: tls_engines follows the tls listeners, and refuses a mismatch" {
         const parsed = try expectParseOk(&arena_state, head ++ tail ++ close);
         try std.testing.expectEqual(@as(u32, 0), parsed.limits.tls_engines);
     }
+    // Stated, the same zero is the same config, and the schema must
+    // admit it too (#305): its minimum is zero, not one.
+    {
+        var arena_state: std.heap.ArenaAllocator = undefined;
+        defer arena_state.deinit();
+        const parsed = try expectParseOk(
+            &arena_state,
+            head ++ tail ++ ",\"limits\":{\"tls_engines\":0}" ++ close,
+        );
+        try std.testing.expectEqual(@as(u32, 0), parsed.limits.tls_engines);
+    }
     // A TLS listener with no stated limit: conn slots, capped at the
     // engine ceiling — every connection could be mid-handshake at once.
     {
@@ -9032,6 +9045,19 @@ test "config: the tunnel pool has no derived default, and binds to the allowlist
         const parsed = try expectParseOk(&arena_state,
             \\{"listeners":[{"bind":"127.0.0.1:1","l4":{"cluster":"a"}}],
             \\ "clusters":{"a":{"endpoints":["127.0.0.1:9"]}},
+            \\ "timeouts":{"connect_ms":1,"idle_ms":2,"drain_deadline_ms":1}}
+        );
+        try std.testing.expectEqual(@as(u32, 0), parsed.limits.tunnels);
+    }
+    // Stated, the same zero is the same config, and the schema must
+    // admit it too (#305): its minimum is zero, not one.
+    {
+        var arena_state: std.heap.ArenaAllocator = undefined;
+        defer arena_state.deinit();
+        const parsed = try expectParseOk(&arena_state,
+            \\{"listeners":[{"bind":"127.0.0.1:1","l4":{"cluster":"a"}}],
+            \\ "clusters":{"a":{"endpoints":["127.0.0.1:9"]}},
+            \\ "limits":{"tunnels":0},
             \\ "timeouts":{"connect_ms":1,"idle_ms":2,"drain_deadline_ms":1}}
         );
         try std.testing.expectEqual(@as(u32, 0), parsed.limits.tunnels);
