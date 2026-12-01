@@ -1289,14 +1289,15 @@ test "l4: a refused dial passively ejects the endpoint it was for" {
 }
 
 test "teardown: a drain racing its own upstream dial peaks at four armed ops" {
-    // The §8 worst case the ring budget must cover: the drain deadline
+    // The worst case §5's ring budget must cover: the drain deadline
     // reaps a connection whose upstream dial is still in flight, teardown
     // arms both cancels on top of {connect, deadline}, and the delayed
     // dial then completes against its own cancel. Closes are synchronous
     // after the full drain (continueTeardown, not ring ops at all), so
-    // the peak stays at conn_ops_max = 4 — when closes were ring ops
-    // merely submitted eagerly, seeds that reach the race co-armed five
-    // ops ({deadline, both cancels, both closes}). These reach it on zev's
+    // the peak stays at four, `conn_ops_max` plus `stream_ops_max` (two
+    // each) — when closes were ring ops merely submitted eagerly, seeds
+    // that reach the race co-armed five ops ({deadline, both cancels,
+    // both closes}). These reach it on zev's
     // simulator (#509: swept 1..600, 496 of them do, where SimIo's
     // scheduler gave a handful in 400), pinned so the race, not just some
     // teardown, is what every run witnesses.
