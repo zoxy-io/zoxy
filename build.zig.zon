@@ -90,11 +90,12 @@
         // both harnesses. A C surface in the *measurement* binaries, never
         // the proxy — no `src/` file imports zrk.
         //
-        // The two are nine zssl commits apart, merges aside: v3.0.1 pins
+        // The two are ten zssl commits apart, merges aside: v3.0.1 pins
         // 827c7e5, and this file moved to 5f5c582 for #271's server-side
         // ALPN, then to 69fa0aa for zoxy-io/zssl#23, then to 10464cb for
         // #449's QUIC mode, then to a0395bd for the client's cipher-suite
-        // offer (see the zssl record). Harmless for the reason it was
+        // offer, then to e7638e2 for libcrypto's SHA-2 under the handshake
+        // (#528; see the zssl record). Harmless for the reason it was
         // harmless before: neither binary holds both — the harnesses link
         // zrk's, the proxy under test is a separate process linking this
         // one — and both reach the one zoxy-io/openssl 0377b65. Of the
@@ -105,7 +106,10 @@
         // QUIC mode adds machines zrk's TCP path never calls, and refuses
         // a TCP ClientHello carrying QUIC's transport parameters, which
         // zrk's TCP client never sends. a0395bd's offer defaults to the
-        // three suites zrk's client already sent, in the same order. The
+        // three suites zrk's client already sent, in the same order.
+        // e7638e2 changes only which SHA-2 the handshake hashes with, so
+        // zrk's client sends the same bytes, and the openssl both reach
+        // (3.5.7) exports the `SHA256_*`/`SHA384_*` it calls. The
         // optimize-mode collision that keeps `zoxy-profile-harness` off
         // the `zoxy` module (see build.zig) is unaffected and still
         // reason enough on its own. Bring them together when zrk next moves.
@@ -532,6 +536,26 @@
         // gates are the evidence, and the paragraphs below are the
         // record of reading them.
         //
+        // Re-audit for e7638e2, 2026-12-01 (#528): zoxy-io/zssl#27, one
+        // commit over a0395bd, performance only. The transcript, HKDF and
+        // the Finished and binder HMACs hashed with std's SHA-2, whose
+        // SHA-NI path is chosen at compile time and so never taken by a
+        // release built for `x86_64_v3` or generic aarch64. They now hash
+        // through libcrypto's low-level `SHA256_*`/`SHA384_*`, which picks
+        // SHA-NI, AVX2 or ARMv8 from cpuid at run time; HMAC and HKDF stay
+        // Zig over that type, and RSA-PSS verification stays on std. The
+        // context is a value, so the transcript still snapshots by copy
+        // and nothing reaches the libcrypto heap. `Transcript.empty` and
+        // the per-suite `empty` constants became `init()` (a C call cannot
+        // run at comptime); nothing here named them. What it buys, on the
+        // release build: user cycles per full handshake 434K -> 352K
+        // (-18.9%), equal to a build with SHA-NI compiled in (354K).
+        // What it costs: a TLS engine shrinks 96304 -> 96256 B on `zoxy
+        // --check`. Gated in zssl's test suite in Debug, ReleaseSafe and
+        // `-Dcpu=x86_64_v3` (219/219, a new differential against std
+        // among them), interop, BoGo (462), tlsfuzzer (22) and TLS-Anvil
+        // (115, 0 failed) on zoxy-io/zssl#27.
+        //
         // Re-audit for a0395bd, 2026-11-28: zoxy-io/zssl#26, one commit over
         // 10464cb, for this sweep's QUIC cipher suites. The ClientHello's
         // suites become `ClientHandshake.Config.cipher_suites`, defaulting to
@@ -756,8 +780,8 @@
         // RFC 8446 §4.3.2's CertificateRequest, RFC 5705 exporters, and
         // 0-RTT with the strike register RFC 8446 §8.2 needs.
         .zssl = .{
-            .url = "git+https://github.com/zoxy-io/zssl#a0395bd26faf7f34ba7f3ffa4c8202593121b55f",
-            .hash = "zssl-0.0.1-5ocyiM9DFACDPaawM_ZRQsht7WqXrup2mgJYSkm6sJuc",
+            .url = "git+https://github.com/zoxy-io/zssl#e7638e2dc1ec4611c0d7e09ce50c0222afa59ecd",
+            .hash = "zssl-0.0.1-5ocyiI9nFABiAEvgpVqemWg5B8dJN4bhI0dIFN3V9Km8",
         },
     },
     // What a dependent receives (#417). `src` is the library and
