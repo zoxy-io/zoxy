@@ -1,6 +1,6 @@
-# devenv inputs (https://devenv.sh/inputs/). Pinned to the same nixpkgs
-# branch as flake.nix so both surfaces resolve the same zig_0_17 toolchain;
-# the exact revision lands in devenv.lock.
+# devenv inputs (https://devenv.sh/inputs/). The nixpkgs branch the dev
+# shell's zig_0_17 comes from; the exact revision lands in devenv.lock,
+# and build.zig.zon's `minimum_zig_version` must name the zig it resolves.
 inputs:
   nixpkgs:
     url: github:NixOS/nixpkgs/nixos-unstable

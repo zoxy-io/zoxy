@@ -74,7 +74,7 @@ and the **proxy-specific deltas**. When in doubt, read the original.
 - State invariants **positively**: `if (index < length) { holds } else { … }`.
   Negations are error-prone.
 - **Functions run to completion without suspending** — this is why our I/O is
-  callback-based (see DESIGN.md §I/O), so precondition assertions hold for the
+  callback-based (see DESIGN.md §4), so precondition assertions hold for the
   whole function body.
 - Prefer simpler return types: `void > bool > u64 > ?u64 > !u64`.
 - Pass options explicitly at the call site; don't rely on library defaults.
