@@ -5,8 +5,9 @@
 [![Discord](https://img.shields.io/discord/1530882611159760956)](https://discord.gg/BGbb7VtYA)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-zoxy is built on the [TigerBeetle](https://tigerbeetle.com) I/O model — completion-based
-with caller-owned completions — and follows [TigerStyle](docs/TIGER_STYLE.md):
+zoxy is an L4/L7 reverse proxy written in Zig. It is built on the
+[TigerBeetle](https://tigerbeetle.com) I/O model — completion-based with
+caller-owned completions — and follows [TigerStyle](docs/TIGER_STYLE.md):
 **all memory is reserved at startup, and the request-serving path allocates nothing.**
 
 One thread owns one `io_uring` and every pool. Scale-out is N independent
@@ -29,9 +30,21 @@ processes behind `SO_REUSEPORT`, never threads sharing memory.
   pickers, policies, handlers and checks ([`examples/edge`](examples/edge),
   [DESIGN.md §13](docs/DESIGN.md#13-embedding--the-library-seam))
 
+## Install
+
+```sh
+brew install zoxy-io/tap/zoxy   # macOS and Linux
+```
+
+Each [release](https://github.com/zoxy-io/zoxy/releases) also carries a
+tarball per platform (`x86_64` and `aarch64`, Linux and macOS) holding the
+one binary. Production means **Linux 6.1 or newer**, where zoxy runs on
+`io_uring`; an older kernel is refused at startup. The macOS build is for
+development.
+
 ## Quick start
 
-The binary takes exactly one argument, the path to a JSON config:
+The binary takes one argument, the path to a JSON config:
 
 ```sh
 zoxy config.json           # start the proxy
@@ -127,6 +140,3 @@ catch a bug whose only symptom is a wrong *rate*.
 ## License
 
 [MIT](LICENSE) © 2026 Vsevolod Strukchinsky
-
-[project-stage-badge: Development]: https://img.shields.io/badge/Project%20Stage-Development-yellowgreen.svg
-[project-stage-page]: https://blog.pother.ca/project-stages/
