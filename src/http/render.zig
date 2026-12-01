@@ -42,16 +42,17 @@ const protected_names = [_][]const u8{
     "transfer-encoding",
 };
 
-/// The one header this proxy writes on the client's behalf (§7). The edit
-/// guard bars it too — a filter can only write a constant, and one fixed
-/// address for every client is the opposite of forwarding one.
+/// One of the three headers this proxy writes on the client's behalf (§7),
+/// beside `client_cert_name` and `max_forwards_name`: its address. The
+/// edit guard bars it too — a filter can only write a constant, and one
+/// fixed address for every client is the opposite of forwarding one.
 const forwarded_for_name = "X-Forwarded-For";
 /// The verified client's leaf fingerprint, lowercase hex (#304).
 const client_cert_name = "X-Client-Cert-SHA256";
 /// SHA-256's 32 octets as hex: the value's one legal width.
 pub const client_cert_hex_bytes: u32 = 2 * std.crypto.hash.sha2.Sha256.digest_length;
 
-/// The second header this proxy writes on the client's behalf, and for a
+/// Another header this proxy writes on the client's behalf, and for a
 /// stricter reason (#240): RFC 9110 §7.6.2 requires each intermediary to
 /// replace the received value with its own decrement. Barred by the same
 /// edit guard — a rule writing a constant here would restate a number
@@ -539,10 +540,11 @@ const Staging = struct {
     }
 };
 
-/// Which proxy-written headers are replacing their inbound copies on
-/// this hop (§7). Each is `true` only where the caller has already
-/// written, or is about to write, its own line — so the header reaches
-/// the next hop exactly once and says what *this* hop decided.
+/// Which inbound headers this hop strips because it owns them (§7). The
+/// first three are `true` only where the caller has already written, or
+/// is about to write, its own line — so the header reaches the next hop
+/// exactly once and says what *this* hop decided; the fourth wherever a
+/// client sent its own copy.
 const Suppress = struct {
     /// The §7 forwarded-address line: under `replace` because the inbound
     /// chain is untrusted, under `append` because the caller already
@@ -564,20 +566,21 @@ const Suppress = struct {
     /// a plaintext one too.
     client_cert: bool = false,
 
-    /// Whether this hop writes any of the three. Hoisted out of the
-    /// header walk for the same reason `has_suppressing_edit` is: all
-    /// three are off for an ordinary forwarded request — forwarding is
-    /// opt-in per listener, absolute-form is rare and a hop budget rarer
-    /// — and that case should cost one predictable branch for the whole
-    /// walk rather than a tag dispatch on every header (§9: the render is
-    /// the top user-CPU cost under load).
+    /// Whether this hop strips any of the four. Hoisted out of the header
+    /// walk for the same reason `has_suppressing_edit` is: all four are
+    /// off for an ordinary forwarded request — forwarding is opt-in per
+    /// listener, absolute-form is rare, a hop budget rarer, and a client
+    /// has no honest reason to send its own fingerprint header — and that
+    /// case should cost one predictable branch for the whole walk rather
+    /// than a tag dispatch on every header (§9: the render is the top
+    /// user-CPU cost under load).
     fn any(suppress: Suppress) bool {
         return suppress.forwarded_for or suppress.host or suppress.max_forwards or
             suppress.client_cert;
     }
 
     fn claims(suppress: Suppress, tag: parser.HeaderName) bool {
-        // Only reached when `any` already said one of the three is on, so
+        // Only reached when `any` already said one of the four is on, so
         // the common answer here is "some *other* header" rather than
         // "nothing is suppressed at all".
         assert(suppress.any());
@@ -603,8 +606,8 @@ fn appendEndToEndHeaders(
     edits: []const filter.AppliedHeaderEdit,
     /// The headers this proxy writes itself on this hop, whose inbound
     /// copies must therefore not travel beside them (§7). One struct
-    /// rather than a row of bools: they are the same rule three times,
-    /// and three adjacent booleans at a call site is an argument swap
+    /// rather than a row of bools: they are the same rule four times,
+    /// and four adjacent booleans at a call site is an argument swap
     /// waiting to happen.
     suppress: Suppress,
     /// True when this hop is *participating* in a protocol upgrade
@@ -648,7 +651,7 @@ fn appendEndToEndHeaders(
             break;
         }
     }
-    // The same decision for the proxy's own three, and made here for the
+    // The same decision for the proxy's own four, and made here for the
     // same reason: a request this hop writes none of them for skips the
     // per-header tag dispatch entirely.
     const has_suppression = suppress.any();
