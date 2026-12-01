@@ -80,8 +80,8 @@ comptime {
     assert(overload_limits.relay_buffers >= 1);
 }
 
-/// The bulk response the large-body bands request. 256 KiB is 64 relay
-/// buffers' worth (§5's 4 KiB halves), so a request is dominated by the
+/// The bulk response the large-body bands request. 256 KiB is 16 relay
+/// buffers' worth (§5's 16 KiB halves), so a request is dominated by the
 /// recv→send→recv loop rather than by its head — which is the point: these
 /// bands price a *byte*, where the keep-alive bands price a request. The
 /// path is served by the origin from a file of this size.
@@ -124,7 +124,7 @@ const Flags = struct {
     /// Requests per second for the large-body bands. At
     /// `large_body_bytes` each, 400/s offers ~100 MiB/s through the hop —
     /// enough that per-byte cost dominates, and well inside what loopback
-    /// and a 4 KiB relay buffer sustain, so the band measures the proxy
+    /// and a 16 KiB relay buffer sustain, so the band measures the proxy
     /// rather than the generator.
     large_rate: u64 = 400,
     connections: u32 = 32,

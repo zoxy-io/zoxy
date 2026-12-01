@@ -3,7 +3,7 @@
 //! CI gate. Example:
 //!
 //!   zig build bench-micro
-//!   poop ./zig-out/bin/zoxy-bench-pool ./new/zoxy-bench-pool
+//!   poop ./zig-out/bin/zoxy-bench-pool_acquire_release ./new/zoxy-bench-pool_acquire_release
 
 const std = @import("std");
 
