@@ -7,20 +7,23 @@
 //!   and holds it for the connection's life, so this pool has the conn
 //!   slots' capacity and occupancy. An HTTP/1.1 connection runs its
 //!   exchanges on it one at a time. An HTTP/2 connection's carries the
-//!   socket's one recv and one send, and runs no exchange of its own.
+//!   socket's one recv and one send, and runs no exchange of its own; nor
+//!   does an HTTP/3 connection's (#449), whose datagrams travel on its
+//!   listener's endpoint.
 //! - **Shared streams** (#275), `limits.h2_streams`: each multiplexed
-//!   HTTP/2 exchange takes one for the life of one request.
+//!   exchange, HTTP/2's or HTTP/3's, takes one for the life of one request.
 //!
 //! §5's release rule and its generation discipline hold one layer down,
 //! for both. A straggling completion into a recycled *stream* is the same
 //! bug as one into a recycled slot, and it has to fail the same way.
 //!
 //! The 1:1 admission cap is what holds the per-connection ring budget
-//! still. `conn_ops_max` is a conn share plus a stream share, and their
-//! sum at one admission stream per connection is exactly what it was
-//! before the split. So the CQ ceiling and the printed fd form did not
-//! move, an equality sharp enough that a changed banner means the split
-//! took something with it that it should not have. A shared stream is
+//! still. A connection costs a conn share (`conn_ops_max`) plus a stream
+//! share (`stream_ops_max`), and their sum at one admission stream per
+//! connection is exactly what it was before the split. So the CQ ceiling
+//! and the printed fd form did not move, an equality sharp enough that a
+//! changed banner means the split took something with it that it should
+//! not have. A shared stream is
 //! charged its own ops beside that divisor (§5), which is why
 //! `h2_streams` is required rather than guessed.
 
@@ -44,17 +47,16 @@ const assert = std.debug.assert;
 /// The two counts are one debt, kept in the units *framing* works in:
 /// `framed_len` is what framing assigned to this message out of the last
 /// recv, and `credited_len` is how much of that the target has accepted —
-/// a short send resumes from there. Today every send writes those same
-/// bytes, so the debt is settled in the units it was incurred and
-/// `pending` can slice one buffer with both cursors.
+/// a short send resumes from there. On a plain direction every send writes
+/// those same bytes, so the debt is settled in the units it was incurred
+/// and `pending` can slice one buffer with both cursors.
 ///
-/// A *transforming* direction breaks that symmetry, and §4's TLS
-/// termination is the one coming: the wire would carry ciphertext, which is
-/// neither the same bytes nor the same count, so it has to keep its own
-/// wire cursor and credit this debt only once a whole framed chunk is out.
-/// Naming the debt apart from the wire is what keeps that a change to
-/// `credit` and `pending` rather than a change at every call site — and
-/// until then, that the two are the same bytes is what `pending` asserts.
+/// A *transforming* direction breaks that symmetry — §4's TLS
+/// termination, whose wire carries ciphertext, neither the same bytes nor
+/// the same count. It keeps its own wire cursor and credits this debt only
+/// once a whole framed chunk is out (the pump's `sendSlice` and
+/// `creditSend` hooks). Naming the debt apart from the wire is what keeps
+/// that to those two hooks rather than a change at every call site.
 pub const DirectionState = struct {
     phase: Phase = .idle,
     /// Bytes framing assigned to this message from the last recv.
@@ -223,7 +225,8 @@ pub const ClientWrite = struct {
 /// on the L4 path, which has no smaller unit. The arrays are deliberately
 /// not cleared by `reset`: the lengths beside them gate every read, so
 /// clearing 500-odd bytes per request would be work for an invariant that
-/// already holds — the same argument `Conn.head` makes.
+/// already holds — the same argument the head buffer makes
+/// (`head_buffer_id`).
 pub const LogState = struct {
     /// Monotonic nanoseconds at which this request — or, on L4, this
     /// connection — began: `Io.nowNs`, the per-tick clock (§4). Zero means
@@ -403,14 +406,14 @@ pub fn Stream(comptime IoType: type, comptime ConnType: type) type {
         generation: u32,
         /// The connection this stream runs on. Installed at acquisition
         /// and constant for the stream's life: a stream never migrates
-        /// between connections here, and does not under #173 either —
-        /// RFC 9113 identifiers are scoped to one connection.
+        /// between connections, multiplexed ones (#275, #449) included —
+        /// HTTP/2's and QUIC's stream identifiers are scoped to one
+        /// connection.
         ///
         /// A back-pointer rather than a lookup because it is what the
-        /// completion handlers will read. The Io seam takes a typed
-        /// userdata pointer, so an op moved onto a stream (slice 2)
-        /// arrives as `*Stream` and reaches everything else through
-        /// exactly this field.
+        /// completion handlers read. The Io seam takes a typed userdata
+        /// pointer, so an op on a stream arrives as `*Stream` and reaches
+        /// everything else through exactly this field.
         conn: *ConnType,
         /// The exchange's armed set (§5). The connection's own deadline
         /// pair stays on `Conn`: a deadline is the *connection's* clock,
@@ -642,24 +645,26 @@ pub fn Stream(comptime IoType: type, comptime ConnType: type) type {
             request_method: parser.Method = .get,
             request_framing: Framing = .none,
             response_framing: Framing = .none,
-            /// Bytes of `head` consumed by the request head; body excess
-            /// received with it sits at [request_head_len..head_len].
+            /// Bytes of the head buffer consumed by the request head; body
+            /// excess received with it sits at [request_head_len..head_len].
             request_head_len: u32 = 0,
-            /// Bytes of `upstream.head` consumed by the response head;
-            /// body excess received with it sits at [marker..head_len].
+            /// Bytes of the upstream's head buffer consumed by the response
+            /// head; body excess received with it sits at [marker..head_len].
             response_head_len_marker: u32 = 0,
-            /// Length of the rendered request head being sent into
-            /// upstream.head, and the cursor over it (short sends resume).
+            /// Length of the rendered request head being sent from the
+            /// upstream's head buffer, and the cursor over it (short sends
+            /// resume).
             /// The response head has no pair here: it goes out through the
             /// client-write channel, which owns its own cursor
             /// (`ClientWrite`).
             rendered_request_len: u32 = 0,
             request_head_sent: u32 = 0,
             /// Response body bytes that arrived coalesced with the response
-            /// head and did not fit in `conn.head` beside the rendered head:
-            /// they follow it from `upstream.head[response_head_len_marker..]`
-            /// as the channel's next write. Zero when the excess rode along
-            /// with the head, or when there was none.
+            /// head and did not fit in the head buffer beside the rendered
+            /// head: they follow it from the upstream's head buffer, at
+            /// `[response_head_len_marker..]`, as the channel's next write.
+            /// Zero when the excess rode along with the head, or when there
+            /// was none.
             response_excess_len: u32 = 0,
             /// Absolute cap on this exchange, set at routing from
             /// `request_timeout_ms` (§8); `storeDeadline` clamps every
@@ -723,12 +728,12 @@ pub fn Stream(comptime IoType: type, comptime ConnType: type) type {
             /// mismatch. The replay rebuild re-derives it from its
             /// re-parse, like the framing.
             sticky_cookie: ?u64 = null,
-            /// True once the request head has been forwarded off conn.head
-            /// (head sent and any coalesced body excess drained), so the
-            /// response head may render into conn.head (§7 buffer rotation).
+            /// True once the request head has been forwarded off the head
+            /// buffer (head sent and any coalesced body excess drained), so
+            /// the response head may render into it (§7 buffer rotation).
             request_head_vacated: bool = false,
-            /// The origin's head parsed while conn.head was still occupied;
-            /// render it once `request_head_vacated`.
+            /// The origin's head parsed while the head buffer was still
+            /// occupied; render it once `request_head_vacated`.
             response_render_pending: bool = false,
             /// True once any response byte reached the client — the §8
             /// verdict split between answering 502 and plain teardown.
@@ -765,7 +770,8 @@ pub fn Stream(comptime IoType: type, comptime ConnType: type) type {
             upstream_was_reused: bool = false,
             /// The request leg entered the body pump: relay-buffer chunks
             /// flowed and were overwritten, so the try is no longer
-            /// reconstructible from conn.head — replay is off the table.
+            /// reconstructible from the head buffer — replay is off the
+            /// table.
             request_body_pumped: bool = false,
             /// The one free replay is spent (§7): a failure on the replay
             /// try answers 502 like any other, never a second replay.
@@ -1036,7 +1042,7 @@ pub fn Stream(comptime IoType: type, comptime ConnType: type) type {
 
         /// Records the arm in the op and the armed set; call immediately
         /// before submitting through the seam. The mirror of `Conn.arm`,
-        /// enforcing this half of the §8 ring budget at its own arm site:
+        /// enforcing this half of the §5 ring budget at its own arm site:
         /// the CQ is sized as `conn_ops_max` per conn slot plus
         /// `stream_ops_max` per stream slot, so exceeding either here is
         /// the invariant violation the budget makes unreachable.
@@ -1046,7 +1052,7 @@ pub fn Stream(comptime IoType: type, comptime ConnType: type) type {
             @field(stream.armed, bit) = true;
             assert(stream.armedCount() <= constants.stream_ops_max);
             // The combined per-connection peak, tracked at both arm sites
-            // so it reads the same number it always did (§8): what the CQ
+            // so it reads the same number it always did (§5): what the CQ
             // is charged for an admitted connection did not change when
             // the ops moved, and a peak that quietly grew would say the
             // split took something with it.

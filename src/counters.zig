@@ -4,7 +4,7 @@
 //! These were relaxed atomics until the §9 profile priced the `lock`
 //! prefix on the #299 exchange path; `Value` carries the full reasoning.
 //! A metrics or admin *thread* would change that answer, and nothing in
-//! §4's one-thread-one-ring model proposes one. The simulator asserts
+//! §3's one-thread-one-ring model proposes one. The simulator asserts
 //! `reconcile` under every seed: work is never lost, every shed is
 //! witnessed.
 
@@ -734,8 +734,8 @@ pub const Counters = struct {
     health_probes_concurrent: Value = Value.init(0),
     /// §8 rung: ENOBUFS/ENOMEM-class op failures, one per treated op —
     /// across every completion (accept, connect, setNodelay, and the relay
-    /// recv/send data path). The total; `kernel_pressure_by_op` below
-    /// partitions it.
+    /// recv/send data path). The total; the per-op
+    /// `kernel_pressure_<op>` counters below partition it.
     kernel_pressure_errors: Value = Value.init(0),
     /// The same failures split by the syscall that produced them.
     ///
@@ -966,7 +966,7 @@ pub const Counters = struct {
     /// Nothing here is shared between threads, so nothing here needs a
     /// locked read-modify-write. `src/` spawns no thread — scale-out is N
     /// processes behind `SO_REUSEPORT`, never threads sharing memory
-    /// (DESIGN.md §4) — the Prometheus render runs on the event loop that
+    /// (DESIGN.md §3) — the Prometheus render runs on the event loop that
     /// writes these, and SIGUSR1 stopped reading them in #310, which was
     /// the one asynchronous reader they ever had. The `.monotonic` orders
     /// these carried bought nothing on x86 either: an ordering is a

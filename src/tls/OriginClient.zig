@@ -1,4 +1,4 @@
-//! The client end of TLS to an origin (§7; #296): sans-I/O, like the
+//! The client end of TLS to an origin (§4; #296): sans-I/O, like the
 //! server's `Engine`, so what drives it — an `h2` cluster's pooled
 //! connection (`http/h2/origin_pool.zig`), or an HTTPS cluster's upstream
 //! connection (`net/upstream_tls.zig`) — keeps its one recv and one send
@@ -6,8 +6,9 @@
 //!
 //! It owns the zssl client handshake and every buffer the connection's TLS
 //! needs — a record's worth of wire in, a record's worth out, the
-//! handshake's reassembly, and decrypted application data waiting for the
-//! HTTP/2 session — so a pooled slot is a whole client, wired once.
+//! handshake's reassembly, and decrypted application data waiting for
+//! what reads it, the HTTP/2 session or the HTTPS upstream's exchange — so
+//! a pooled slot is a whole client, wired once.
 //!
 //! The chain the origin presents is judged by `trust.zig` against the
 //! cluster's anchors and its `server_name`, which is also the SNI it
@@ -132,7 +133,8 @@ pub fn finish(client: *OriginClient) void {
     client.started = false;
 }
 
-/// The origin selected HTTP/2, the only protocol this client offered.
+/// The origin selected HTTP/2 — on an `h2` cluster, the only protocol
+/// this client offered.
 pub fn alpnIsH2(client: *const OriginClient) bool {
     assert(client.connected);
     const selected = client.handshake.alpnSelected() orelse return false;

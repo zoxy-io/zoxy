@@ -6,7 +6,7 @@
 //! listener runs the strict TCP relay (`net/relay.zig`), an `http`
 //! listener runs the L7 state machine (`http/proxy.zig`); the shared
 //! accept gate, deadline, and teardown machinery serve both, as do the
-//! §8 pressure watermarks (one rule, three pools) and the deadline's
+//! §8 pressure watermarks (one rule, five pools) and the deadline's
 //! request-expiry verdict fork (§8: 504 when answerable, teardown
 //! otherwise).
 
@@ -67,18 +67,16 @@ pub fn Server(comptime runtime: Runtime) type {
         io: *IoType,
         config: *const config_module.Config,
         conns: Pool(ConnType),
-        /// The §5 stream pool (#274): one exchange per slot, and for now
-        /// exactly one slot per admitted connection.
+        /// The §5 stream pool (#274): one exchange per slot, and exactly
+        /// one slot per admitted connection — its admission stream.
         ///
-        /// Sized to `conn_slots` rather than given a limit of its own,
-        /// which is the whole shape of this slice: at one stream per
-        /// connection the pool cannot be exhausted independently, so it
-        /// adds no shed rung and no counter, and the ring budget it
-        /// re-derives comes out where it was. #173 is what makes the two
-        /// counts diverge — a shared pool sized for concurrent *streams*,
-        /// with `SETTINGS_MAX_CONCURRENT_STREAMS` an advertisement over
-        /// it and `REFUSED_STREAM` the rung when it runs dry — and that
-        /// is when it earns an operator-facing limit.
+        /// Sized to `conn_slots` rather than given a limit of its own: at
+        /// one stream per connection the pool cannot be exhausted
+        /// independently, so it adds no shed rung and no counter, and the
+        /// ring budget it re-derives comes out where it was. The exchanges
+        /// a connection multiplexes draw from `shared_streams` instead,
+        /// which is sized for concurrent *streams* and has the
+        /// operator-facing limit and the rung (`REFUSED_STREAM`).
         streams: Pool(StreamType),
         relay_buffers: Pool(relay.RelayBuffer),
         /// The §5 tunnel pool (#180): relay buffers for upgraded
@@ -97,7 +95,7 @@ pub fn Server(comptime runtime: Runtime) type {
         /// that did not ask for it.
         tunnel_buffers: Pool(relay.RelayBuffer),
         /// The shared upstream connection pool (§3, §5): leased per L7
-        /// exchange today; parking joins with keep-alive.
+        /// exchange, and parked between exchanges for keep-alive reuse.
         upstreams: upstream_module.UpstreamPool(IoType),
         /// The §5 upstream head buffers, pooled apart from the slots so a
         /// parked connection holds a socket and ~48 B of slot, never 8 KiB
@@ -138,11 +136,11 @@ pub fn Server(comptime runtime: Runtime) type {
         /// sized so it always fits the relay buffer it is forwarded through
         /// (`h2RequestWindow`).
         h2_request_window: u31,
-        /// The shared stream pool (#275): the exchanges HTTP/2 multiplexes,
-        /// `limits.h2_streams` of them. A pool of its own beside
-        /// `streams`, not a tail on it, so admission's one stream per
-        /// connection stays a reservation nothing else can draw down — and
-        /// `admitStream`'s acquire stays one that cannot fail.
+        /// The shared stream pool (#275): the exchanges HTTP/2 and HTTP/3
+        /// multiplex (#449), `limits.h2_streams` of them. A pool of its own
+        /// beside `streams`, not a tail on it, so admission's one stream
+        /// per connection stays a reservation nothing else can draw down —
+        /// and `admitStream`'s acquire stays one that cannot fail.
         shared_streams: Pool(StreamType),
         /// One head buffer per shared stream slot (#275) — what a
         /// multiplexed exchange's request is written into by the downgrade
@@ -151,9 +149,10 @@ pub fn Server(comptime runtime: Runtime) type {
         /// first frame, not at a kernel-chosen recv.
         stream_head_buffers: Pool(upstream_module.HeadBuffer),
         /// Where a multiplexed exchange's rendered response head is mapped
-        /// to the field section HTTP/2 sends (#275): one per process, lent
-        /// for one mapping at a time — the session copies the section out
-        /// before the mapping returns. Empty where no HTTP/2 is spoken.
+        /// to the field section HTTP/2 or HTTP/3 sends (#275, #449): one per
+        /// process, lent for one mapping at a time — the session copies the
+        /// section out before the mapping returns. Empty where no stream is
+        /// shared: no listener speaks HTTP/2 and none binds QUIC.
         h2_scratch: H2Exchange.Scratch,
         /// The §7 HTTP/2 origin pools: connections to `h2c` endpoints, each
         /// a carved client session unit from `h2_origin_slab`, and the
@@ -546,7 +545,7 @@ pub fn Server(comptime runtime: Runtime) type {
             accept_completion: IoType.Completion,
             /// Backoff timer for kernel-pressure accept failures; never
             /// armed while the accept itself is armed, so the per-listener
-            /// ring budget stays one op (§8).
+            /// ring budget stays one op (§5).
             retry_completion: IoType.Completion,
             cluster_index: u16,
             /// The listener's §7 route table, handed to each admitted L7
@@ -2340,7 +2339,7 @@ pub fn Server(comptime runtime: Runtime) type {
         }
 
         /// What an operator gets from a process that is about to stop
-        /// existing: which of the four planes never finished, what every
+        /// existing: which of the six planes never finished, what every
         /// still-held connection slot was waiting on, and the counters.
         /// Split from the decision above so that decision stays readable,
         /// and because a gate provoking this path wants the give-up
@@ -2500,10 +2499,10 @@ pub fn Server(comptime runtime: Runtime) type {
             // written for.
             assert(server.streams.isFullyReleased());
             assert(server.relay_buffers.isFullyReleased());
-            // Trivially true until a tunnel can exist, and stated now for
-            // exactly that reason: the §9 leak invariant is cheapest to
-            // extend while it cannot fail, and a pool added to the server
-            // but not to this enumeration is a leak nothing would report.
+            // A tunnel holds its buffer for its connection's life (#180),
+            // and every connection is gone. Stated for the §9 leak
+            // invariant: a pool added to the server but not to this
+            // enumeration is a leak nothing would report.
             assert(server.tunnel_buffers.isFullyReleased());
             // beginDrain reaped every parked slot synchronously and no
             // conn is left to lease one, so the pool must be empty.
@@ -2513,8 +2512,9 @@ pub fn Server(comptime runtime: Runtime) type {
             // and every released or parked upstream let go of its head.
             assert(server.head_buffers_in_use == 0);
             assert(server.upstream_head_buffers.isFullyReleased());
-            // Trivially true until anything serves HTTP/2 (#275), and
-            // stated now for the tunnel pool's reason above.
+            // Every HTTP/2 session and multiplexed stream went back with
+            // the connection that held it (#275, #449); stated for the
+            // tunnel pool's reason above.
             assert(server.h2_sessions.isFullyReleased());
             assert(server.shared_streams.isFullyReleased());
             assert(server.stream_head_buffers.isFullyReleased());
@@ -2878,9 +2878,9 @@ pub fn Server(comptime runtime: Runtime) type {
         /// tail so it is callable from either side of the fork — at
         /// admission for a fresh connection, and by any phase that runs
         /// *ahead* of the protocol and hands a live connection over when it
-        /// finishes. TLS termination is the phase that will need it
-        /// (§4): it is orthogonal to l4/http, so the protocol
-        /// fork happens after the handshake rather than at accept.
+        /// finishes. TLS termination is the reason (§4): it is orthogonal
+        /// to l4/http, so the protocol fork happens after the handshake
+        /// rather than at accept.
         ///
         /// It takes the protocol as an argument rather than reading it off
         /// the slot deliberately: a field with one writer and one reader
@@ -3731,9 +3731,10 @@ pub fn Server(comptime runtime: Runtime) type {
         /// every stream is acquired strictly after a conn slot and
         /// released strictly before one, so occupancy is equal at every
         /// point and a conn slot in hand *is* a stream slot in hand. The
-        /// assert below states that equality where it is relied on, so
-        /// the day #173 unpins the two counts this reads as a wall that
-        /// moved rather than as a silent overdraw.
+        /// exchanges a connection multiplexes (#275, #449) draw from
+        /// `shared_streams`, never from here, which is what keeps the two
+        /// counts pinned; the assert below states that equality where it
+        /// is relied on.
         fn admitStream(server: *Self, conn: *ConnType) *StreamType {
             assert(!server.draining);
             assert(server.streams.acquired_count < server.streams.capacity());
@@ -3856,7 +3857,7 @@ pub fn Server(comptime runtime: Runtime) type {
 
         /// The hand-over (#142): believe the header, stage any coalesced
         /// payload as the relay's opening debt, and start the protocol —
-        /// `startProtocol`'s anticipated second caller.
+        /// `startProtocol`'s second caller, after admission.
         fn finishProxyHeader(
             server: *Self,
             conn: *ConnType,
@@ -4940,7 +4941,8 @@ pub fn Server(comptime runtime: Runtime) type {
             }
             // The leased upstream slot rides the same release rule: its
             // socket (if any) was closed by the caller, so the slot is
-            // inert (§5). Parking replaces this with reuse later.
+            // inert (§5). A reusable one was parked at its exchange's end
+            // and is not leased here.
             if (conn.stream.upstream) |leased| {
                 server.releaseUpstream(leased);
                 conn.stream.upstream = null;
@@ -4985,7 +4987,7 @@ pub fn Server(comptime runtime: Runtime) type {
         /// close completions. A dial completing against its own teardown
         /// still peaks at four armed ops, split two and two across the
         /// slots since #274: the `conn_ops_max + stream_ops_max` budget
-        /// the CQ is sized by (§8).
+        /// the CQ is sized by (§5).
         pub fn continueTeardown(server: *Self, conn: *ConnType) void {
             assert(conn.state == .tearing_down);
             // §5's release rule, one level deeper since #274: the conn
@@ -6555,7 +6557,7 @@ pub fn Server(comptime runtime: Runtime) type {
         /// with hysteresis after an acquire/release. The engage crossing
         /// is witnessed by its counter; the wall (the pool's shed rung)
         /// still backs it up if pressure fails to relieve the load in
-        /// time. One rule for all three pools.
+        /// time. One rule for all five pools.
         fn updatePressureFlag(
             server: *Self,
             flag: *bool,
@@ -6650,7 +6652,7 @@ pub fn Server(comptime runtime: Runtime) type {
             return server.relay_pressure;
         }
 
-        /// The live occupancy of all three pools, read straight off them
+        /// The live occupancy of all five pools, read straight off them
         /// for a scrape or the exit tally (§8). The only producer of
         /// `Counters.Gauges` — nothing mirrors these levels, so nothing
         /// can disagree with the pool it reports.
@@ -6824,10 +6826,10 @@ pub fn Server(comptime runtime: Runtime) type {
             return @max(base / constants.pressure_idle_divisor, 1);
         }
 
-        /// An exchange's next deadline, `timeout_ms` from now. On its
-        /// connection's one timer — a multiplexed exchange's (#275) too, for
-        /// now, where it only refreshes the connection's window — the seam
-        /// a shared stream's own deadline will be kept behind.
+        /// An exchange's next deadline, `timeout_ms` from now: an
+        /// admission stream's is its connection's, and a multiplexed
+        /// exchange's (#275, #449) is its own, kept behind the connection's
+        /// one timer (`storeSharedDeadline`).
         pub fn storeExchangeDeadline(server: *Self, stream: *StreamType, timeout_ms: u32) void {
             assert(stream.conn.stream == stream or stream.muxed());
             assert(timeout_ms >= 1);
@@ -7100,24 +7102,24 @@ pub fn Server(comptime runtime: Runtime) type {
             server.rebaseDeadline(conn);
         }
 
-        /// Re-base the armed deadline to the freshly stored (earlier) target
-        /// (§8): the single lazy timer never moves *earlier* once armed (§4),
-        /// so an L7 dial needing a tighter per-try connect budget than the
-        /// head-read timer cancels it here — the one deadline cancel outside
-        /// teardown. onDeadlineRebase and onDeadline re-arm at the stored
+        /// Re-base an admission stream's armed deadline to the freshly
+        /// stored (earlier) target: the lazy timer does not move *earlier*
+        /// on its own (§4), so it is cancelled here (`rebaseTimer`) and
+        /// re-armed. onDeadlineRebase and onDeadline re-arm at the stored
         /// target once both the cancel and the timer's Canceled have drained
         /// (so the cancel cannot match the fresh timer). A path that already
         /// delivered the timer has no armed op to re-base, so it arms fresh.
         pub fn rebaseDeadline(server: *Self, conn: *ConnType) void {
-            // Three callers, all storing a target earlier than the armed
+            // Four callers, all storing a target earlier than the armed
             // timer. The dial's per-try connect budget (`.dialing`); the
             // request deadline installed at routing (`.reading_head`,
             // §8), which must re-base here because the reuse path never
-            // reaches the dial; and the #235 head budget, installed on the
-            // first parse that comes back Incomplete — also from
+            // reaches the dial; a consult's timeout inside it (#437), also
+            // from `.reading_head`; and the #235 head budget, installed on
+            // the first parse that comes back Incomplete — also from
             // `.reading_head`, but a different narrowing: routing
             // tightens to the *exchange* cap, this one tightens the idle
-            // window to the head read. That third one reaches here through
+            // window to the head read. That last one reaches here through
             // `narrowDeadline`, which is what establishes "earlier" for it
             // rather than assuming it.
             assert(conn.stream.phase == .dialing or conn.stream.phase == .reading_head);
@@ -7188,23 +7190,27 @@ pub fn Server(comptime runtime: Runtime) type {
                     server.continueTeardown(conn);
                     return;
                 }
-                // A live Canceled means a dialUpstream rebase (§8) shortened
-                // this timer to the per-try connect budget — the one deadline
-                // cancel outside teardown. Re-arm at the stored target, but
-                // only once the cancel op has drained, so the cancel cannot
-                // match the fresh timer; otherwise onDeadlineRebase re-arms.
+                // A live Canceled means a re-base (`rebaseTimer`) cancelled
+                // this timer for an earlier stored target — the one deadline
+                // cancel outside teardown, whichever narrowing asked for it.
+                // Re-arm at the stored target, but only once the cancel op
+                // has drained, so the cancel cannot match the fresh timer;
+                // otherwise onDeadlineRebase re-arms.
                 if (!conn.armed.deadline_cancel) {
                     server.armDeadline(conn);
                 }
             }
         }
 
-        /// The rebase cancel's completion (§8): dialUpstream canceled the
-        /// armed head-read timer so a dial could re-base the deadline to the
-        /// tighter connect budget. This cancel and the timer's own Canceled
-        /// delivery both land; whichever arrives second (its sibling op now
-        /// free) re-arms at the stored target. Teardown overtakes both via
-        /// the isTearingDown drain, leaving the timer down for the closes.
+        /// The rebase cancel's completion: `rebaseTimer` cancelled the armed
+        /// timer so it could re-arm at an earlier stored target — a dial's
+        /// connect budget, the routing cap, a consult's timeout or the #235
+        /// head budget (`rebaseDeadline`), or a multiplexed exchange's
+        /// deadline (`storeSharedDeadline`, the HTTP/3 driver). This cancel
+        /// and the timer's own Canceled delivery both land; whichever
+        /// arrives second (its sibling op now free) re-arms at the stored
+        /// target. Teardown overtakes both via the isTearingDown drain,
+        /// leaving the timer down for the closes.
         fn onDeadlineRebase(conn: *ConnType) void {
             const server = conn.server;
             conn.delivered(&conn.op_deadline_cancel, "deadline_cancel");

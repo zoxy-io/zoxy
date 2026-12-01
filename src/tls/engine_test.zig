@@ -1,6 +1,6 @@
 //! The engine's contract with the data path (DESIGN.md §4), driven by a
 //! raw zssl client over an in-memory wire. What is pinned here is what
-//! slices above this one will assume without re-checking: a handshake
+//! the data path assumes without re-checking: a handshake
 //! completes, a fragmented ClientHello does not fail it, the outbox
 //! survives the call that filled it and credits partial sends, and an
 //! orderly close is observable from both ends.

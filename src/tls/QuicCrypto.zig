@@ -19,9 +19,10 @@
 //! is no constant-time argument for libcrypto there.
 //!
 //! The signatures are h3's contract's exactly, written out rather than
-//! imported: h3 may only be imported under `src/quic/` and zssl only here,
-//! so the QUIC endpoint hands this type to h3, whose comptime `check`
-//! holds it to the contract, and runs h3's conformance suite over it.
+//! imported: h3 may only be imported under `src/http/h3/` and zssl only
+//! here, so the QUIC endpoint hands this type to h3, whose comptime
+//! `check` holds it to the contract, and runs h3's conformance suite over
+//! it.
 
 const std = @import("std");
 const zssl = @import("zssl");

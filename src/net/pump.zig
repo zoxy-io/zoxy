@@ -14,11 +14,11 @@
 //! upstream side goes through the server's dispatch (`upstreamRecv`,
 //! `upstreamSend`): a plain socket, an HTTPS origin's TLS session (§4) or
 //! an HTTP/2 origin leg (§7). What is left is the `Policy`: a comptime
-//! struct of hooks the caller supplies. Two of those hooks (`recvBuffer`, `sendSlice`)
-//! can override *which buffer* a half of the direction uses, because a
-//! transforming direction does not read and write the same one — see the
-//! transform seam below; a policy that declares neither keeps the derived
-//! relay buffer for both halves.
+//! struct of hooks the caller supplies. Two of those hooks (`recvBuffer`,
+//! `sendSlice`) can override *which buffer* a half of the direction uses,
+//! because a transforming direction does not read and write the same one —
+//! see the transform seam below; a policy that declares neither keeps the
+//! derived relay buffer for both halves.
 //!
 //! Required Policy decls:
 //!   feed(stream, chunk) FeedResult    how many bytes belong to the message
@@ -50,7 +50,7 @@
 //! encoded, and a policy declaring none of them gets exactly the plain
 //! behaviour, so the L4 and L7 body paths are unaffected by construction.
 //!
-//! Two contracts beyond the signatures:
+//! Three contracts beyond the signatures:
 //!
 //! 1. **`creditSend` must settle the framed debt by the time `sendSlice`
 //!    runs empty.** A transform may carry its own wire cursor and ignore the

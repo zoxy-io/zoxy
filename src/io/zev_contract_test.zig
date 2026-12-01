@@ -434,7 +434,7 @@ fn Outcome(comptime T: type) type {
 }
 
 test "zevio: a deep completion queue is accepted end to end" {
-    // The CQSIZE passthrough (§8, the c10k lever): 16384 is deeper than
+    // The CQSIZE passthrough (§5, the c10k lever): 16384 is deeper than
     // the default, so on io_uring the ring is sized to at least the request.
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();

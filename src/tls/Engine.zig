@@ -4,9 +4,10 @@
 //! allocation in the wrapper — libcrypto's own allocations ride the fixed
 //! heap of `libcrypto_heap.zig`.
 //!
-//! An engine is ~92 KiB — the outbox and flight scratch dominate, with
-//! one record buffer, one out buffer and a ClientHello-sized reassembly
-//! beside them (`constants.tls_engine_bytes_max` states the ceiling) —
+//! An engine is ~92 KiB — the outbox (two emitted records) dominates,
+//! with a record buffer, an out buffer and a ClientHello reassembly of
+//! ~16 KiB each and a smaller flight scratch beside it
+//! (`constants.tls_engine_bytes_max` states the ceiling) —
 //! so the serving path holds these in a
 //! shared `Pool` rather than one per conn slot: a listener that
 //! terminates TLS pays for concurrent *handshaking and terminated*
@@ -225,8 +226,8 @@ const flight_scratch_bytes: usize = @max(
     zssl.ServerHandshake.quic_flight_bytes_min,
 );
 
-/// A ServerHello record, generously: the fixed fields plus the largest
-/// key share in play (X25519MLKEM768's is ~1.1 KiB).
+/// A ServerHello record, generously: the fixed fields plus the key
+/// share, x25519's 32 bytes — the one group offered (`groups_offered`).
 const server_hello_bytes_max: usize = 2 * 1024;
 
 /// The server flight: the certificate chain (bounded at startup by

@@ -40,7 +40,7 @@
 //! One probe's legs still run in sequence — dial, then send, then recv —
 //! which is what keeps the reservation closed-form whichever kind is
 //! configured (`health_probe_ops_max` ring ops and one fd *per probe*,
-//! §8): a probe's peak is one leg, the deadline, and at most one cancel.
+//! §5): a probe's peak is one leg, the deadline, and at most one cancel.
 //! The rest timer and the cancel the drain spends on it are disjoint
 //! from every probe, so they add nothing to that.
 //!
@@ -84,11 +84,11 @@ pub fn Checker(comptime runtime: Runtime) type {
         /// The §7 balancing mask, indexed by `upstream.EndpointKeys`. All
         /// true at start; only probed (checked) endpoints ever flip.
         healthy: []bool,
-        /// Consecutive failed probes toward `health_probe_fall`; tracked
-        /// only while the endpoint is healthy, reset by any pass.
+        /// Consecutive failed probes toward the cluster's `check.fall`;
+        /// tracked only while the endpoint is healthy, reset by any pass.
         fail_streaks: []u8,
-        /// Consecutive passed probes toward `health_probe_rise`; tracked
-        /// only while the endpoint is ejected, reset by any fail.
+        /// Consecutive passed probes toward the cluster's `check.rise`;
+        /// tracked only while the endpoint is ejected, reset by any fail.
         ok_streaks: []u8,
         /// Consecutive failed *requests* toward `passive_ejection.fall`
         /// (#230), tracked only while the endpoint is healthy and reset
@@ -1157,13 +1157,13 @@ pub fn Checker(comptime runtime: Runtime) type {
         /// `fall` more failures put it straight back out.
         ///
         /// Checked once per sweep rather than on its own timer, which
-        /// costs the §8 budget nothing and makes `health_interval_ms` the
-        /// granularity of re-admission as well as of probing. So a
+        /// costs the §5 ring budget nothing and makes `health_interval_ms`
+        /// the granularity of re-admission as well as of probing. So a
         /// cooldown is honoured to within one interval and never expires
-        /// early — the same "never move a timer earlier" rule every other
-        /// deadline here follows (§4). An operator who wants a 1 s
-        /// cooldown observed to the second wants a 1 s interval too, and
-        /// that is one knob rather than two that can disagree.
+        /// early: up to an interval late is the price of having no timer
+        /// of its own. An operator who wants a 1 s cooldown observed to
+        /// the second wants a 1 s interval too, and that is one knob
+        /// rather than two that can disagree.
         ///
         /// A bounded scan of the endpoint table, on a tick that already
         /// walks every cluster.

@@ -4,10 +4,10 @@
 //! that is the only place zssl may be named (§4) — which also makes it
 //! the one TLS peer the server tests and the simulator share.
 //!
-//! Every input is seeded, never drawn from entropy: both keyshares and
-//! the client random, so a seeded run replays a byte-exact handshake
-//! (the recorded rule — a random P-256 keyshare rides in the ClientHello
-//! and varies the transcript the server signs).
+//! Every input is seeded, never drawn from entropy: the x25519 keyshare
+//! and the client random, so a seeded run replays a byte-exact handshake
+//! (the recorded rule — a random keyshare rides in the ClientHello and
+//! varies the transcript the server signs).
 
 const std = @import("std");
 

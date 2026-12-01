@@ -1,4 +1,4 @@
-//! Stateless TLS 1.3 session tickets (DESIGN.md §4, PLANS.md 3a).
+//! Stateless TLS 1.3 session tickets (DESIGN.md §4).
 //!
 //! A resumption ticket has to carry the session's PSK back to us. The
 //! obvious shape is a server-side table keyed by ticket id — and that is
@@ -62,9 +62,11 @@ const payload_bytes = 1 + psk_bytes_max + 2 + 8;
 pub const ticket_bytes = 1 + nonce_bytes + payload_bytes + tag_bytes;
 
 comptime {
-    // The wire format caps an identity at 2^16-1, and zssl's client-side
-    // `SessionTicket.identity` at 256. Neither is close, but a future
-    // payload change should fail here rather than at runtime.
+    // The wire format caps an identity at 2^16-1, zssl's client at
+    // `psk_identity_bytes_max` (3840), and this tree's test clients'
+    // `SessionTicket` at 512. Held to 256, well inside all three: none is
+    // close, but a future payload change should fail here rather than at
+    // runtime.
     assert(ticket_bytes <= 256);
 }
 

@@ -1,10 +1,9 @@
-//! Relay buffers and (slice 8) the strict recv → send → recv relay
-//! (DESIGN.md §6). The buffer pair is pooled separately from connection
-//! slots — buffers are sized for concurrent *relays*, not for open
-//! connections (§5). On the L4 path a buffer is acquired at admission
-//! and held for the connection's life: a recv must always have a buffer
-//! posted, so `relay_buffers_max`, not conn slots, bounds concurrent L4
-//! connections.
+//! Relay buffers and the strict recv → send → recv relay (DESIGN.md §6).
+//! The buffer pair is pooled separately from connection slots — buffers
+//! are sized for concurrent *relays*, not for open connections (§5). On
+//! the L4 path a buffer is acquired at admission and held for the
+//! connection's life: a recv must always have a buffer posted, so
+//! `relay_buffers_max`, not conn slots, bounds concurrent L4 connections.
 //!
 //! The recv → send loop itself lives in `pump.zig`; this file supplies only
 //! the L4 *policy* — no framing (relay runs until FIN both ways), EOF becomes

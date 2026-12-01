@@ -32,13 +32,13 @@ pub fn Conn(comptime runtime: Runtime) type {
         generation: u32,
         server: *ServerType,
         /// The §5 stream slot carrying this connection's exchange
-        /// (#274). Exactly one for now, held for the connection's life,
-        /// which is what keeps the ring budget where it was; #173 turns
-        /// this into the set a multiplexed connection owns. The exchange
-        /// is already keyed on it — the proxy, the pump and the relay take
-        /// the stream and reach this slot through `stream.conn`, and every
-        /// op the stream owns is delivered to the stream — so the set is a
-        /// change to how a stream is found, not to what runs on one.
+        /// (#274): its admission stream, exactly one, held for the
+        /// connection's life, which is what keeps the ring budget where it
+        /// was. The exchanges a multiplexed connection runs are shared
+        /// streams on `h2_streams` instead (#275, #449). Every exchange is
+        /// keyed on its stream — the proxy, the pump and the relay take the
+        /// stream and reach this slot through `stream.conn`, and every op
+        /// the stream owns is delivered to the stream.
         ///
         /// Not optional: a connection without a stream could not run an
         /// exchange at all, and the 1:1 cap means the acquire past the
@@ -64,8 +64,10 @@ pub fn Conn(comptime runtime: Runtime) type {
         /// upgrade being admitted and the origin answering; at `101` the
         /// shared one goes back and this one takes its place.
         tunnel_buffer: ?*relay.RelayBuffer,
-        /// Absolute deadline; state transitions only store a new value —
-        /// the armed timer op is never touched (§4).
+        /// Absolute deadline. A state transition only stores a new value,
+        /// and the armed timer finds it when it fires (§4); a target moved
+        /// *earlier* is the one store that re-bases the timer
+        /// (`Server.rebaseTimer`).
         deadline_ns: u64,
         /// The target the deadline timer was last armed for (`armDeadline`).
         /// `deadline_ns` moves later without touching the timer (§4), so it
@@ -169,10 +171,10 @@ pub fn Conn(comptime runtime: Runtime) type {
         /// datagram to send (#449): served in turn, one datagram each.
         quic_send_next: ?*Self,
         quic_send_queued: bool,
-        /// The exchanges this HTTP/2 connection is multiplexing (#275), each
-        /// on a shared stream slot: the head of the list `Stream.h2_next`
-        /// links. Empty on every other connection, whose one exchange is
-        /// `stream`.
+        /// The exchanges this HTTP/2 or HTTP/3 connection is multiplexing
+        /// (#275, #449), each on a shared stream slot: the head of the list
+        /// `Stream.h2_next` links. Empty on every other connection, whose
+        /// one exchange is `stream`.
         h2_streams: ?*StreamType,
         /// The listener's #175 response filter rules, same lifetime:
         /// matched against the origin's parsed response head at the
@@ -484,17 +486,17 @@ pub fn Conn(comptime runtime: Runtime) type {
             conn.op_deadline = .{};
             conn.op_deadline_cancel = .{};
             assert(conn.state == state);
-            // The pairing this slice rests on, stated where it is made:
-            // the stream the caller acquired is the one that points back
-            // here, so the two slots are each other's and neither can be
-            // read through the wrong partner (§5).
+            // The pairing the stream split rests on (#274), stated where
+            // it is made: the stream the caller acquired is the one that
+            // points back here, so the two slots are each other's and
+            // neither can be read through the wrong partner (§5).
             assert(conn.stream.conn == conn);
             assert(conn.armedCount() == 0);
             assert(conn.stream.armedCount() == 0);
         }
 
         /// Records the arm in the op and the armed set; call immediately
-        /// before submitting through the seam. Enforces the §8
+        /// before submitting through the seam. Enforces the §5
         /// per-connection ring-op budget at the arm site — the CQ is
         /// sized as `conn_ops_max` per slot, so exceeding it here is the
         /// invariant violation the ring budget makes unreachable.
