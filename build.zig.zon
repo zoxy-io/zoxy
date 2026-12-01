@@ -44,25 +44,34 @@
         // seam as `src/io/zev_io.zig` — io_uring on Linux, kqueue for macOS
         // development. It replaced the audited libxev fork, whose pin and
         // audit notes this entry's history holds. Pinned by content hash at
-        // zev's main 83125ab. Re-audited from bad3ba4, one commit, in the
-        // simulator alone: its byte region is allocated without a safe
-        // build's 0xaa fill, which was 28% of a ReleaseSafe sweep. No
-        // production path moved: loop.zig, the io_uring and kqueue backends,
-        // types and contract are source-identical, and the cost table is
-        // unchanged. zev's benchmark guard, pinned on the bench host (Core
-        // Ultra 7 258V, Linux 7.2.15), passed every scenario anyway. bad3ba4
-        // before it was re-audited from 0e11b81: 7200916 made a segmented
-        // send refused with EINVAL `Unsupported` (a production path, the
-        // errno classification), and bad3ba4 added the simulator's
-        // `zero_source_ppm`. What vouches for it: zev's own gates at that
-        // commit (its CLAUDE.md: the conformance suite on io_uring and the
-        // simulator, 256 seeded simulation runs, the exact cost table),
-        // zoxy's contract suite and live gate on it, and the A/Bs on
-        // zoxy-io/zev#2 against 1.3.2. It moves only after re-audit, as
-        // every pin here does.
+        // zev's main 6aa3095. Re-audited from 83125ab: nine slices, one per
+        // issue a source review filed (zoxy-io/zev#15–#23), and production
+        // paths moved. The loop: a timer stopped inside its expiry batch is
+        // never read again, so an owner drained within the batch is not
+        // read after its `on_drained` (#15); a failed reap leaves queued
+        // posts and drains for the next tick (#16); a tick entered from
+        // outside `run` — `run`'s first, and our teardown's `tick(.wait)` —
+        // reads the clock once more before a timer-bounded wait (#18).
+        // io_uring: a short submission under memory pressure is progress,
+        // where it aborted (#17). Addresses: a native IPv6 peer keeps its
+        // interface index; only link-local peers change, and nothing here
+        // hashes or compares an address by its bytes (#19). kqueue: waiter
+        // chains keep their tail (#23). The simulator: a wildcard-bound
+        // datagram socket, as our resolver's is, receives at its port and
+        // sends from loopback (#20); a failed init frees what it took
+        // (#21); `failNextReap` and `elapse` are new test hooks. #22
+        // measured an enter skip and kept it out. The cost table moved only
+        // by #18's clock read, and Timer stays 40 bytes. What vouches for
+        // it: zev's own gates at that commit (its CLAUDE.md: the
+        // conformance suite on io_uring, the simulator and, in CI, kqueue;
+        // 256 and 4,096 seeded simulation runs; the exact cost table), its
+        // benchmark guard on every hot-path slice, pinned on the bench host
+        // (Core Ultra 7 258V, Linux 7.2.15), zoxy's contract suite and live
+        // gate on it, and the A/Bs on zoxy-io/zev#2 against 1.3.2. It moves
+        // only after re-audit, as every pin here does.
         .zev = .{
-            .url = "git+https://github.com/zoxy-io/zev#83125abd192420b6d63f8c0901206821ea408c46",
-            .hash = "zev-0.1.0-HmZpdyJiBQDFFxm4fhw6bjTkQOlvJ-3aZMnBuzi_CpTl",
+            .url = "git+https://github.com/zoxy-io/zev#6aa30951416d2d1065decf7a7c5f5a0dd57b2549",
+            .hash = "zev-0.1.0-HmZpd-rhBQBsrj9-TXXp9kMHpIdnAvIXHv4DNgFVuVWe",
         },
         // Load generator, §9 Tier 0/1 only — never linked into the proxy
         // (no `src/` file imports it), so a bump moves what the benchmark
