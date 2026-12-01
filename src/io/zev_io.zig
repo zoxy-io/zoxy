@@ -68,8 +68,6 @@ pub fn ZevIoOver(comptime Backend: type) type {
         /// The simulated process twin; nothing on a real backend.
         sim: if (simulated) SimProcess else void,
 
-        pub const backend_name = Loop.backend_name;
-
         pub const log_sink_stdout = process.log_sink_stdout;
         pub const FdLimit = process.FdLimit;
         pub const fdLimit = process.fdLimit;
@@ -562,7 +560,7 @@ pub fn ZevIoOver(comptime Backend: type) type {
         fn noteSyncFailure(io: *ZevIo) void {
             const errno = io.loop.lastErrno();
             io.notePressure(errno);
-            if (errno == 0) io.last_pressure = Io.Pressure.none;
+            assert(io.last_pressure.errno == errno);
         }
 
         pub fn lastPressure(io: *const ZevIo) Io.Pressure {

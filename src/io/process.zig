@@ -350,18 +350,24 @@ pub fn nowWallNs() u64 {
         @as(u64, @intCast(ts.nsec));
 }
 
-/// Reads the kernel-assigned port back from an ephemeral bind. Handles
-/// both address families (IPv4/IPv6 share the family/port prefix). Public
-/// for the contract tests' raw sockets, which live under src/io/ too.
+/// Reads the kernel-assigned port back from an ephemeral bind. Public
+/// for the contract tests' raw sockets, which live under src/io/ too. (A
+/// peer's address comes from zev, through `ZevIo.peerAddress`.)
 pub fn boundPort(fd: posix.socket_t) error{Unexpected}!u16 {
-    const port = addressOf(fd, posix.system.getsockname).getPort();
-    // Both failure modes land here as zero: a getsockname that did not
-    // succeed, and a socket that is somehow still unbound. Neither is a
-    // port a listener may serve on, and the caller's answer to both is
-    // the same — refuse to start.
-    if (port == 0) {
-        return error.Unexpected;
-    }
+    var storage: posix.sockaddr.in6 = undefined;
+    var length: posix.socklen_t = @sizeOf(posix.sockaddr.in6);
+    const rc = posix.system.getsockname(fd, @ptrCast(&storage), &length);
+    if (posix.errno(rc) != .SUCCESS) return error.Unexpected;
+    // sockaddr.in and sockaddr.in6 share the family/port prefix layout,
+    // so one read serves both families.
+    const family_port: *const posix.sockaddr.in = @ptrCast(&storage);
+    assert(family_port.family == posix.AF.INET or family_port.family == posix.AF.INET6);
+    assert(length >= @sizeOf(posix.sockaddr.in));
+    const port = std.mem.bigToNative(u16, family_port.port);
+    // A socket that is somehow still unbound reads back as zero, which is
+    // no port a listener may serve on: the caller's answer is the same as
+    // to a failed getsockname — refuse to start.
+    if (port == 0) return error.Unexpected;
     return port;
 }
 
@@ -370,45 +376,3 @@ fn closeFd(fd: posix.socket_t) void {
     const errno = posix.errno(rc);
     assert(errno == .SUCCESS or errno == .INTR);
 }
-
-/// What a socket reports for one end of its address pair, decoded into the
-/// seam's address type. `getter` is `getsockname` or `getpeername`; the two
-/// differ only in which end they name, and sharing the decode is what keeps
-/// the family fork written once.
-///
-/// A failure yields `address_unknown` rather than an error: its one caller,
-/// `boundPort`, reads the zero port back as one. (A peer's address comes
-/// from zev, through `ZevIo.peerAddress`.)
-fn addressOf(fd: posix.socket_t, comptime getter: anytype) std.Io.net.IpAddress {
-    var storage: posix.sockaddr.in6 = undefined;
-    var length: posix.socklen_t = @sizeOf(posix.sockaddr.in6);
-    const rc = getter(fd, @ptrCast(&storage), &length);
-    if (posix.errno(rc) != .SUCCESS) {
-        return address_unknown;
-    }
-    // sockaddr.in and sockaddr.in6 share the family/port prefix layout.
-    const family_port: *const posix.sockaddr.in = @ptrCast(&storage);
-    const port = std.mem.bigToNative(u16, family_port.port);
-    if (family_port.family == posix.AF.INET) {
-        assert(length >= @sizeOf(posix.sockaddr.in));
-        return .{ .ip4 = .{
-            .bytes = @bitCast(family_port.addr),
-            .port = port,
-        } };
-    }
-    assert(family_port.family == posix.AF.INET6);
-    assert(length >= @sizeOf(posix.sockaddr.in6));
-    // `fromIp6` unwraps an IPv4-mapped address back to the IPv4 one it
-    // is, as zev's own `toIp` does for peers. The scope is dropped: it
-    // names a local interface, not the peer.
-    return .fromIp6(.{
-        .port = port,
-        .bytes = storage.addr,
-        .flow = storage.flowinfo,
-        .interface = .none,
-    });
-}
-
-const address_unknown: std.Io.net.IpAddress = .{
-    .ip4 = .{ .bytes = .{ 0, 0, 0, 0 }, .port = 0 },
-};

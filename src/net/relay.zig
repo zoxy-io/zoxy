@@ -114,8 +114,7 @@ pub fn Relay(comptime runtime: Runtime) type {
                 /// No framing: every received byte is relayed and the
                 /// message never ends short of a FIN, so `done` stays false.
                 pub fn feed(stream: *StreamType, chunk: []const u8) pump.FeedResult {
-                    const conn = stream.conn;
-                    _ = conn;
+                    _ = stream;
                     return .{ .consumed = @intCast(chunk.len), .done = false, .malformed = false };
                 }
 
@@ -144,8 +143,7 @@ pub fn Relay(comptime runtime: Runtime) type {
                 /// A FIN never arrives through here (relay has no length to
                 /// count down); the loop only leaves on EOF or teardown.
                 pub fn framingDone(stream: *StreamType) bool {
-                    const conn = stream.conn;
-                    _ = conn;
+                    _ = stream;
                     return false;
                 }
 
@@ -195,9 +193,8 @@ pub fn Relay(comptime runtime: Runtime) type {
 
                 /// Unreachable for L4: `framingDone` is always false.
                 pub fn onComplete(server: *ServerType, stream: *StreamType) void {
-                    const conn = stream.conn;
                     _ = server;
-                    _ = conn;
+                    _ = stream;
                     unreachable;
                 }
 

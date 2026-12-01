@@ -72,7 +72,6 @@ pub const http = struct {
         pub const grpc_not_serving = @import("http/h2/TestOrigin.zig").grpc_not_serving;
         pub const budgets = struct {
             const Session = @import("http/h2/Session.zig");
-            pub const Calm = Session.Calm;
             pub const Unpaid = Session.Unpaid;
             pub const resets_unpaid_max = Session.resets_unpaid_max;
             pub const field_block_frames_max = Session.field_block_frames_max;
@@ -90,8 +89,6 @@ pub const Io = @import("io/io.zig");
 pub const ZevIo = @import("io/production.zig").Io;
 pub const Pool = @import("mem/Pool.zig").Pool;
 pub const RelayBuffer = @import("net/relay.zig").RelayBuffer;
-pub const UpstreamHeadBuffer = @import("net/upstream.zig").HeadBuffer;
-pub const UpstreamPool = @import("net/upstream.zig").UpstreamPool;
 pub const Server = @import("Server.zig").Server;
 pub const shed = @import("shed.zig");
 /// TLS termination (§4). The only files that may name zssl, and so the

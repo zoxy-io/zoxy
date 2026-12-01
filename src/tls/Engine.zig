@@ -354,8 +354,6 @@ pub const QuicLevel = zssl.quic.Level;
 pub const QuicSecret = zssl.quic.Secret;
 /// The suite a secret is for, named as h3 names its own.
 pub const QuicCipherSuite = zssl.cipher_suite.CipherSuite;
-/// Every refusal a QUIC handshake can answer.
-pub const QuicError = zssl.quic.HandshakeError;
 /// The code a failed handshake closes the connection with (RFC 9001
 /// §4.8): CRYPTO_ERROR's 0x100 plus the alert, or PROTOCOL_VIOLATION.
 pub const quicErrorCode = zssl.quic.errorCode;
