@@ -1461,7 +1461,7 @@ fn protocolOf(listener_json: *const ListenerJson) error{ListenerHttpOrL4}!Config
 // schema metadata reflection cannot infer — prose (`schema_doc`, per-field
 // `.desc`), closed vocabularies (`.enum_type`, `.int_values`, `.items`),
 // and numeric bounds (`.minimum`/`.maximum`/`.min_items`/…) — co-located
-// with the fields so the two never drift. `assert_meta_matches` (below)
+// with the fields so the two never drift. `assertMetaMatches` (below)
 // cross-checks metadata against the real fields at comptime, and
 // `schema.zig` walks the same DTOs to emit the JSON Schema. Public
 // so the emitter and its tests can reflect over the real wire shape.
@@ -2084,9 +2084,11 @@ pub const L4ListenerJson = struct {
         .routes = .{
             .desc = "Route by the TLS server name (SNI) the client asked for, " ++
                 "without terminating TLS: the ClientHello is read and relayed " ++
-                "unchanged. Needs limits.relay_buffer_bytes of at least 16384 " ++
-                "(the default), and cannot be combined with this listener's own " ++
-                "tls block.",
+                "unchanged. Needs limits.relay_buffer_bytes of at least " ++
+                std.fmt.comptimePrint("{d}", .{constants.client_hello_bytes_max}) ++
+                " (the default is " ++
+                std.fmt.comptimePrint("{d}", .{constants.relay_buffer_bytes_default}) ++
+                "), and cannot be combined with this listener's own tls block.",
             .min_items = 1,
         },
         .proxy_protocol = .{
@@ -3601,7 +3603,7 @@ pub const SchemaVariants = struct {
 };
 
 /// The attribute keys a `schema_fields` entry may carry beyond `.desc`.
-/// `assert_meta_matches` rejects any other key at comptime, so a typo'd
+/// `assertMetaMatches` rejects any other key at comptime, so a typo'd
 /// attribute is a compile error, not silently-ignored data.
 const schema_attributes = [_][]const u8{
     "desc",       "minimum",         "maximum",         "min_items", "max_items",
@@ -3615,7 +3617,7 @@ const schema_attributes = [_][]const u8{
 /// than a runtime test that can silently pass), every entry needs a `.desc`
 /// and must map to a real field, and every attribute must be a known key.
 /// Run on each `dto_types` entry below and again by the schema emitter.
-pub fn assert_meta_matches(comptime T: type) void {
+pub fn assertMetaMatches(comptime T: type) void {
     @setEvalBranchQuota(50_000);
     if (!@hasDecl(T, "schema_doc")) {
         @compileError(@typeName(T) ++ " is missing pub const schema_doc");
@@ -3660,7 +3662,7 @@ pub fn assert_meta_matches(comptime T: type) void {
 /// The emitter takes `on`, `require` and `forbid` as strings and writes
 /// them into the document; without this a typo would emit a keyword
 /// naming a field that does not exist — a dead constraint that looks
-/// like a live one, which is the failure `assert_meta_matches` exists to
+/// like a live one, which is the failure `assertMetaMatches` exists to
 /// prevent one screen up.
 fn assertVariantsMatch(comptime T: type) void {
     if (!@hasDecl(T, "schema_variants")) return;
@@ -3788,7 +3790,7 @@ fn assertOneOfMatches(comptime T: type) void {
 /// Every plain-struct DTO the schema reflects over. `ClustersJson`,
 /// `BodiesJson` and `ErrorPagesJson` are custom maps, handled specially
 /// by the emitter, so they are not here. The block below runs
-/// `assert_meta_matches` on each at comptime, so the metadata cannot
+/// `assertMetaMatches` on each at comptime, so the metadata cannot
 /// drift from the fields whether or not the emitter builds.
 pub const dto_types = .{
     ConfigJson,         ListenerJson,        RouteJson,                FilterJson,
@@ -3805,7 +3807,7 @@ pub const dto_types = .{
 };
 
 comptime {
-    for (dto_types) |T| assert_meta_matches(T);
+    for (dto_types) |T| assertMetaMatches(T);
 }
 
 const example_json = @embedFile("example_config");

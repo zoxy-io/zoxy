@@ -7086,7 +7086,7 @@ pub fn Server(comptime runtime: Runtime) type {
             server.storeDeadline(conn, timeout_ms);
             assert(conn.deadline_ns != 0);
             // Compared against the previously *stored* target, not the
-            // armed timer's — which is never recorded. That is sound for
+            // armed timer's (`deadline_armed_ns`). That is sound for
             // this caller because nothing stores a deadline between the
             // entry window and the head budget: in `.reading_head` the
             // only prior store is the idle window, and the armed timer is
