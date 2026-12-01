@@ -471,7 +471,8 @@ pub const Config = struct {
         /// or null to treat first bytes as payload — the behavior of
         /// every config predating this. Per listener, like `forwarded`
         /// and for the same reason: it states what sits in front of this
-        /// socket. `l4` only until the L7 receive phase exists.
+        /// socket. `l4` only: an `http` listener's options carry no
+        /// PROXY receive, and it resolves null.
         proxy_protocol: ?ProxyProtocol = null,
         /// Whether this listener terminates TLS, and with what (§4, #125),
         /// or null for a plaintext socket — every config predating this.
@@ -2665,10 +2666,10 @@ fn validateDnsName(name: *const Options.Cluster.Dns.Name, addresses_max: u16) Va
 
 /// The queries a name asks: A, AAAA, or both.
 pub fn familyQueries(family: dns_host.Family) u32 {
-    return switch (family) {
-        .ipv4, .ipv6 => 1,
-        .any => 2,
-    };
+    const queries: u32 = @intCast(family.recordTypes().len);
+    assert(queries >= 1);
+    assert(queries <= 2);
+    return queries;
 }
 
 /// The resolver's sockets for `nameservers`: one per family among them.

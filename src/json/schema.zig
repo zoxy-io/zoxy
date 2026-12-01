@@ -4,7 +4,7 @@
 //! and the closed vocabularies (`protocol`, `pick`, filter `method` tokens,
 //! filter `reject` statuses) — come from the DTOs' co-located `schema_doc`/
 //! `schema_fields` metadata, cross-checked against the fields at comptime by
-//! `loader.assert_meta_matches`. Bounds trace to `constants.zig` and vocab to
+//! `loader.assertMetaMatches`. Bounds trace to `constants.zig` and vocab to
 //! the same Zig enums/arrays the loader validates against, so the schema
 //! cannot drift from the code. `zig build schema` writes it to
 //! `zig-out/config.schema.json`; the release workflow ships it as an asset.
@@ -69,7 +69,7 @@ pub fn writeSchema(w: *Writer) Writer.Error!void {
 /// map value) pass `false`. `required` is exactly the fields with no Zig
 /// default, so the schema's required set is derived, never hand-listed.
 fn writeObjectBody(out: *Stringify, comptime T: type, comptime with_doc: bool) Writer.Error!void {
-    comptime loader.assert_meta_matches(T);
+    comptime loader.assertMetaMatches(T);
     const info = @typeInfo(T).@"struct";
     comptime assert(info.field_names.len >= 1);
 
