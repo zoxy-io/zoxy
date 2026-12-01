@@ -1021,8 +1021,11 @@ fn sendable(session: *Session, stream: u31) *StreamTable.Slot {
 }
 
 /// The three-digit `:status` a response head leads with (§8.3.2), or null
-/// when it does not — a head the validator would refuse anyway, read here
-/// first to tell an interim response from the final one.
+/// when it does not. Three digits, 100 to 599: the statuses RFC 9110 §15
+/// defines a range for, and what the HTTP/1.1 parser on the far side of
+/// the proxy reads. On the way out, a head that fails this is one the
+/// validator would refuse anyway, read first to tell an interim response
+/// from the final one; on the way in, the validator has already run.
 fn responseStatus(fields: []const hpack.Field) ?u16 {
     if (fields.len == 0) return null;
     if (!std.mem.eql(u8, fields[0].name, ":status")) return null;
@@ -1816,8 +1819,9 @@ fn takeResponseHead(session: *Session, slot: *StreamTable.Slot, end_stream: bool
     assert(!slot.head_received);
     assert(count <= session.fields.len);
     const fields = session.fields[0..count];
-    // §8.3.2: the validator saw `:status` present; its value is ours to read.
-    const status = statusOf(fields) orelse return session.resetAccepted(slot, .protocol_error);
+    // §8.3.2: the validator saw `:status` present, and ahead of every
+    // regular field (§8.3), so it leads; its value is ours to read.
+    const status = responseStatus(fields) orelse return session.resetAccepted(slot, .protocol_error);
     // §8.6: no 101; §8.1: an interim head ends nothing, and says no body.
     if (status == 101) return session.resetAccepted(slot, .protocol_error);
     const interim = status < 200;
@@ -1845,20 +1849,6 @@ fn takeResponseHead(session: *Session, slot: *StreamTable.Slot, end_stream: bool
         .interim = interim,
         .end_stream = end_stream,
     } };
-}
-
-/// Three digits, 100 to 599: the statuses RFC 9110 §15 defines a range
-/// for, and what the HTTP/1.1 parser on the far side of the proxy reads.
-fn statusOf(fields: []const hpack.Field) ?u16 {
-    for (fields) |*field| {
-        if (!std.mem.eql(u8, field.name, ":status")) continue;
-        if (field.value.len != 3) return null;
-        if (field.value[0] < '1' or field.value[0] > '5') return null;
-        const status = std.fmt.parseUnsigned(u16, field.value, 10) catch return null;
-        assert(status >= 100 and status <= 599);
-        return status;
-    }
-    return null;
 }
 
 /// A trailer section that decoded well-formed on an open stream: it must
