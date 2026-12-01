@@ -29,7 +29,7 @@ const shed = zoxy.shed;
 const io_module = zoxy.Io;
 const dns_host = zoxy.dns.host;
 const dns_endpoints = zoxy.dns.endpoints;
-const json_schema = @import("validator.zig");
+const validator = @import("validator.zig");
 /// The ALPN vocabulary (#271). Public so the schema emitter states the
 /// same closed set the loader enforces.
 pub const alpn = config_module.alpn;
@@ -5583,8 +5583,8 @@ fn expectSchemaAgrees(expected: ParseError, json_bytes: []const u8) !void {
     ) catch return;
     defer instance.deinit();
 
-    var storage: [json_schema.path_bytes_max]u8 = undefined;
-    const failure = json_schema.validate(schema.value, instance.value, &storage);
+    var storage: [validator.path_bytes_max]u8 = undefined;
+    const failure = validator.validate(schema.value, instance.value, &storage);
     if (failure == null and schemaGapOf(expected) == null) {
         std.debug.print(
             "\nthe schema admits what the loader refuses as {t}. Either the schema " ++
@@ -5922,8 +5922,8 @@ fn expectSchemaAccepts(json_bytes: []const u8) !void {
     );
     defer instance.deinit();
 
-    var storage: [json_schema.path_bytes_max]u8 = undefined;
-    if (json_schema.validate(schema.value, instance.value, &storage)) |failure| {
+    var storage: [validator.path_bytes_max]u8 = undefined;
+    if (validator.validate(schema.value, instance.value, &storage)) |failure| {
         std.debug.print(
             "\nthe schema rejects what the loader accepts: {s} at '{s}' (#305)\n",
             .{ @tagName(failure.reason), failure.path },

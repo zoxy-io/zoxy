@@ -4,7 +4,7 @@
 //! and the closed vocabularies (`protocol`, `pick`, filter `method` tokens,
 //! filter `reject` statuses) — come from the DTOs' co-located `schema_doc`/
 //! `schema_fields` metadata, cross-checked against the fields at comptime by
-//! `config.assert_meta_matches`. Bounds trace to `constants.zig` and vocab to
+//! `loader.assert_meta_matches`. Bounds trace to `constants.zig` and vocab to
 //! the same Zig enums/arrays the loader validates against, so the schema
 //! cannot drift from the code. `zig build schema` writes it to
 //! `zig-out/config.schema.json`; the release workflow ships it as an asset.
@@ -23,8 +23,8 @@ const std = @import("std");
 
 const zoxy = @import("zoxy");
 
-const config = @import("loader.zig");
-const json_schema = @import("validator.zig");
+const loader = @import("loader.zig");
+const validator = @import("validator.zig");
 const constants = zoxy.constants;
 const filter = zoxy.http.filter;
 const parser = zoxy.http.parser;
@@ -57,7 +57,7 @@ pub fn writeSchema(w: *Writer) Writer.Error!void {
     try out.write("zoxy configuration");
     // The root object's own body (type/description/properties/...) is
     // appended into the still-open object begun above.
-    try writeObjectBody(&out, config.ConfigJson, true);
+    try writeObjectBody(&out, loader.ConfigJson, true);
     try out.endObject();
     try w.writeByte('\n');
 }
@@ -69,7 +69,7 @@ pub fn writeSchema(w: *Writer) Writer.Error!void {
 /// map value) pass `false`. `required` is exactly the fields with no Zig
 /// default, so the schema's required set is derived, never hand-listed.
 fn writeObjectBody(out: *Stringify, comptime T: type, comptime with_doc: bool) Writer.Error!void {
-    comptime config.assert_meta_matches(T);
+    comptime loader.assert_meta_matches(T);
     const info = @typeInfo(T).@"struct";
     comptime assert(info.field_names.len >= 1);
 
@@ -135,7 +135,7 @@ fn writeVariants(out: *Stringify, comptime T: type) Writer.Error!void {
 fn writeVariantBranch(
     out: *Stringify,
     comptime on: []const u8,
-    comptime branch: config.SchemaVariant,
+    comptime branch: loader.SchemaVariant,
 ) Writer.Error!void {
     // `assertVariantsMatch` proved all three at comptime against the
     // DTO's real fields; restated where this function depends on them.
@@ -226,18 +226,18 @@ fn writeFieldSchema(
     try out.write(meta.desc);
 
     switch (@typeInfo(Base)) {
-        .@"struct" => if (Base == config.ClustersJson) {
+        .@"struct" => if (Base == loader.ClustersJson) {
             try writeClustersMap(out);
         } else {
-            if (Base == config.PickJson) {
+            if (Base == loader.PickJson) {
                 try writePickField(out);
-            } else if (Base == config.RetriesJson) {
+            } else if (Base == loader.RetriesJson) {
                 try writeRetriesField(out);
             } else {
-                if (Base == config.BodiesJson) {
-                    try writeNamedMap(out, config.BodyJson);
+                if (Base == loader.BodiesJson) {
+                    try writeNamedMap(out, loader.BodyJson);
                 } else {
-                    if (Base == config.ErrorPagesJson) {
+                    if (Base == loader.ErrorPagesJson) {
                         try writeNamedMap(out, null);
                     } else {
                         // Nested object; its description is the field's,
@@ -365,7 +365,7 @@ fn writeArrayShape(out: *Stringify, comptime Child: type, comptime meta: anytype
 /// metadata marks it, or a plain string otherwise.
 fn writeItems(out: *Stringify, comptime Child: type, comptime meta: anytype) Writer.Error!void {
     switch (@typeInfo(Child)) {
-        .@"struct" => if (Child == config.EndpointJson)
+        .@"struct" => if (Child == loader.EndpointJson)
             try writeEndpointItems(out)
         else
             try writeObjectBody(out, Child, true),
@@ -433,7 +433,7 @@ fn writeEndpointItems(out: *Stringify) Writer.Error!void {
         "`name:port` or `unix:` and a path), with weight 1 and priority 0.");
     try out.endObject();
     try out.beginObject();
-    try writeObjectBody(out, config.EndpointJson, true);
+    try writeObjectBody(out, loader.EndpointJson, true);
     try out.endObject();
     try out.endArray();
 }
@@ -457,7 +457,7 @@ fn writeRetriesField(out: *Stringify) Writer.Error!void {
     try out.write("How many more endpoints a request may dial; 0 is none.");
     try out.endObject();
     try out.beginObject();
-    try writeObjectBody(out, config.RetriesJson, true);
+    try writeObjectBody(out, loader.RetriesJson, true);
     try out.endObject();
     try out.endArray();
 }
@@ -485,7 +485,7 @@ fn writePickField(out: *Stringify) Writer.Error!void {
     try out.write("A pick policy that takes no key. For hash, use the object form, which names its key.");
     try out.endObject();
     try out.beginObject();
-    try writeObjectBody(out, config.PickJson, true);
+    try writeObjectBody(out, loader.PickJson, true);
     try out.endObject();
     try out.endArray();
 }
@@ -523,7 +523,7 @@ fn writeMethodEnum(out: *Stringify) Writer.Error!void {
 /// same closed set the loader accepts, read off `tls/alpn.zig` so the
 /// document and the loader cannot disagree about which names are legal.
 fn writeAlpnEnum(out: *Stringify) Writer.Error!void {
-    const protocols = std.enums.values(config.alpn.Protocol);
+    const protocols = std.enums.values(loader.alpn.Protocol);
     comptime assert(protocols.len >= 1);
     try out.objectField("enum");
     try out.beginArray();
@@ -547,7 +547,7 @@ fn writeClustersMap(out: *Stringify) Writer.Error!void {
     try out.write(constants.clusters_min);
     try out.objectField("additionalProperties");
     try out.beginObject();
-    try writeObjectBody(out, config.ClusterJson, true);
+    try writeObjectBody(out, loader.ClusterJson, true);
     try out.endObject();
 }
 
@@ -796,19 +796,19 @@ test "json schema: every exactly-one-of fork is emitted, and names real properti
 
     const listener = parsed.value.object.get("properties").?.object
         .get("listeners").?.object.get("items").?.object;
-    try expectOneOf(&listener, config.ListenerJson.schema_one_of.len);
+    try expectOneOf(&listener, loader.ListenerJson.schema_one_of.len);
 
     const http = listener.get("properties").?.object.get("http").?.object;
-    try expectOneOf(&http, config.HttpListenerJson.schema_one_of.len);
+    try expectOneOf(&http, loader.HttpListenerJson.schema_one_of.len);
     const filter_item = http.get("properties").?.object
         .get("request_filters").?.object.get("items").?.object;
     const action = filter_item.get("properties").?.object
         .get("actions").?.object.get("items").?.object;
-    try expectOneOf(&action, config.ActionJson.schema_one_of.len);
+    try expectOneOf(&action, loader.ActionJson.schema_one_of.len);
     const header_match = filter_item.get("properties").?.object
         .get("match").?.object.get("properties").?.object
         .get("headers").?.object.get("items").?.object;
-    try expectOneOf(&header_match, config.HeaderMatchJson.schema_one_of.len);
+    try expectOneOf(&header_match, loader.HeaderMatchJson.schema_one_of.len);
 }
 
 /// One fork, checked the way a validator would read it: an arm per
@@ -839,7 +839,7 @@ fn expectOneOf(object: *const std.json.ObjectMap, arms_expected: usize) !void {
 }
 
 test "json schema: the emitted dialect is one the validator implements" {
-    // The two halves of #305's gate held together. `json_schema.zig`
+    // The two halves of #305's gate held together. `validator.zig`
     // validates only the keywords it knows and would otherwise report
     // "valid" for a constraint it never read — so the emitter is not
     // free to reach for a new one silently. Teach the emitter a keyword
@@ -853,7 +853,7 @@ test "json schema: the emitted dialect is one the validator implements" {
         .{},
     );
     defer parsed.deinit();
-    if (json_schema.census(parsed.value)) |unknown| {
+    if (validator.census(parsed.value)) |unknown| {
         std.debug.print("\nemitted keyword the validator does not implement: {s}\n", .{unknown});
         return error.TestUnexpectedResult;
     }
