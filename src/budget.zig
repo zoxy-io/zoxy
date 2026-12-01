@@ -692,3 +692,20 @@ test "h2 pools: `Server.init` reserves exactly what the budget prices (#275)" {
     // all-or-nothing assertions.
     try testing.expect(constants.memoryBytesTotal(&sizes) > 0);
 }
+
+test "head scratch: the HTTP/2 origins' mapping scratch is priced where it is reserved (§5)" {
+    const SimIo = @import("io/simulated.zig").Io;
+    const ServerSim = Server(.{ .Io = SimIo });
+
+    // No cluster speaks HTTP/2: `initOriginPools` reserves no scratch,
+    // and the banner prices none.
+    var limits: config_module.Config.Limits = .{ .conn_slots = 4, .relay_buffers = 1 };
+    const without = ServerSim.headScratchBytes(limits, 1);
+    // An origin pool: one scratch for the process, whatever its size.
+    limits.h2_origin_connections = 2;
+    limits.h2_origin_streams = 2;
+    const with = ServerSim.headScratchBytes(limits, 1);
+    try testing.expectEqual(without + ServerSim.OriginScratch.bytesFor(limits.head_buffer_bytes), with);
+    limits.h2_origin_connections = 8;
+    try testing.expectEqual(with, ServerSim.headScratchBytes(limits, 1));
+}

@@ -2361,10 +2361,13 @@ pub const PoolSizes = struct {
     upstream_head_buffers: u32,
     upstream_head_buffer_bytes: u64,
     /// The head-sized side buffers (§5): the serving path's two
-    /// canonicalization scratches (present only where a head can exist)
-    /// and the health prober's response buffer (always). A fixed
-    /// reservation like the access log's, in the total on the same
-    /// promise; `budget.zig` composes it to mirror `Server.init` exactly.
+    /// canonicalization scratches (present only where a head can exist),
+    /// the health prober's response buffers (always), and the mapping
+    /// scratches of the multiplexed exchanges, the HTTP/2 origins and a
+    /// build's handlers (each only where it can run). A fixed reservation
+    /// like the access log's, in the total on the same promise;
+    /// `Server.headScratchBytes` composes it to mirror `Server.init`
+    /// exactly.
     head_scratch_bytes: u64,
     /// The §5 tunnel pool (`limits.tunnels`; zero when no listener
     /// allows an upgrade) and its unit size — the same `RelayBuffer` the

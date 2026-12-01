@@ -523,8 +523,11 @@ pub fn Server(comptime runtime: Runtime) type {
 
             /// What `initOriginPools` reserves at `head_buffer_bytes`.
             pub fn bytesFor(head_buffer_bytes: u32) u64 {
-                return @as(u64, h2_origin_fields.request_fields_max) * @sizeOf(h2_origin_fields.Field) +
+                assert(head_buffer_bytes >= constants.head_buffer_bytes_min);
+                const bytes = @as(u64, h2_origin_fields.request_fields_max) * @sizeOf(h2_origin_fields.Field) +
                     head_buffer_bytes;
+                assert(bytes > head_buffer_bytes);
+                return bytes;
             }
         };
 
@@ -1181,6 +1184,9 @@ pub fn Server(comptime runtime: Runtime) type {
                 .fields = try arena.alloc(h2_origin_fields.Field, h2_origin_fields.request_fields_max),
                 .bytes = try arena.alloc(u8, options.head_buffer_bytes),
             };
+            // `headScratchBytes` prices this; the sum is what it prices.
+            assert(server.h2_origin_scratch.fields.len * @sizeOf(h2_origin_fields.Field) +
+                server.h2_origin_scratch.bytes.len == h2OriginScratchBytes(options));
             assert(server.h2_origins.slots.len == options.h2_origin_connections);
             assert(server.h2_origin_staging.slots.len == options.h2_origin_streams);
         }
@@ -1342,9 +1348,11 @@ pub fn Server(comptime runtime: Runtime) type {
             else
                 .empty;
             server.handler_scratch = try arena.alloc(u8, handler_scratch_bytes);
+            // The origins' share is reserved later, by `initOriginPools`,
+            // which asserts its own allocation against the same term.
             assert(server.target_scratch.len + server.rewrite_scratch.len +
-                probe_scratch_bytes + h2ScratchBytes(options) + server.handler_scratch.len ==
-                headScratchBytes(options.*, health_probes));
+                probe_scratch_bytes + h2ScratchBytes(options) + h2OriginScratchBytes(options) +
+                server.handler_scratch.len == headScratchBytes(options.*, health_probes));
             try server.initLogHeaders(arena, options);
             // #424: every stream slot's scratch for its request's policy
             // edits — the bytes the banner prices, asserted at `init`.
@@ -3469,19 +3477,21 @@ pub fn Server(comptime runtime: Runtime) type {
         }
 
         /// The head-sized side buffers' closed form (§5): the two serving
-        /// scratches (only where a head can exist) plus one response
-        /// buffer for each of the prober's concurrent probes (§7, #132) —
-        /// always at least one, because the prober reserves a floor of
-        /// one probe whatever the config checks. The budget banner prints
-        /// this; `init` asserts its allocations sum to it, so the printed
-        /// number cannot drift from what is actually reserved.
+        /// scratches (only where a head can exist), one response buffer
+        /// for each of the prober's concurrent probes (§7, #132) — always
+        /// at least one, because the prober reserves a floor of one probe
+        /// whatever the config checks — the multiplexed mapping scratch,
+        /// the HTTP/2 origins' (where a cluster speaks HTTP/2) and the
+        /// handlers'. The budget banner prints this; `init` asserts its
+        /// allocations sum to it, so the printed number cannot drift from
+        /// what is actually reserved.
         pub fn headScratchBytes(options: InitOptions, health_probes: u32) u64 {
             assert(health_probes >= 1);
             assert(health_probes <= constants.health_probe_concurrency_max);
             const serving: u64 = if (options.head_buffers >= 1) 2 else 0;
             return serving * options.head_buffer_bytes +
                 @as(u64, health_probes) * probeBufferBytes(options) + h2ScratchBytes(&options) +
-                handler_scratch_bytes;
+                h2OriginScratchBytes(&options) + handler_scratch_bytes;
         }
 
         /// The one scratch a build's handlers answer into (#434): the
@@ -3506,6 +3516,16 @@ pub fn Server(comptime runtime: Runtime) type {
             const bytes = H2Exchange.Scratch.bytesFor(options.head_buffer_bytes);
             assert(bytes > options.head_buffer_bytes);
             return bytes;
+        }
+
+        /// The HTTP/2 origins' share (§7): the scratch a request head is
+        /// mapped into fields in, one per process. Nothing where no
+        /// cluster speaks HTTP/2, which is where `initOriginPools`
+        /// reserves none.
+        fn h2OriginScratchBytes(options: *const InitOptions) u64 {
+            if (options.h2_origin_connections == 0) return 0;
+            assert(options.h2_origin_connections <= constants.h2_origin_connections_max);
+            return OriginScratch.bytesFor(options.head_buffer_bytes);
         }
 
         /// Named headers one connection can be holding values for (#140):
