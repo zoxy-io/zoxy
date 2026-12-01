@@ -337,7 +337,7 @@ pub const Balancer = struct {
         @memset(balancer.endpoint_hashes, 0);
         for (config.clusters, 0..) |*cluster, cluster_index| {
             // Re-checked here rather than trusted from the loader, the
-            // same defense `pick` and `eligibleEndpoints` keep: this loop
+            // same defense `pick` and `candidateEndpoints` keep: this loop
             // indexes a table sized by that stride.
             assert(cluster.endpoints.len >= 1);
             assert(cluster.endpoints.len <= keys.stride);
@@ -345,7 +345,7 @@ pub const Balancer = struct {
             // at least one endpoint routable. The loader rejects both
             // breaches (`EndpointWeightsAllZero`); a config a test builds
             // by hand re-proves them here, since
-            // an all-drained cluster would fail `eligibleEndpoints`'s
+            // an all-drained cluster would fail `candidateEndpoints`'s
             // count assertion on its first pick instead of at startup.
             var weight_sum: u32 = 0;
             for (cluster.endpoints, 0..) |*address, endpoint_index| {

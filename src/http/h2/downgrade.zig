@@ -1,6 +1,9 @@
-//! The h2 → h1 boundary (#275, RFC 9113 §8): a request HTTP/2 delivered,
-//! written out as the HTTP/1.1 head it stands for and read back by
-//! `parser.parseRequestHead` — the §7 trust boundary, unchanged.
+//! The h2 → h1 boundary (#275, RFC 9113 §8), and h3 → h1 (#449, RFC 9114
+//! §4): a request HTTP/2 or HTTP/3 delivered, written out as the HTTP/1.1
+//! head it stands for and read back by `parser.parseRequestHead` — the §7
+//! trust boundary, unchanged. QPACK decodes to the same fields HPACK does,
+//! and RFC 9114 §4.3 states the pseudo-header rules RFC 9113 §8.3 does, so
+//! one write serves both.
 //!
 //! Re-parsing rather than re-deriving is the point. Every §7 rule — the
 //! request-target's positive pchar table, the method token, exactly one

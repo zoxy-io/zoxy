@@ -5,9 +5,9 @@
 //!
 //! The exchange is its stream's (#275): every function here takes the
 //! stream it runs on and reaches the connection through `stream.conn`,
-//! and the exchange's phase is `stream.phase` — so the one connection an
-//! HTTP/1.1 exchange runs on today and the several streams an HTTP/2
-//! connection will carry are addressed the same way.
+//! and the exchange's phase is `stream.phase` — so the one stream an
+//! HTTP/1.1 connection carries and the several an HTTP/2 or HTTP/3
+//! connection carries are addressed the same way.
 //!
 //! Lifecycle: `.reading_head` accumulates the request head and
 //! retries the parse on each recv, resuming the terminator search where
@@ -30,10 +30,12 @@
 //! free replay on a fresh dial (§7), and an expired exchange or dial
 //! that can still be answered gets the §8 request-deadline 504 verdict.
 //!
-//! Buffer ownership rotates, never overlaps: conn.head holds the request
-//! head until it is rendered, then stages the rendered response head;
-//! upstream.head stages the rendered request head, then accumulates the
-//! response head; the relay-buffer halves carry only framed body bytes.
+//! Buffer ownership rotates, never overlaps: the stream's head buffer
+//! (`headBytes`) holds the request head until it is rendered, then stages
+//! the rendered response head; the upstream head buffer
+//! (`upstreamHeadBytes`) stages the rendered request head, then
+//! accumulates the response head; the relay-buffer halves carry only
+//! framed body bytes.
 //! Head-adjacent excess never enters a relay half — it is forwarded
 //! straight from the head buffer holding it, so a coalesced body larger
 //! than a half is never squeezed through one.
@@ -126,7 +128,7 @@ const sticky_value_bytes_max = constants.pick_name_bytes_max + 1 +
 /// parse path stopped paying it. Every field was a local of some function
 /// on that path, each running once per exchange: most of
 /// `renderRequestAndStartLegs` or `renderResponse`, `route_host` of
-/// `routeRequest`, and `head` of a function private to the render module.
+/// `dispatchHead`, and `head` of a function private to the render module.
 ///
 /// One aggregate, not two, because no render of a request and a render of
 /// a response are ever live together: each is reached from its own
@@ -137,7 +139,7 @@ const sticky_value_bytes_max = constants.pick_name_bytes_max + 1 +
 /// At file scope: it names no backend, so `Server` can hold one without
 /// instantiating `Proxy`.
 pub const RenderScratch = struct {
-    /// `routeRequest`'s host scratch, kept distinct from `host` below on
+    /// `dispatchHead`'s host scratch, kept distinct from `host` below on
     /// the same grounds as `target_scratch` vs `rewrite_scratch`: the
     /// routed keys alias this one across the call that writes the other.
     ///
@@ -396,16 +398,17 @@ pub fn Proxy(comptime runtime: Runtime) type {
         // source that does not read plaintext off the socket — §4's TLS
         // termination reads ciphertext and decrypts into the head — replaces
         // exactly those two. Unlike `pump.zig`'s transform seam these are
-        // plain functions, not `@hasDecl` hooks on a policy: there is one
-        // source today, and the second one arrives inside `Proxy` rather than
-        // being handed in, so a policy parameter would buy nothing.
+        // plain functions, not `@hasDecl` hooks on a policy: both sources —
+        // the socket's ring read and the TLS one (`armTlsHeadRecv`,
+        // `HeadPlaintext`) — live inside `Proxy` rather than being handed
+        // in, so a policy parameter would buy nothing.
         //
         // Scoped to the request head deliberately. The origin's *response*
         // head accumulates the same way in `onResponseHeadRecv`, into the
-        // upstream slot's buffer, and does not need a source: §4's TLS
-        // termination applies to the client side only, so the upstream leg
-        // stays plaintext (kTLS on the origin side, if it ever comes, would
-        // revisit this).
+        // upstream slot's buffer, and does not need a source: whatever the
+        // origin speaks — plaintext, TLS (§4's origination) or a stream of
+        // an HTTP/2 connection — `Server.upstreamRecv` hands the exchange
+        // its plaintext, so the read looks the same for every origin.
         //
         // The third stays `parseAndDispatch`, the single answer to "what do
         // these bytes mean": read again, 400, 414, 431, or route. That matters
@@ -933,7 +936,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
         /// RFC 9110 §7.6.2 has each intermediary in an OPTIONS or TRACE
         /// chain send the received value decremented by one. TRACE never
         /// reaches here (§7 answers it 501), and a zero budget never
-        /// reaches here either — `routeRequest` answered it as the final
+        /// reaches here either — `admitRequest` answered it as the final
         /// recipient before anything was acquired — so what is left is
         /// arithmetic on a value already checked.
         ///
@@ -1173,7 +1176,8 @@ pub fn Proxy(comptime runtime: Runtime) type {
             }
             armRequestDeadline(server, stream, request);
             // The two methods this proxy answers rather than forwards
-            // (§7). CONNECT is a §1 non-goal; TRACE is refused because
+            // (§7). CONNECT asks for a tunnel, and §7's only tunnels are
+            // the upgrades a listener allows; TRACE is refused because
             // reflecting a request back is the Cross-Site Tracing vector
             // and because a gateway has nothing truthful to reflect —
             // by the time the message would come back it has had its
@@ -1475,10 +1479,11 @@ pub fn Proxy(comptime runtime: Runtime) type {
             readMoreHead(server, stream);
         }
 
-        /// A handler route on an HTTP/2 stream (#434): its body is the
-        /// DATA frames to END_STREAM — written out as chunked for an origin
-        /// when it declared no length, read raw here — taken beside its head
-        /// in the stream's head buffer as they come (`takeHandlerData`).
+        /// A handler route on a multiplexed stream, HTTP/2's or HTTP/3's
+        /// (#434): its body is the DATA frames to the stream's end —
+        /// written out as chunked for an origin when it declared no length,
+        /// read raw here — taken beside its head in the stream's head
+        /// buffer as they come (`takeHandlerData`).
         fn beginH2Handler(
             server: *ServerType,
             stream: *StreamType,
@@ -1508,7 +1513,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
             server.storeExchangeDeadline(stream, budget_ms);
         }
 
-        /// Whether an HTTP/2 stream is reading a handler route's body
+        /// Whether a multiplexed stream is reading a handler route's body
         /// (#434), so its DATA frames are the handler's, not an origin's.
         pub fn readsHandlerBody(stream: *const StreamType) bool {
             assert(stream.muxed());
@@ -1517,9 +1522,10 @@ pub fn Proxy(comptime runtime: Runtime) type {
             return stream.l7.handler_route != null;
         }
 
-        /// Body octets for a handler route's HTTP/2 stream (#434): kept
-        /// beside its head, and the handler run at END_STREAM. A body past
-        /// the head buffer's room is a `413`, its octets dropped.
+        /// Body octets for a handler route's multiplexed stream (#434):
+        /// kept beside its head, and the handler run at the stream's end.
+        /// A body past the head buffer's room is a `413`, its octets
+        /// dropped.
         pub fn takeHandlerData(server: *ServerType, stream: *StreamType, bytes: []const u8, end_stream: bool) void {
             assert(readsHandlerBody(stream));
             const buffer = headBytes(server, stream);
@@ -1915,7 +1921,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
 
         /// Route resolved and a relay buffer held: choose an endpoint and
         /// get onto it, by reuse when the pool has one parked and by a
-        /// fresh dial otherwise. Split from `routeRequest` because the
+        /// fresh dial otherwise. Split from `dispatchHead` because the
         /// two halves answer different questions — *where does this
         /// request go* and *how does it get there* — and the first was
         /// already at the length limit.
@@ -1953,7 +1959,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
                 break :blk &view;
             } else null;
             const pick = pickEndpointOrShed(server, stream, picker_request) orelse return;
-            // An h2c cluster's exchanges share connections as streams (§7):
+            // An HTTP/2 cluster's exchanges share connections as streams (§7):
             // there is no socket to check out or dial, only a connection to
             // join — so the render follows at once, as on the reuse path.
             if (clusterSpeaksHttp2(server, stream)) {
@@ -2001,7 +2007,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
             return server.config.clusters[stream.cluster_index].protocol.http2();
         }
 
-        /// An h2c cluster's try (§7): an upstream slot and its head, as a
+        /// An HTTP/2 cluster's try (§7): an upstream slot and its head, as a
         /// dial takes, and a leg on a connection to the picked endpoint in
         /// place of a socket. The leg says whether that connection was
         /// already open, which makes this a reused connection's try for
@@ -2082,7 +2088,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
         const DialBudget = enum { fresh, carried };
 
         /// Acquire a fresh slot and dial `pick` under the connect deadline
-        /// (§8) — shared by the first try (`routeRequest`), the §7 stale
+        /// (§8) — shared by the first try (`beginUpstream`), the §7 stale
         /// replay (`beginReplay`) and the #181 retry (`beginRetry`), so
         /// every try dials identically but for its budget.
         fn dialUpstream(
@@ -2101,7 +2107,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
             assert(stream.upstream == null);
             assert(stream.upstream_socket == null);
             assert(!stream.h2_origin.attached());
-            // A replay's try on an h2c cluster joins a connection again
+            // A replay's try on an HTTP/2 cluster joins a connection again
             // rather than dialing one (§7); a retry never reaches here for
             // one, having no dial of its own to have failed.
             if (clusterSpeaksHttp2(server, stream)) {
@@ -2393,7 +2399,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
             assert(stream.phase == .dialing);
             const storage = server.borrowHeaderScratch();
             defer server.returnHeaderScratch();
-            // The same bytes parsed successfully in routeRequest (§7:
+            // The same bytes parsed successfully at routing (§7:
             // bytes are the single source of truth), so a failure here is
             // an invariant violation, not an input condition.
             const request = parser.parseRequestHead(
@@ -2404,10 +2410,10 @@ pub fn Proxy(comptime runtime: Runtime) type {
             ) catch unreachable;
             assert(request.head_len == stream.l7.request_head_len);
             // Only this path pays for canonicalization twice, and it has
-            // to: routeRequest's use of the shared scratch ended with its
+            // to: dispatchHead's use of the shared scratch ended with its
             // frame at the dial — which is also why reusing the same
             // server-owned scratch here cannot overlap it.
-            // Same bytes routeRequest already canonicalized, so this cannot
+            // Same bytes dispatchHead already canonicalized, so this cannot
             // fail — the §7 single-source-of-truth rule again.
             const views = targetViews(&request, server.target_scratch) catch unreachable;
             const render_scratch = server.borrowRenderScratch();
@@ -2433,7 +2439,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
             /// are read out entirely before this returns.
             views: *const TargetViews,
             /// The caller's render scratches. Borrowed by the caller rather
-            /// than here because `routeRequest` holds keys aliasing
+            /// than here because `dispatchHead` holds keys aliasing
             /// `route_host` across this call (see `RenderScratch`).
             scratch: *RenderScratch,
         ) void {
@@ -2684,17 +2690,18 @@ pub fn Proxy(comptime runtime: Runtime) type {
             }
             // The response leg starts recving now — before the request body
             // finishes — so an early response cannot wedge both TCP windows
-            // (§7). Its render into conn.head waits until the request head
-            // vacates that buffer.
+            // (§7). Its render into the head buffer waits until the request
+            // head vacates it.
             startResponseLeg(server, stream);
             forwardRequestExcess(server, stream, feed);
         }
 
         /// Forward the body bytes that arrived coalesced with the head
-        /// straight from conn.head (§7): a body larger than a relay buffer
-        /// is never squeezed through one, and conn.head is freed for the
-        /// response head exactly when the last excess byte leaves it. The
-        /// framing was already advanced and validated by the caller.
+        /// straight from the head buffer (§7): a body larger than a relay
+        /// buffer is never squeezed through one, and the head buffer is
+        /// freed for the response head exactly when the last excess byte
+        /// leaves it. The framing was already advanced and validated by
+        /// the caller.
         fn forwardRequestExcess(server: *ServerType, stream: *StreamType, feed: FeedResult) void {
             assert(stream.phase == .exchanging);
             assert(stream.l7.request_leg == .sending_head);
@@ -2754,7 +2761,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
             requestHeadVacated(server, stream);
         }
 
-        /// The request head has fully left conn.head: release any origin
+        /// The request head has fully left the head buffer: release any origin
         /// response that was waiting to render there, then continue the
         /// request body from the socket (or finish it if the excess
         /// carried the whole body).
@@ -2797,8 +2804,10 @@ pub fn Proxy(comptime runtime: Runtime) type {
             //
             // The request leg reads from the client, so on a terminated
             // connection it decrypts; the response leg below encrypts.
-            // The upstream halves of both stay plaintext, which is what
-            // termination means.
+            // The upstream halves of both are plaintext here: an origin
+            // reached over TLS or HTTP/2 is sealed or framed behind
+            // `Server.upstreamSend` and `upstreamRecv`, never by this
+            // transform.
 
             /// Ciphertext reads into the engine's record buffer, as it
             /// does everywhere else the client speaks.
@@ -3084,12 +3093,12 @@ pub fn Proxy(comptime runtime: Runtime) type {
                     return;
                 },
             };
-            // The render reuses conn.head, so it must wait until the
-            // request head has vacated that buffer (§7 buffer rotation);
+            // The render reuses the head buffer, so it must wait until the
+            // request head has vacated it (§7 buffer rotation);
             // record the head boundary so the deferred render agrees.
             stream.l7.response_head_len_marker = response.head_len;
             if (stream.l7.request_head_vacated) {
-                // conn.head is already free, so render straight from the
+                // The head buffer is already free, so render straight from the
                 // parse we just did — no second parse of the same bytes.
                 // This is the common path: the request head vacates long
                 // before the origin answers.
@@ -3100,7 +3109,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
         }
 
         /// Deferred render path: the origin answered before the request
-        /// head vacated conn.head, so the first parse's stack storage is
+        /// head vacated the head buffer, so the first parse's storage is
         /// gone and the bytes must be re-parsed (unchanged, §7 single
         /// source of truth, so it cannot fail). The common path renders
         /// from the first parse via `renderResponse` and never gets here.
@@ -3139,7 +3148,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
         /// and §7 already honors what an origin says about persistence.
         fn requestsCapReached(stream: *const StreamType) bool {
             const conn = stream.conn;
-            // Every caller answers a request that `routeRequest` already
+            // Every caller answers a request that `admitRequest` already
             // counted, so a zero here would mean the cap was consulted for
             // a request nobody served.
             assert(conn.requests_served >= 1);
@@ -3173,9 +3182,10 @@ pub fn Proxy(comptime runtime: Runtime) type {
         fn applyRequestCap(server: *ServerType, stream: *const StreamType, would_keep: bool) bool {
             if (!would_keep) return false;
             // A multiplexed connection's cap was weighed when the stream was
-            // opened (`H2Exchange.capRequests`): the stream that reached
-            // it ended the connection with GOAWAY. An answer here ends only
-            // its own stream, so it carries no verdict and takes no count.
+            // opened (`H2Exchange.capRequests`, and HTTP/3's own): the stream
+            // that reached it ended the connection with GOAWAY. An answer
+            // here ends only its own stream, so it carries no verdict and
+            // takes no count.
             if (stream.muxed()) return true;
             if (!requestsCapReached(stream)) return true;
             server.counters.increment("l7_keepalive_requests_capped");
@@ -3229,10 +3239,11 @@ pub fn Proxy(comptime runtime: Runtime) type {
             resyncable: bool,
         ) StaticPersistence {
             // A multiplexed exchange's answer ends its stream, never its
-            // connection (#275): HTTP/2 has no persistence to announce, and
-            // the mapping drops the `Connection` line either variant would
-            // carry — so this picks only which rendering is mapped, and
-            // keeps the rule that a kept answer is one whose head parsed.
+            // connection (#275): neither HTTP/2 nor HTTP/3 has persistence
+            // to announce, and the mapping drops the `Connection` line either
+            // variant would carry — so this picks only which rendering is
+            // mapped, and keeps the rule that a kept answer is one whose
+            // head parsed.
             if (stream.muxed()) {
                 return .{ .keep = stream.l7.request_head_len >= 1, .capped = false };
             }
@@ -3914,7 +3925,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
         // one pair: the rendered response head, the body excess that arrived
         // coalesced with it, and the static error responses. They differ only
         // in their bytes and their continuation, which is what
-        // `Conn.ClientWrite` holds — so the cursor, the short-write resume,
+        // `Stream.ClientWrite` holds — so the cursor, the short-write resume,
         // the teardown interlock and the error handling exist once each.
         // Under a transforming client side (§4) this is also the single place
         // these three writers turn plaintext into wire bytes.
@@ -4162,7 +4173,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
 
         /// The rendered head is on the wire. Any body excess that arrived
         /// coalesced with it but did not fit beside it follows straight from
-        /// `upstream.head`; otherwise the body pump takes over.
+        /// the upstream head buffer; otherwise the body pump takes over.
         fn sendResponseExcess(server: *ServerType, stream: *StreamType) void {
             assert(stream.l7.response_leg == .sending_head);
             const excess_len = stream.l7.response_excess_len;
@@ -4829,7 +4840,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
         /// origin's own), the replay is unspent, no response byte was
         /// received, and the request leg never entered the body pump — the
         /// whole try (head, and any body that arrived coalesced with it)
-        /// then still sits intact in conn.head, byte-for-byte
+        /// then still sits intact in the head buffer, byte-for-byte
         /// reconstructible. Once relay-buffer chunks flowed they were
         /// overwritten and the origin may have consumed them: no replay.
         /// This covers the dominant real case — a GET whose head send
@@ -4900,7 +4911,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
             stream.upstream_socket = null;
             server.counters.increment("upstream_replayed");
             // Rebuild the per-try state from the §7 source of truth — the
-            // client's bytes, intact in conn.head (the eligible legs sent
+            // client's bytes, intact in the head buffer (the eligible legs sent
             // only from it). The same bytes parsed at routing, so this
             // cannot fail; the framing tracker MUST re-derive from the
             // parse — the coalesced excess was already fed once and will
@@ -5133,10 +5144,11 @@ pub fn Proxy(comptime runtime: Runtime) type {
 
         // -- a multiplexed exchange's entries (#275) --
         //
-        // An HTTP/2 stream's request arrives whole, as a field section the
-        // downgrade writes out into the stream's head buffer; these are the
-        // points it joins and leaves the §7 path at. Everything between is
-        // the path a head read off a socket takes.
+        // A multiplexed stream's request — HTTP/2's or HTTP/3's — arrives
+        // whole, as a field section the downgrade writes out into the
+        // stream's head buffer; these are the points it joins and leaves
+        // the §7 path at. Everything between is the path a head read off a
+        // socket takes.
 
         /// The downgraded head parsed: the request is read, so §7 runs.
         pub fn serveH2Request(
@@ -5476,7 +5488,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
 
         /// The #159 page configured for `status`, or null for the
         /// comptime default. A linear scan: the table is bounded by the
-        /// closed static-status set (ten), and this runs only on the
+        /// closed static-status set (twelve), and this runs only on the
         /// verdict paths — never per proxied byte.
         fn configuredPage(server: *const ServerType, status: u16) ?*const config_module.Config.StaticPage {
             for (server.config.error_pages) |page| {

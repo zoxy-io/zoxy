@@ -5,7 +5,7 @@
 //! It runs on the connection's admission stream — the one every connection
 //! is admitted with (#274) — whose two data ops become the socket's one
 //! recv and one send. That stream runs no exchange of its own on an HTTP/2
-//! connection (its phase stays `.none`), which is what keeps §8's ring
+//! connection (its phase stays `.none`), which is what keeps §5's ring
 //! charge per admitted connection exactly where it was: the multiplexed
 //! exchanges draw their own streams from the shared pool, charged apart.
 //!

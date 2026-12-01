@@ -414,9 +414,10 @@ pub const StaticTable = struct {
     /// that is not a refusal of the closed set's kind.
     grpc_deadline: [2][static_response_bytes_max]u8,
     /// The #300 variants: the same pages carrying an RFC 9209 error
-    /// token, for the three statuses that have one. Separate storage
-    /// rather than a dimension on `storage`, because nine of twelve
-    /// statuses would carry a slot nothing could ever select.
+    /// token, for the six statuses that have one (seven pages: a `404`
+    /// has two causes). Separate storage rather than a dimension on
+    /// `storage`, because six of twelve statuses would carry a slot
+    /// nothing could ever select.
     proxy_status_storage: [proxy_status_variants.len][2][static_response_bytes_max]u8,
 
     pub fn init(table: *StaticTable) void {
@@ -668,7 +669,7 @@ pub fn pageStatusIndex(status: u16) ?u8 {
 
 /// Reason phrases for the closed static-status set. Callable at runtime
 /// (#159: a configured page's status is the config's, rendered at load)
-/// and in comptime context by `staticResponse`, where an unlisted
+/// and in comptime context by `staticTemplate`, where an unlisted
 /// status is still a compile error via the `unreachable`; at runtime
 /// the loader's `isStaticStatus` gate is what keeps it unreachable.
 pub fn reasonPhrase(status: u16) []const u8 {
@@ -873,7 +874,7 @@ fn fuzzHttpDate(context: void, smith: *std.testing.Smith) !void {
 
 test "shed: the status set is one set, comptime and runtime" {
     // `static_statuses` is what the loader accepts a page for and
-    // `staticResponse` compiles a default for; a member the phrase
+    // `staticTemplate` compiles a default for; a member the phrase
     // switch does not list would make one half of the contract silent.
     for (static_statuses) |status| {
         try std.testing.expect(isStaticStatus(status));

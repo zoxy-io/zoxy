@@ -1,5 +1,6 @@
 //! An HTTP/2 origin for the scenarios outside `src/http/h2/` (§7, §9): h2c
-//! by prior knowledge, on `Session`'s server role, answering every stream
+//! by prior knowledge, or `h2` over TLS where `tls` is set, on `Session`'s
+//! server role, answering every stream
 //! with a scripted head, body and trailer section once the request has
 //! ended — and recording what it was asked, so a scenario can assert what
 //! an origin reached over HTTP/2 actually heard. Test support: nothing in

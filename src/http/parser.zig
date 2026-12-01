@@ -601,8 +601,9 @@ pub fn parseResponseHead(
     request_method: Method,
 ) HeadError!ResponseHead {
     assert(head.len <= constants.head_buffer_bytes_max);
-    // The proxy rejects CONNECT before dialing (§7 keeps tunnels out), so
-    // a CONNECT response is unrepresentable here.
+    // The proxy answers CONNECT itself, before dialing (§7: its only
+    // tunnels are the upgrades a listener allows), so a CONNECT response
+    // is unrepresentable here.
     assert(request_method != .connect);
 
     var raw_version: hparse.Version = .@"1.0";
@@ -1774,10 +1775,10 @@ const method_table = .{
 
 /// The methods this proxy will carry, as an `Allow` field value (RFC 9110
 /// §10.2.1) — every registered method except the two §7 answers itself:
-/// CONNECT, a §1 non-goal, and TRACE, refused as the Cross-Site Tracing
-/// vector (#240). Built from the same table `methodFromToken` reads, so a
-/// method added there is advertised here without a second list to keep in
-/// step.
+/// CONNECT, whose tunnel §7 never opens, and TRACE, refused as the
+/// Cross-Site Tracing vector (#240). Built from the same table
+/// `methodFromToken` reads, so a method added there is advertised here
+/// without a second list to keep in step.
 ///
 /// It describes *this hop*, which is the only thing a final-recipient
 /// answer is entitled to describe. An extension method still forwards —
