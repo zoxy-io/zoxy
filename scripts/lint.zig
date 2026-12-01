@@ -5,11 +5,15 @@
 //! seam with the startup sequence (#417). The `hparse` import is likewise
 //! confined to `src/http/parser.zig` — the wrapper that owns the trust
 //! boundary (§7) — `h2` to `src/http/h2/`, the HTTP/2 session that owns
-//! framing semantics over that codec (#275), and `zssl` to `src/tls/`, the
-//! wrapper that owns the crypto boundary (§4). `@cImport` is forbidden
-//! everywhere: the codebase's one C surface is inside zssl, behind its Zig
-//! protocol layer, and a second one opened here would not be (§4). Runs as
+//! framing semantics over that codec (#275), `h3` to `src/http/h3/`, the
+//! QUIC and HTTP/3 boundary (#449), and `zssl` to `src/tls/`, the wrapper
+//! that owns the crypto boundary (§4). `@cImport` is forbidden everywhere:
+//! the codebase's one C surface is inside zssl, behind its Zig protocol
+//! layer, and a second one opened here would not be (§4). Runs as
 //! `zig build lint` with the source root as its single argument.
+//!
+//! Two TIGER_STYLE rules are checked here too: every `while (true)` states
+//! its bound, and no function runs past 70 lines of code.
 //!
 //! It also refuses two paths that differ only in letter case: on a
 //! case-insensitive filesystem — macOS's default — they are one file, a
@@ -77,15 +81,15 @@ const boundaries = [_]Boundary{
 /// (true)` states no bound of its own, so it must carry one where a
 /// reviewer can see it. Two shapes count.
 ///
-/// An asserted counter — what `ZevIo.deinit`'s drain and
+/// An asserted counter — what the HTTP/2 driver's `drive` and
 /// `zev_contract_test.initTestIoWith` already use:
 ///
 ///     while (true) : (passes += 1) {
 ///         assert(passes <= pending_ops_max);
 ///
 /// Or a bound the syntax cannot show — a JSON scanner that terminates on
-/// its own `}`, the three `config.zig` object loops — which says so at the
-/// site with the marker below and a reason.
+/// its own `}`, the three `json/loader.zig` object loops — which says so
+/// at the site with the marker below and a reason.
 ///
 /// The rule exists because of zoxy-io/zoxy#222: a `p256.KeyPair.
 /// generate` retried `while (true) ... catch continue` on the assumption

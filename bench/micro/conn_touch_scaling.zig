@@ -2,9 +2,10 @@
 //! live connection count grows — the memory-hierarchy half of the c10k
 //! question, isolated from the network.
 //!
-//! `Stream.arm`/`Stream.delivered` are three instructions in ReleaseFast
-//! (the assertions compile out), so their cost is not the work — it is
-//! reaching `stream.armed` at all. A conn slot is ~2 KiB and the stream
+//! `Stream.arm`/`Stream.delivered` are a few instructions, assertions
+//! included (this binary is ReleaseSafe, like the shipped one, so they
+//! stay in), so their cost is not the work — it is reaching
+//! `stream.armed` at all. A conn slot is ~2 KiB and the stream
 //! slot beside it is small, but they are allocated in separate pools, so N
 //! live connections spread the pair over 2N distinct locations and the
 //! completion order across them is effectively random. At 500 connections
