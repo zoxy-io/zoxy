@@ -3781,10 +3781,11 @@ fn assertOneOfMatches(comptime T: type) void {
     }
 }
 
-/// Every plain-struct DTO the schema reflects over. `ClustersJson` is a
-/// custom map, handled specially by the emitter, so it is not here. The
-/// block below runs `assert_meta_matches` on each at comptime, so the
-/// metadata cannot drift from the fields whether or not the emitter builds.
+/// Every plain-struct DTO the schema reflects over. `ClustersJson`,
+/// `BodiesJson` and `ErrorPagesJson` are custom maps, handled specially
+/// by the emitter, so they are not here. The block below runs
+/// `assert_meta_matches` on each at comptime, so the metadata cannot
+/// drift from the fields whether or not the emitter builds.
 pub const dto_types = .{
     ConfigJson,         ListenerJson,        RouteJson,                FilterJson,
     MatchJson,          HeaderMatchJson,     ActionJson,               HeaderEditJson,
@@ -3794,7 +3795,9 @@ pub const dto_types = .{
     ResponseFilterJson, ResponseMatchJson,   RedirectJson,             BodyJson,
     TlsJson,            PassiveEjectionJson, HttpListenerJson,         L4ListenerJson,
     L4RouteJson,        RouteHeaderJson,     ResponseActionJson,       ClusterTlsJson,
-    ClusterTlsCaJson,   CertificateJson,
+    ClusterTlsCaJson,   CertificateJson,     ResolverJson,             QuicJson,
+    UpgradesJson,       ClientCaJson,        RespondJson,              DnsJson,
+    RetriesJson,
 };
 
 comptime {
