@@ -33,6 +33,16 @@ pub const RecordType = enum(u16) {
             .aaaa => 16,
         };
     }
+
+    /// The record type an address is answered in: A for IPv4, AAAA for
+    /// IPv6. The one place the family fork is written, for the resolver
+    /// and the responder alike.
+    pub fn of(address: *const IpAddress) RecordType {
+        return switch (address.*) {
+            .ip4 => .a,
+            .ip6 => .aaaa,
+        };
+    }
 };
 
 const type_cname: u16 = 5;
@@ -464,11 +474,10 @@ pub fn writeReply(buffer: []u8, question: *const Question, answer: *const Answer
     return buffer[0..writer.length];
 }
 
+/// Whether `address` answers a question of raw type `record_type`, which
+/// a responder reads off the wire and so may be neither A nor AAAA.
 fn addressFits(address: *const IpAddress, record_type: u16) bool {
-    return switch (address.*) {
-        .ip4 => record_type == @backingInt(RecordType.a),
-        .ip6 => record_type == @backingInt(RecordType.aaaa),
-    };
+    return @backingInt(RecordType.of(address)) == record_type;
 }
 
 fn writeRecordHead(writer: *Writer, owner: []const u8, record_type: u16, ttl_s: u32, data_length: u16) void {
