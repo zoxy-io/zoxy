@@ -624,10 +624,12 @@ config, checked before the server starts.
 
 - `conn_ops_max` (2) per conn slot;
 - `stream_ops_max` (2) per stream slot;
-- one per listener;
+- two per listener: its accept, and the cancel a drain arms on it;
 - fixed reservations for the admin plane, the access log, probes, the
   signal, the drain, the parked-upstream sweep and the watchdog;
 - `h2_origin_ops_max` (4) per HTTP/2 origin connection;
+- `quic_endpoint_ops_max` (48) per QUIC binding: its 8 receives with a
+  cancel each, and 32 sends; its connections hold none;
 - the resolver's ops, `resolverOps` (#481): two per socket, one per
   query, and its timer with the timer's cancel — none unless a cluster
   follows names.
@@ -662,6 +664,7 @@ connection ceiling.
 - 2 × each log file (the one held, plus the one opening during a
   reopen);
 - HTTP/2 origin connections;
+- one UDP socket per QUIC binding;
 - the resolver's sockets (#481), one per nameserver family.
 
 The defaults fit under the stock `RLIMIT_NOFILE` of 4096, which is why
@@ -1045,8 +1048,9 @@ decremented. A malformed or duplicated value is a `400`.
 connection carries. It is the one bound, on by default, that closes a
 *busy* connection gracefully: `idle_ms` reaps only a quiet one, and
 `max_lifetime_ms` is off unless set. The last response announces the
-close. On HTTP/2 the cap counts streams and ends the connection with
-`GOAWAY`; streams opened after that get `REFUSED_STREAM`.
+close. On HTTP/2 and HTTP/3 the cap counts streams and ends the
+connection with `GOAWAY`; streams opened after that are refused (on
+HTTP/2 with `REFUSED_STREAM`).
 
 **`max_body_bytes`** (1 MiB; `0` turns it off) protects the origin. A
 declared length over the cap is answered `413` before anything is dialed,
@@ -1914,7 +1918,7 @@ never had a slot; the counters witness them instead.
 ```mermaid
 flowchart TB
     S["SIGTERM / SIGINT"] --> C["close listeners"]
-    C --> G["GOAWAY to HTTP/2 clients<br/>Connection: close on HTTP/1.1<br/>reap parked upstreams<br/>stop prober and admin"]
+    C --> G["GOAWAY to HTTP/2 and HTTP/3 clients<br/>Connection: close on HTTP/1.1<br/>reap parked upstreams<br/>stop prober and admin"]
     G --> W{"connections left?"}
     W -- "no" --> E0["exit 0"]
     W -- "yes, drain_deadline_ms passes" --> L1["layer 1: tear down stragglers"]
@@ -1923,10 +1927,10 @@ flowchart TB
 ```
 
 SIGTERM or SIGINT starts a drain. zoxy closes its listeners, sends
-GOAWAY to HTTP/2 clients and `Connection: close` on HTTP/1.1, reaps its
-parked origin connections, and stops the prober and the admin plane.
-Work in flight runs to its end. When no connection is left, the process
-exits 0.
+GOAWAY to HTTP/2 and HTTP/3 clients and `Connection: close` on
+HTTP/1.1, reaps its parked origin connections, and stops the prober and
+the admin plane. Work in flight runs to its end. When no connection is
+left, the process exits 0.
 
 `drain_deadline_ms` bounds the wait. It defaults to `0`, which means no
 cap: the supervisor's own `SIGKILL` is the bound. Even uncapped,
@@ -2147,8 +2151,8 @@ reach its exact golden outcome. Every seed, clean or not, is also held
 to the invariants below.
 
 Every seed runs twice, and the two runs' trace hashes must match. A
-failure, or a panic, prints its seed, and `zig build sim -- <seed>`
-replays that exact schedule.
+failure, or a panic, prints its seed, and `zig build sim -- <seed> 1`
+replays that exact schedule (a seed alone starts a sweep of 4096 there).
 
 The trace folds in op kinds, lengths and errors, never payload octets,
 and that is what lets TLS replay. An RSA-PSS signature's salt is the one
@@ -2539,7 +2543,7 @@ src/
   mem/Pool.zig          Pool(T): startup allocation, intrusive free list, generations
   net/
     Conn.zig            connection slot: deadline and its cancel
-    Stream.zig          one exchange's slot: an HTTP/1.1 request or an HTTP/2 stream
+    Stream.zig          one exchange's slot: an HTTP/1.1 request, or an HTTP/2 or HTTP/3 stream
     pump.zig            strict recv → send → recv, with an optional TLS transform
     relay.zig           relay buffers and the L4 relay policy over the pump (tunnels too)
     upstream.zig        upstream slots, per-endpoint idle lists, upstream heads
@@ -2699,8 +2703,8 @@ h3spec's one 0-RTT case is therefore pending rather than run, and
 **A QUIC connection is not migrated** (RFC 9000 §9). The server
 advertises `disable_active_migration` and drops a connection's datagrams
 from any other address (`h3_migration_dropped`), which §9 allows. A NAT
-rebinding therefore ends the connection; path validation is a later
-step.
+rebinding therefore ends the connection; validating the rebound path
+instead is tracked in #453.
 
 ### Checked from outside
 
