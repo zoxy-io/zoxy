@@ -1,5 +1,9 @@
-//! An origin's certificate chain, judged against the trust anchors its
-//! cluster names (§7; #296's verification half, for HTTP/2 origins).
+//! Certificate chains judged against the trust anchors the config names
+//! (DESIGN.md §4): an origin's against its cluster's `ca` (#296, HTTPS
+//! and `h2` origins alike), and a client's against a mutual-TLS
+//! listener's `client_ca` (#304). Also the names a leaf carries, which a
+//! listener's certificates are chosen by (#297) and a verified client's
+//! policies read (#432).
 //!
 //! A TLS client that does not verify is worse than plaintext — it claims a
 //! guarantee it does not give — so a cluster that speaks TLS names its

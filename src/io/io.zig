@@ -10,7 +10,8 @@
 //! parameters in last position and run to completion, §4):
 //!
 //!   Socket, Listener, Completion                        (types)
-//!   listen(io, address) ListenError!Listener            (sync)
+//!   listen(io, address, mode) ListenError!Listener      (sync; `mode`
+//!       sets a unix socket's file mode, null for an IP listener)
 //!   listenerAddress(io, listener) IpAddress             (effective bound address)
 //!   listenClose(io, listener) void                      (sync; cancels accept)
 //!   accept(io, listener, c, U, u, cb(u, AcceptError!Socket))
@@ -35,7 +36,8 @@
 //!   logReopen(io) LogReopenError!void                   (sync; §8 rotation,
 //!       file sink only — swap the sink fd between writes, never under one)
 //!   timerStart(io, c, delay_ns, U, u, cb(u, TimerError!void))
-//!   timerCancel(io, timer_c, cancel_c, U, u, cb(u))     (the one legal cancel)
+//!   timerCancel(io, timer_c, cancel_c, U, u, cb(u))     (teardown, or a
+//!       re-base to an earlier target)
 //!   alarmStart(io, after_ns, exit_code, reason) void    (sync; §8's two
 //!       watchdogs — a deadline with no completion, so it survives a loop
 //!       that has stopped delivering. Takes the process down itself.
@@ -335,7 +337,8 @@ pub const SendError = error{
 };
 
 pub const TimerError = error{
-    /// The one legal cancel: teardown (§4).
+    /// `timerCancel` stopped it: teardown, or a re-base to an earlier
+    /// target (§4).
     Canceled,
 };
 

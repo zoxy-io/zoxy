@@ -99,7 +99,7 @@ pub fn UpstreamPool(comptime IoType: type) type {
         /// idle links, the idle deadline, and a claim on the head buffer
         /// response heads are parsed into and rendered upstream heads are
         /// staged in. The dial and data-op completions live on the owning
-        /// `Conn`, one field per proven race (the Conn precedent).
+        /// `Stream`, one field per proven race (#274).
         pub const Upstream = struct {
             pool_next: u32,
             generation: u32,

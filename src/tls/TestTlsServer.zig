@@ -1,9 +1,11 @@
 //! The server end of TLS for a test origin (§7, §9): sans-I/O over zssl's
 //! `ServerHandshake`, serving `testdata/origin-cert.pem` — the leaf the
 //! origin trust fixtures' CA signed for `origin.zoxy.test` — so a scenario
-//! can put an HTTP/2 origin behind real TLS and hold the proxy's client to
-//! its verdict. Test support: nothing in the server imports it. It lives
-//! here because only this directory may import zssl.
+//! can put an origin behind real TLS, an HTTP/2 one
+//! (`http/h2/TestOrigin.zig`) or an HTTPS one (`testing/https_origin.zig`),
+//! and hold the proxy's client to its verdict. Test support: nothing in
+//! the server imports it. It lives here because only this directory may
+//! import zssl.
 //!
 //! The shape is `OriginClient`'s from the other side: records in, a
 //! decrypted backlog out, and one buffer of wire octets owed at a time.
@@ -36,8 +38,8 @@ pending_plain: u32,
 connected: bool,
 started: bool,
 
-/// What ALPN selects from: `h2`, or nothing — an origin that will not
-/// speak HTTP/2.
+/// What ALPN selects from: `h2`, `http/1.1`, or nothing — an origin that
+/// selects no protocol at all.
 pub fn start(server: *TestTlsServer, alpn: []const []const u8, key_share: [48]u8) Error!void {
     assert(!server.started);
     server.credentials = try zssl.Credentials.load(
