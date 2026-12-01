@@ -367,11 +367,12 @@ pub fn renderRequestHead(
 /// origin's version and reason phrase are preserved verbatim;
 /// `inject_close` announces that the proxy will close the downstream
 /// connection after this response (§7). `edits` are the matched
-/// response filters' header edits (#175), applied by the same
-/// suppress-and-append machinery the request render uses — empty when
-/// the listener configured none, which is most listeners; the one slot
-/// past `header_edits_max` is the #178 Set-Cookie stamp, which rides
-/// this same machinery rather than owning a second injection path.
+/// response's header edits — a build's response policies' (#424), the
+/// filters' (#175) and the #178 Set-Cookie stamp, up to
+/// `response_render_edits_max` together — applied by the same
+/// suppress-and-append machinery the request render uses. Empty when
+/// nothing edits, which is most listeners; the stamp rides this same
+/// machinery rather than owning a second injection path.
 /// Overflow is the caller's 502: an origin response that cannot be
 /// re-rendered after edits is not the client's fault.
 pub fn renderResponseHead(
@@ -387,7 +388,7 @@ pub fn renderResponseHead(
 ) error{Oversize}![]const u8 {
     assert(response.status >= 100);
     assert(response.status <= 599);
-    assert(edits.len <= constants.response_edits_max);
+    assert(edits.len <= constants.response_render_edits_max);
     assert(buffer.len <= std.math.maxInt(u32));
 
     var staging = Staging{ .buffer = buffer };
@@ -1081,6 +1082,35 @@ test "render: response edits suppress, replace and append (#175)" {
         error.Oversize,
         renderResponseHead(&response, false, &edits, false, &test_head_scratch, &tight),
     );
+}
+
+test "render: a response renders every edit its ceiling allows (#424)" {
+    const head = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+    var storage: parser.HeaderStorage = undefined;
+    const response = try parser.parseResponseHead(head, false, &storage, .get);
+
+    // A build's response policies, the filters and the #178 stamp
+    // together: past `response_edits_max`, which bounds the filters and
+    // the stamp alone, and up to the render's real ceiling.
+    comptime assert(constants.response_render_edits_max > constants.response_edits_max);
+    const names_bytes = 6;
+    var names: [constants.response_render_edits_max][names_bytes]u8 = undefined;
+    var edits: [constants.response_render_edits_max]filter.AppliedHeaderEdit = undefined;
+    for (&edits, &names, 0..) |*edit, *name, index| {
+        _ = std.fmt.bufPrint(name, "X-E{d:0>3}", .{index}) catch unreachable;
+        edit.* = .{ .kind = .add, .name = name, .value = "1" };
+    }
+    var buffer: [oracle_buffer_bytes]u8 = undefined;
+    const rendered = try renderResponseHead(&response, false, &edits, false, &test_head_scratch, &buffer);
+
+    try testing.expect(std.mem.startsWith(u8, rendered, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n"));
+    try testing.expect(std.mem.endsWith(u8, rendered, "\r\n\r\n"));
+    try testing.expectEqual(
+        @as(usize, constants.response_render_edits_max),
+        std.mem.count(u8, rendered, ": 1\r\n"),
+    );
+    const last = std.fmt.comptimePrint("X-E{d:0>3}: 1\r\n\r\n", .{constants.response_render_edits_max - 1});
+    try testing.expect(std.mem.endsWith(u8, rendered, last));
 }
 
 test "render: bare status line without a reason phrase round-trips" {
