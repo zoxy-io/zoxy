@@ -416,9 +416,9 @@ fn writeItems(out: *Stringify, comptime Child: type, comptime meta: anytype) Wri
     }
 }
 
-/// A cluster endpoint accepts two spellings (#174) — the bare `IP:port`
-/// string every existing config writes, or the `{address, weight}` object
-/// — so its items schema is the document's one `anyOf`. Emitted here
+/// A cluster endpoint accepts two spellings (#174) — the bare address
+/// string every existing config writes, or the `{address, weight, ...}`
+/// object — so its items schema is an `anyOf`. Emitted here
 /// rather than reflected because reflection sees only the resolved DTO
 /// (`EndpointJson`), whose custom `jsonParse` is where the string form
 /// lives; the two arms below mirror that parser exactly.
@@ -429,7 +429,8 @@ fn writeEndpointItems(out: *Stringify) Writer.Error!void {
     try out.objectField("type");
     try out.write("string");
     try out.objectField("description");
-    try out.write("IP:port endpoint literal (port must be non-zero), with weight 1.");
+    try out.write("An endpoint's address alone, as `address` spells it (`IP:port`, " ++
+        "`name:port` or `unix:` and a path), with weight 1 and priority 0.");
     try out.endObject();
     try out.beginObject();
     try writeObjectBody(out, config.EndpointJson, true);

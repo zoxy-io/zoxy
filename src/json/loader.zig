@@ -2082,8 +2082,9 @@ pub const L4ListenerJson = struct {
         .routes = .{
             .desc = "Route by the TLS server name (SNI) the client asked for, " ++
                 "without terminating TLS: the ClientHello is read and relayed " ++
-                "unchanged. Requires the full-size relay buffer, and cannot be " ++
-                "combined with this listener's own tls block.",
+                "unchanged. Needs limits.relay_buffer_bytes of at least 16384 " ++
+                "(the default), and cannot be combined with this listener's own " ++
+                "tls block.",
             .min_items = 1,
         },
         .proxy_protocol = .{
@@ -2292,9 +2293,8 @@ pub const MatchJson = struct {
             .desc = "CIDR prefixes such as \"10.0.0.0/8\"; matches when the client " ++
                 "address falls inside any of them. Up to /32 for IPv4 and /64 " ++
                 "for IPv6, since an IPv6 client is identified by its /64, as " ++
-                "with hash source_ip. Matched against the observed peer (the " ++
-                "PROXY-announced client on a proxy_protocol listener), never an " ++
-                "X-Forwarded-For chain.",
+                "with hash source_ip. Matched against the observed peer, never " ++
+                "an X-Forwarded-For chain.",
             .min_items = 1,
         },
     };
@@ -2728,8 +2728,9 @@ pub const ClusterJson = struct {
         },
         .proxy_protocol = .{
             .desc = "Announce each client to this cluster's origins with a PROXY " ++
-                "protocol header on the upstream connection (only on clusters " ++
-                "no http listener routes to); absent sends none.",
+                "protocol header on the upstream connection; absent sends none. " ++
+                "Only l4 listeners may route here, and none that terminates TLS " ++
+                "or binds a unix: path.",
         },
         .protocol = .{
             .desc = "What the origins speak: http1 (the default; each exchange " ++
@@ -3245,7 +3246,8 @@ pub const ClusterProxyProtocolJson = struct {
         "What this cluster's origins expect before the payload. The header " ++
         "names the connection's client, so only l4 listeners may route to a " ++
         "cluster that sends one: a pooled HTTP upstream connection is shared " ++
-        "across clients and cannot carry a per-client header.";
+        "across clients and cannot carry a per-client header. Nor may an l4 " ++
+        "listener that terminates TLS or binds a unix: path.";
     pub const schema_fields = .{
         .send = .{
             .desc = "PROXY protocol version to send: v1 (text) or v2 (binary, " ++
