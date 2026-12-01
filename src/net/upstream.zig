@@ -40,13 +40,14 @@ pub const HeadBuffer = struct {
 
 /// The flattened endpoint index space for one loaded config (§7).
 ///
-/// Eight tables are keyed by it — the pool's idle heads and lease
-/// counts, the balancer's endpoint hashes and rotation state, the
-/// server's L4 in-flight charges, and the health checker's mask and two
-/// streak counters. All were fixed 16 × 64 = 1024-entry
-/// arrays sized for the worst config any build could accept; they are
-/// now sized for the config this process actually loaded, so a
-/// two-endpoint deployment stops carrying a 1024-entry table.
+/// Every per-endpoint table is keyed by it — among them the pool's idle
+/// heads and lease counts, the balancer's endpoint hashes and rotation
+/// state, the server's L4 in-flight charges, the health checker's mask
+/// and streak counters, and the labeled counters' per-endpoint families.
+/// The first of them were fixed 16 × 64 = 1024-entry arrays sized for
+/// the worst config any build could accept; they are now sized for the
+/// config this process actually loaded, so a two-endpoint deployment
+/// stops carrying a 1024-entry table.
 ///
 /// `stride` is the widest cluster in the config rather than each
 /// cluster's own length, which wastes `stride - len` entries per
