@@ -56,8 +56,9 @@ test "a handshake runs entirely on the fixed libcrypto heap" {
     // this would still be zero and the handshake would still have passed.
     // An existence proof, deliberately — it shows the hooks are wired and
     // a handshake works through them, not that no allocation anywhere
-    // escaped to libc. That universal claim belongs to §5's zero-alloc
-    // syscall gate, once TLS joins the serving path.
+    // escaped to libc. No gate makes that universal claim: §9's zero-alloc
+    // gate (src/zero_alloc_test.zig) counts zoxy's own allocator, not
+    // libc's.
     const after_first = heap_mod.usedPeak();
     try std.testing.expect(after_first > 0);
 

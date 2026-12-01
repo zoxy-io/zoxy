@@ -263,8 +263,9 @@ const uncovered = [_]Uncovered{
     .{
         .name = "h3_segments_refused",
         .why = .unreached,
-        .reason = "the simulated kernel segments as Linux does; a refusal needs a device " ++
-            "without checksum offload, which no scenario models",
+        .reason = "zev's simulator segments as Linux does and refuses a segmented send only " ++
+            "under `gso_refused_ppm`, which no scenario draws: a refusal needs a device without " ++
+            "checksum offload, or a path too narrow for the segments",
     },
     .{
         .name = "h3_resumed",
@@ -293,7 +294,7 @@ const uncovered = [_]Uncovered{
             "past the 100 ms refresh floor, meets an answering nameserver refuses one, and none " ++
             "of seeds 1..4096 does; src/dns/resolver_test.zig refuses one",
     },
-    // §7 HTTP/2 to the origin (#275). A third of seeds' http cluster
+    // §7 HTTP/2 to the origin (#275). A quarter of seeds' http cluster
     // speaks it, h2c or over TLS, to `TestOrigin`, which off clean seeds
     // also refuses streams, breaks off mid-answer and drains — so its
     // resets and GOAWAY refusals are swept. What that origin never sends
@@ -438,7 +439,7 @@ const uncovered = [_]Uncovered{
     .{
         .name = "l7_no_route",
         .why = .unreached,
-        .reason = "the sim's route table is a single \"/\" prefix, which no " ++
+        .reason = "the sim's route table ends in a catch-all \"/\" prefix, which no " ++
             "path can miss; src/http_proxy_test.zig covers the path- and " ++
             "host-miss 404s",
     },
@@ -509,8 +510,8 @@ const uncovered = [_]Uncovered{
     .{
         .name = "l7_response_excess_sent",
         .why = .unreached,
-        .reason = "no seed raises the adversary's recv cap to head_buffer_bytes_default, " ++
-            "so no origin delivery fills the head buffer; " ++
+        .reason = "no seed widens the simulator's socket buffer (`socket_buffer_bytes`, 4 KiB) " ++
+            "to head_buffer_bytes_default, so no origin delivery fills the head buffer; " ++
             "src/http_proxy_test.zig builds that delivery, and the Tier-0.5 " ++
             "live gate counts it against a real one",
     },
@@ -526,13 +527,14 @@ const uncovered = [_]Uncovered{
         .name = "access_log_dropped",
         .why = .unreached,
         .reason = "a scenario emits single-digit lines against staging buffers " ++
-            "holding ~130, so no schedule can overflow them; " ++
-            "src/access_log_test.zig drives the burst",
+            "each sized for at least one worst-case line (`deriveAccessLogBuffer`), " ++
+            "many times the width of the lines it writes, so no schedule can overflow " ++
+            "them; src/access_log_test.zig drives the burst",
     },
     .{
         .name = "access_log_write_failed",
         .why = .unreached,
-        .reason = "the harness never calls injectLogWriteError; " ++
+        .reason = "the harness never calls failNextSinkWrite; " ++
             "src/access_log_test.zig covers the stop-and-witness",
     },
     .{
@@ -544,7 +546,7 @@ const uncovered = [_]Uncovered{
     .{
         .name = "access_log_reopen_failed",
         .why = .unreached,
-        .reason = "same as access_log_reopened, plus injectLogReopenError " ++
+        .reason = "same as access_log_reopened, plus failNextReopen " ++
             "is a directed-test control; src/access_log_test.zig covers " ++
             "the keep-the-old-sink arm",
     },

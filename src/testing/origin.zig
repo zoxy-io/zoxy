@@ -17,7 +17,6 @@ const constants = @import("../constants.zig");
 
 const assert = std.debug.assert;
 
-/// Per-connection origin behavior.
 /// The widest opening `Conn.header_buffer` must stage. A #142 header
 /// tops out at `proxy_protocol.send_bytes_max`; a #298 ClientHello is
 /// larger, and the tests build a minimal one, so this is sized for the
@@ -25,6 +24,7 @@ const assert = std.debug.assert;
 /// a hello that did not fit is a violation this double reports.
 const origin_header_bytes_max: usize = 256;
 
+/// Per-connection origin behavior.
 pub const Mode = enum(u8) {
     /// Echo every chunk back (strict recv → send → recv), close on FIN.
     echo,

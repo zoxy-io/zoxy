@@ -6,11 +6,12 @@
 //! §12 says cannot. A deviation fixed fails the gate as loudly as a
 //! regression does.
 //!
-//! Merge tier, beside `h2spec` and `bench`, and not in `ci`: h3spec is a
-//! Haskell binary, and §9's rule is that a per-change gate adds no
-//! dependency. The harness runs it from PATH, or from where `--h3spec`
-//! points. Pinned to the version its counts were taken against, since a
-//! newer h3spec adds cases.
+//! Not in `zig build ci`: h3spec is a Haskell binary, and §9's rule is
+//! that that gate adds no dependency. CI runs it on every pull request
+//! beside h2spec, in a job of its own (ci.yml's `conformance`), with
+//! h3spec's own release pinned by digest. The harness runs it from PATH,
+//! or from where `--h3spec` points. Pinned to the version its counts were
+//! taken against, since a newer h3spec adds cases.
 //!
 //! The origin is smoke's own (smoke/origin.zig), in this process. The
 //! config is the defaults but for what HTTP/3 needs said — a TLS listener

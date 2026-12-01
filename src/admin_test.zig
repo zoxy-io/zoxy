@@ -4,7 +4,7 @@
 //! deterministic gate as the relay: a virtual scrape client drives it, the
 //! response is asserted byte-exact against the counters' own rendering, and
 //! every run ends with the server idle, sockets released, and counters
-//! reconciled. Adversarial seeds split every send and recv down to one byte
+//! reconciled. Adversarial seeds cut half of all sends and receives short
 //! and inject resets, exercising the short-send resume and the error/
 //! teardown paths; a stalled client proves the deadline reaper frees the
 //! single reserved slot.
@@ -331,8 +331,9 @@ test "admin: a scrape returns the counters as byte-exact Prometheus text" {
     var seed: u64 = 1;
     while (seed <= 20) : (seed += 1) {
         var harness: Harness = undefined;
-        // partial_io splits every send and recv, exercising the short-send
-        // resume and fragmented drain without severing the exchange.
+        // Short transfers cut sends and receives short, exercising the
+        // short-send resume and fragmented drain without severing the
+        // exchange.
         try harness.setUp(testing.allocator, .{
             .seed = seed,
             .faults = simulated.short_transfers,
@@ -364,7 +365,7 @@ test "admin: a scrape returns the counters as byte-exact Prometheus text" {
 }
 
 test "admin: a scrape stays intact and drains under resets" {
-    // reset_percent severs connections mid-exchange: the scrape may see a
+    // `reset_ppm` severs connections mid-exchange: the scrape may see a
     // truncated response, but every byte it did receive must be a prefix of
     // the true response, and the server must still drain to idle.
     var seed: u64 = 1;

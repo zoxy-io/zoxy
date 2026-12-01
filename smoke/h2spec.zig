@@ -413,8 +413,8 @@ fn writeConfig(arena: std.mem.Allocator, io: Io, ports: *const Ports, origin_por
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = config_path, .data = config });
 }
 
-/// Kernel-assigned, as smoke's are: a merge gate must not fail because
-/// something else on the box holds a fixed port.
+/// Kernel-assigned, as smoke's are: a conformance gate must not fail
+/// because something else on the box holds a fixed port.
 fn reservePorts(io: Io) !Ports {
     var h2c_address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var h2c_listener = try h2c_address.listen(io, .{ .mode = .stream });

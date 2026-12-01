@@ -2,10 +2,12 @@
 //! gap (§9, #487): each with the most lines it may excuse and the reason
 //! the gate's sweep does not reach them — what keeps it away, and what
 //! reaches the lines instead. The unit tests reach every one (that is
-//! what puts a line in the report at all). The report fails when an
-//! excused function's gap outgrows its entry, so a change that opens a
-//! new gap there is judged rather than absorbed, and names an entry whose
-//! function the sweep reaches whole, so a widened scenario deletes it.
+//! what puts a line in the report at all). The report names an excused
+//! function whose gap outgrows its entry, so a change that opens a new gap
+//! there is judged rather than absorbed, and an entry whose function the
+//! sweep reaches whole, so a widened scenario deletes it. Neither fails
+//! it: kcov's line attribution moves too much to gate on (sim_gap.zig's
+//! header says why).
 //!
 //! The reasons are kinds, below, and an entry names one. A `_part` kind
 //! is the same reason for a function a longer sweep reaches some of.
@@ -53,8 +55,8 @@ const extension = "extension machinery (#417, #425, #435, #436, #437) a build's 
     "drive and the sim's scripted ones do not: connection and route policies on an SNI route, " ++
     "pick completion, a policy's edits refused, a consult refused, endpoint-set lookups, " ++
     "extension metrics over families the sim registers none of, and branches compiled for an " ++
-    "extension set other than the sim's; src/extension_test.zig, http_proxy_test.zig and " ++
-    "examples/edge drive it";
+    "extension set other than the sim's; http_proxy_test.zig, server_test.zig, the " ++
+    "extension modules' own tests and examples/edge drive it";
 const census = "a shed or refusal rung whose counter the census exempts (sim/main.zig): no pool " ++
     "size, head or route table the sweep draws reaches it, and the exemption names the directed " ++
     "test that does";
@@ -118,8 +120,9 @@ const health_shape = "a health check the sweep never states — an HTTP check na
 const log_sink = "an access-log file sink, reopened on a signal or failing to write: the sweep " ++
     "logs to stdout through the seam, where a write may land in part and is resumed but never " ++
     "fails; access_log's tests drive it";
-const signal = "a signal past SIGTERM — SIGHUP's log reopen — which the sweep never sends; " ++
-    "server_test.zig and the live gate do";
+const signal = "the signal handler, which the sweep never enters: it drains by calling " ++
+    "`beginDrain` itself and sends no signal; server_test.zig's drains arrive as a SIGTERM " ++
+    "through it, and the live gate sends a real one";
 const tunnel_drain = "a drain stated with no deadline that meets an upgraded tunnel still open: " ++
     "no seed of 1..65536 combines the two; server_test.zig's drain scenarios drive the tunnel's " ++
     "own deadline";
