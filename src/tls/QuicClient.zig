@@ -15,6 +15,7 @@ const std = @import("std");
 const zssl = @import("zssl");
 
 const Engine = @import("Engine.zig");
+const client_offer = @import("client_offer.zig");
 
 /// A ticket held between two connections, as the TCP test client holds
 /// one: the bytes and the PSK, outliving the session that issued them.
@@ -89,7 +90,9 @@ pub fn init(client: *QuicClient, config: *const Config, sink: *const Engine.Quic
     client.suite = null;
     client.hs = zssl.ClientHandshake.init(&.{
         .client_random = config.seed[0..32].*,
-        .x25519_private = config.seed[32..64].*,
+        .key_share_private = client_offer.keySharePrivate(config.seed[32..64]),
+        .groups = &client_offer.groups,
+        .key_shares = &client_offer.key_shares,
         .server_name = config.server_name,
         .alpn_protocols = Engine.quic_alpn,
         .certificate_policy = .leaf_signature,

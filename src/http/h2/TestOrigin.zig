@@ -555,8 +555,8 @@ pub fn TestOriginSized(comptime IoType: type, comptime conns_max_value: u32) typ
             conn.* = .{ .origin = origin, .socket = socket, .session = session, .buffers = buffers };
             if (origin.tls) {
                 const tls = &origin.tls_servers[index];
-                var key_share: [48]u8 = @splat(0x93);
-                key_share[47] = @truncate(origin.accepted_count);
+                var key_share: [TestTlsServer.key_share_bytes]u8 = @splat(0x93);
+                key_share[key_share.len - 1] = @truncate(origin.accepted_count);
                 tls.start(origin.tls_alpn, key_share) catch {
                     origin.tls_failures += 1;
                     conn.closed = true;

@@ -25,6 +25,7 @@ const std = @import("std");
 const zssl = @import("zssl");
 
 const trust = @import("trust.zig");
+const client_offer = @import("client_offer.zig");
 const constants = @import("../constants.zig");
 
 const assert = std.debug.assert;
@@ -108,7 +109,9 @@ pub fn start(client: *OriginClient, options: *const Start) void {
     client.closed = false;
     client.handshake = zssl.ClientHandshake.init(&.{
         .client_random = options.client_random,
-        .x25519_private = options.x25519_private,
+        .key_share_private = client_offer.keySharePrivate(&options.x25519_private),
+        .groups = &client_offer.groups,
+        .key_shares = &client_offer.key_shares,
         .server_name = options.server_name,
         .alpn_protocols = switch (options.protocol) {
             .h2 => &alpn_h2,

@@ -215,7 +215,7 @@ comptime {
     // is the prefix zssl takes.
     assert(groups_offered.len == 1);
     const offered = zssl.backend.Group.fromWire(groups_offered[0]).?;
-    assert(offered.privateBytes() ==
+    assert(offered.serverPrivateBytes() ==
         @typeInfo(@FieldType(Config, "x25519_seed")).array.len);
 }
 
@@ -472,11 +472,12 @@ fn startHandshake(engine: *Engine, credentials: *const Credentials) void {
     // retires #222's livelock at the source — the fallible P-256 keygen
     // it lived in is not on this path any more.
     //
-    // zssl sizes the scalar for the widest group it can complete
-    // (secp384r1) and lets a shorter one take a prefix, so the tail here
-    // is padding that x25519 never reads — `groups` below is what makes
-    // that true, and the assert on it is what keeps the two agreeing.
-    var key_share_private: [zssl.backend.group_private_bytes_max]u8 = @splat(0);
+    // zssl sizes the secret for the widest group it can complete
+    // (X25519MLKEM768's 64 bytes) and lets a shorter one take a prefix, so
+    // the tail here is padding that x25519 never reads — `groups` below is
+    // what makes that true, and the assert on it is what keeps the two
+    // agreeing.
+    var key_share_private: [zssl.backend.group_server_private_bytes_max]u8 = @splat(0);
     key_share_private[0..engine.handshake_seed.len].* = engine.handshake_seed;
     engine.hs = .init(&.{
         .credentials = &credentials.inner,

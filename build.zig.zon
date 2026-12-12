@@ -99,12 +99,13 @@
         // both harnesses. A C surface in the *measurement* binaries, never
         // the proxy — no `src/` file imports zrk.
         //
-        // The two are ten zssl commits apart, merges aside: v3.0.1 pins
-        // 827c7e5, and this file moved to 5f5c582 for #271's server-side
-        // ALPN, then to 69fa0aa for zoxy-io/zssl#23, then to 10464cb for
-        // #449's QUIC mode, then to a0395bd for the client's cipher-suite
-        // offer, then to e7638e2 for libcrypto's SHA-2 under the handshake
-        // (#528; see the zssl record). Harmless for the reason it was
+        // The two are thirteen zssl commits apart, merges aside: v3.0.1
+        // pins 827c7e5, and this file moved to 5f5c582 for #271's
+        // server-side ALPN, then to 69fa0aa for zoxy-io/zssl#23, then to
+        // 10464cb for #449's QUIC mode, then to a0395bd for the client's
+        // cipher-suite offer, then to e7638e2 for libcrypto's SHA-2 under
+        // the handshake (#528), then to 3361d4d for X25519MLKEM768 (see the
+        // zssl record). Harmless for the reason it was
         // harmless before: neither binary holds both — the harnesses link
         // zrk's, the proxy under test is a separate process linking this
         // one — and both reach the one zoxy-io/openssl 0377b65. Of the
@@ -118,10 +119,13 @@
         // three suites zrk's client already sent, in the same order.
         // e7638e2 changes only which SHA-2 the handshake hashes with, so
         // zrk's client sends the same bytes, and the openssl both reach
-        // (3.5.7) exports the `SHA256_*`/`SHA384_*` it calls. The
+        // (3.5.7) exports the `SHA256_*`/`SHA384_*` it calls. 3361d4d
+        // teaches both machines a group the proxy does not take, so zrk's
+        // client still lands on x25519 against it. zrk v3.1.0 pins 3361d4d
+        // itself, so the next zrk bump brings the two together. The
         // optimize-mode collision that keeps `zoxy-profile-harness` off
         // the `zoxy` module (see build.zig) is unaffected and still
-        // reason enough on its own. Bring them together when zrk next moves.
+        // reason enough on its own.
         //
         // The zio bump beside it is not optional. zrk carries zio 0.20.1 at
         // c0a6b58, and the rule below — that this file's zio must be
@@ -545,6 +549,43 @@
         // gates are the evidence, and the paragraphs below are the
         // record of reading them.
         //
+        // Re-audit for 3361d4d, 2026-12-12: zoxy-io/zssl#28, three commits
+        // over e7638e2, and the commit zrk v3.1.0 pins.
+        //
+        //   - 50e7254 adds `ClientHandshake.negotiated()`, the suite and
+        //     group a ServerHello settled: a read of state the client
+        //     already kept. Nothing here calls it.
+        //   - b177464 makes zssl's own test client init in place; it had
+        //     returned a pointer into a dead frame. Not linked here.
+        //   - 3361d4d teaches both machines X25519MLKEM768 (RFC 10024):
+        //     libcrypto's ML-KEM-768 and X25519, run from the embedder's
+        //     seeds, so zssl still draws no randomness. The server takes
+        //     the hybrid only when `Config.groups` names it, and
+        //     `Engine.groups_offered` names x25519 alone, so no handshake
+        //     this proxy terminates changes. The client's default moved
+        //     to the hybrid and x25519, a share each. Taking that is an
+        //     entropy-draw, hello-size and libcrypto-heap decision of its
+        //     own, so `src/tls/client_offer.zig` names the offer zssl made
+        //     by default before — x25519 shared, P-256 and P-384
+        //     advertised — for the origin client and the test clients.
+        //     Its ClientHello is byte-identical to e7638e2's over TCP and
+        //     QUIC (173 and 174 bytes, compared on the same seeds).
+        //
+        // The API breaks are mechanical. `x25519_private` became
+        // `key_share_private`, two 96-byte entries that
+        // `client_offer.keySharePrivate` fills from the same 32-byte
+        // scalar. The server's secret grew from 48 to 64 bytes for the
+        // hybrid's encapsulation randomness beside its X25519 scalar;
+        // x25519 still reads the first 32. What it costs, on `zoxy
+        // --check`: a TLS engine 96256 -> 96272 B, and an h2 origin and an
+        // HTTPS origin session 3928 B each (211840 -> 215768 and 116312 ->
+        // 120240 B), because zssl sizes the client's hello and secrets
+        // for the hybrid whether or not it is offered. The libcrypto heap
+        // is unchanged. Gated in zssl's test suite in Debug and
+        // ReleaseSafe (231/231), fuzz (97/97), interop, BoGo (491, from
+        // 462), tlsfuzzer (22) and TLS-Anvil (115, 0 failed) on
+        // zoxy-io/zssl#28.
+        //
         // Re-audit for e7638e2, 2026-12-01 (#528): zoxy-io/zssl#27, one
         // commit over a0395bd, performance only. The transcript, HKDF and
         // the Finished and binder HMACs hashed with std's SHA-2, whose
@@ -789,8 +830,8 @@
         // RFC 8446 §4.3.2's CertificateRequest, RFC 5705 exporters, and
         // 0-RTT with the strike register RFC 8446 §8.2 needs.
         .zssl = .{
-            .url = "git+https://github.com/zoxy-io/zssl#e7638e2dc1ec4611c0d7e09ce50c0222afa59ecd",
-            .hash = "zssl-0.0.1-5ocyiI9nFABiAEvgpVqemWg5B8dJN4bhI0dIFN3V9Km8",
+            .url = "git+https://github.com/zoxy-io/zssl#3361d4da10ab1e5b399dd0ec9b643f90b4e2325f",
+            .hash = "zssl-0.0.1-5ocyiAWlFQAlULI6S3lp58wGuZ5gvTsU6NzAdIZhcn95",
         },
     },
     // What a dependent receives (#417). `src` is the library and

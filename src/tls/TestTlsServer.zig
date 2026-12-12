@@ -19,6 +19,10 @@ const TestTlsServer = @This();
 
 pub const plaintext_bytes: u32 = 2 * 16 * 1024;
 
+/// The server's key-exchange secret, as zssl sizes it: the widest group's
+/// (X25519MLKEM768, 64 bytes), of which x25519 reads the first 32.
+pub const key_share_bytes = zssl.backend.group_server_private_bytes_max;
+
 pub const Error = zssl.ServerHandshake.Error || zssl.record_buffer.RecordBuffer.Error ||
     zssl.Credentials.Error || error{FlightOverrun};
 
@@ -40,7 +44,7 @@ started: bool,
 
 /// What ALPN selects from: `h2`, `http/1.1`, or nothing — an origin that
 /// selects no protocol at all.
-pub fn start(server: *TestTlsServer, alpn: []const []const u8, key_share: [48]u8) Error!void {
+pub fn start(server: *TestTlsServer, alpn: []const []const u8, key_share: [key_share_bytes]u8) Error!void {
     assert(!server.started);
     server.credentials = try zssl.Credentials.load(
         @embedFile("testdata/origin-cert.pem"),
