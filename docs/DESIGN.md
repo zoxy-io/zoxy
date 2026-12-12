@@ -2471,6 +2471,21 @@ ReleaseSafe build that release.yml ships (`zig build smoke-release`),
 which has failure modes a Debug build cannot reproduce (#283). A failing
 run prints the proxy's own output from `.zig-cache/zoxy-smoke/`.
 
+### On Kubernetes
+
+`scripts/kubernetes-smoke.sh` runs `examples/kubernetes` on a kind cluster
+of its own, with the image built from release.yml's `Dockerfile` (#537).
+CI's `kubernetes` job runs it on x86_64 and arm64; it is outside `zig build
+ci` because it needs Docker. It is the one gate where zoxy runs under a
+container runtime's seccomp filter, behind a Service and against CoreDNS.
+
+While a client makes a connection per request, the origins roll, zoxy
+rolls, and a config zoxy refuses is applied. No request may fail, every
+origin pod must have answered, and each zoxy must have followed the
+origins by DNS. The same pod under `RuntimeDefault` must be refused the
+ring, so the profile in the example is shown to be needed as well as
+sufficient.
+
 ### h2spec and h3spec
 
 **h2spec** runs over h2c and over TLS against the ReleaseSafe build. Its

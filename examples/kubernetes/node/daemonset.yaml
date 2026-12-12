@@ -1,0 +1,73 @@
+# Puts the seccomp profile on every node, where the kubelet looks for a
+# `Localhost` one. It only adds a file: no pod runs under the profile
+# unless its own spec names it.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: zoxy-seccomp
+  labels:
+    app.kubernetes.io/name: zoxy-seccomp
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: zoxy-seccomp
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: zoxy-seccomp
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: install
+          image: registry.k8s.io/e2e-test-images/busybox:1.37.0-1
+          # Renamed into place, so the kubelet never reads half a file.
+          command:
+            - sh
+            - -ec
+            - |
+              cp /profile/zoxy-seccomp.json /node/.zoxy-seccomp.json
+              chmod 0644 /node/.zoxy-seccomp.json
+              mv /node/.zoxy-seccomp.json /node/zoxy-seccomp.json
+          securityContext:
+            # Root, because the directory is root's on the node; nothing
+            # beyond that.
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: profile
+              mountPath: /profile
+              readOnly: true
+            - name: node
+              mountPath: /node
+      # A DaemonSet's pods must keep running; this one does nothing.
+      containers:
+        - name: pause
+          image: registry.k8s.io/pause:3.10.1
+          resources:
+            requests:
+              cpu: 1m
+              memory: 4Mi
+            limits:
+              memory: 16Mi
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        - name: profile
+          configMap:
+            name: zoxy-seccomp
+        - name: node
+          hostPath:
+            path: /var/lib/kubelet/seccomp/zoxy
+            type: DirectoryOrCreate

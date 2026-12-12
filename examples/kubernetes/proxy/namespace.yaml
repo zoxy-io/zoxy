@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: zoxy-example
+  labels:
+    # The strictest standard. It admits a Localhost seccomp profile.
+    pod-security.kubernetes.io/enforce: restricted
