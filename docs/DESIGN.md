@@ -723,7 +723,9 @@ become unreachable rather than shed.
 **`--check`** runs the same code path without taking a port, prints the
 banner and exits with a verdict: `0` if this config would start on this
 machine, `1` if the config is wrong, and `2` if the config is right but
-this machine cannot fit it.
+this machine cannot fit it. The ring is part of that path: a check builds
+the loop a start would and gives it back, so a kernel or a seccomp
+profile that refuses io_uring is a `2`, with the reason on stderr (#536).
 
 ### Slot lifecycle
 
@@ -2450,7 +2452,9 @@ Its legs cover:
   implementation is h3spec's job;
 - sticky cookies, bodies, an allowlist, gRPC probes, and a sticky
   cluster whose endpoint is `localhost` (#480);
-- `--check`, an unresolvable name exiting `2` among its cases;
+- `--check`, with an unresolvable name and a denied io_uring each exiting
+  `2`. `smoke/deny_io_uring.zig` denies it with a seccomp filter, under
+  which a start must also fail, with the reason the check gave (#536);
 - the loop watchdog;
 - a cluster that follows a name the harness's own nameserver answers
   over real UDP: the start resolves it, a request reaches the origin,
@@ -2637,8 +2641,8 @@ src/
                         extensions, and the embedder's bed and zero-allocation gate (zoxy.testing, §13)
   *_test.zig            directed suites, beside the code they test; mostly over zev's simulator
 sim/                    the simulator: Harness, L4 and L7 populations, admin scrapers, oracles
-smoke/                  the live gate, its origin and nameserver, the HTTP/3 probe, and the h2spec
-                        and h3spec harnesses
+smoke/                  the live gate, its origin and nameserver, the HTTP/3 probe, the launcher
+                        that denies io_uring, and the h2spec and h3spec harnesses
 bench/                  zrk loopback harness, CPU affinity, profile, micro benches
 scripts/lint.zig        the build-time lint
 scripts/sim_gap.zig     what only unit tests reach (zig build coverage), and its exemptions file
@@ -2823,10 +2827,10 @@ that zoxy's own files can see each other. They are not supported surface.
    what only a build's extensions make necessary (below). `App.check`
    runs this step too, so `--check` refuses exactly what a start would.
 1. **Price.** Compute the budgets and print the banner (§5).
-2. **Acquire.** Take the fd budget, open the access-log sink and load
-   every certificate.
-3. **Assemble.** Build the loop and the server, bind the extensions, hand
-   over the credentials and install the signal dispositions.
+2. **Acquire.** Take the fd budget, open the access-log sink, load every
+   certificate and build the loop over its ring. `App.check` ends here.
+3. **Assemble.** Build the server, bind the extensions, hand over the
+   credentials and install the signal dispositions.
 4. **Serve.** Start, run until a drain completes, and print the final
    tally.
 

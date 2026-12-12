@@ -240,6 +240,39 @@ pub fn ensureFdBudget(fds_required: u32) error{FdBudgetUnsatisfiable}!void {
     };
 }
 
+/// The event loop could not be built: say why on stderr, and collapse
+/// every way it can fail into one error, for `ensureFdBudget`'s reason —
+/// `--check` classifies on it (#301), and a bare `PermissionDenied` is
+/// also what a file the config names answers. A container runtime's
+/// default seccomp profile denies io_uring (#536), so a first start under
+/// one ends here.
+pub fn refuseLoop(err: anyerror) error{EventLoopUnavailable} {
+    // Collapsed once, here: an error already collapsed lost its reason.
+    assert(err != error.EventLoopUnavailable);
+    const reason = loopRefusalReason(err);
+    assert(reason.len >= 1);
+    std.debug.print("zoxy: cannot build the event loop: {t} ({s})\n", .{ err, reason });
+    return error.EventLoopUnavailable;
+}
+
+/// What an operator checks first for a refusal of the loop. The errors are
+/// zev's, whose names say what the kernel answered and not what on this
+/// box made it answer so.
+fn loopRefusalReason(err: anyerror) []const u8 {
+    return switch (err) {
+        error.PermissionDenied => "io_uring is denied by a seccomp profile, as container runtimes " ++
+            "do by default, or by kernel.io_uring_disabled",
+        error.Unsupported => "there is no io_uring here: the kernel or sandbox has none, " ++
+            "or a seccomp profile hides it",
+        error.KernelTooOld => "zoxy needs the io_uring of Linux 6.1 or later, " ++
+            "with no part of it blocked by a seccomp profile",
+        error.SystemResources => "the kernel refused it memory or a descriptor; " ++
+            "some kernels charge the ring to RLIMIT_MEMLOCK",
+        error.OutOfMemory => "its tables and buffers could not be allocated",
+        else => "the kernel gave no reason zoxy knows",
+    };
+}
+
 /// `RLIMIT_NOFILE` as `--check` reports it (#301): each bound in
 /// descriptors, or null for `RLIM_INFINITY`.
 pub const FdLimit = struct {
@@ -375,4 +408,25 @@ fn closeFd(fd: posix.socket_t) void {
     const rc = posix.system.close(fd);
     const errno = posix.errno(rc);
     assert(errno == .SUCCESS or errno == .INTR);
+}
+
+test "refuseLoop: each refusal a box can give has a reason of its own (#536)" {
+    const refusals = [_]anyerror{
+        error.PermissionDenied,
+        error.Unsupported,
+        error.KernelTooOld,
+        error.SystemResources,
+        error.OutOfMemory,
+    };
+    const unknown = loopRefusalReason(error.Unexpected);
+    for (refusals, 0..) |refusal, index| {
+        const reason = loopRefusalReason(refusal);
+        try std.testing.expect(!std.mem.eql(u8, reason, unknown));
+        for (refusals[0..index]) |earlier| {
+            try std.testing.expect(!std.mem.eql(u8, reason, loopRefusalReason(earlier)));
+        }
+    }
+    // The one a container's first start meets names what denied it.
+    const denied = loopRefusalReason(error.PermissionDenied);
+    try std.testing.expect(std.mem.indexOf(u8, denied, "seccomp") != null);
 }

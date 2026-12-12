@@ -11,9 +11,10 @@
 //!    asked for anything, so a start the box refuses still leaves the
 //!    numbers that refused it;
 //! 2. raise `RLIMIT_NOFILE` to the fd budget, open the access log's sink,
-//!    and parse every listener's certificates, in that order;
-//! 3. build the loop and the server, bind the build's extensions, hand
-//!    over the credentials, install the signal dispositions;
+//!    parse every listener's certificates, and build the loop over its
+//!    ring, in that order;
+//! 3. build the server, bind the build's extensions, hand over the
+//!    credentials, install the signal dispositions;
 //! 4. start, run until a drain completes, print the final tally.
 //!
 //! What is left to an application is what only it knows: its command
@@ -272,20 +273,7 @@ pub fn App(comptime extensions: extension.Extensions) type {
             const arena = init.arena.allocator();
             const demands = BudgetType.demandsFor(config);
             BudgetType.print(config, demands, loaded.arena_bytes, startup.build);
-            const resources = try openStartupResources(arena, config, demands);
-            try global_io.init(
-                arena,
-                demands.cq_entries,
-                @intCast(config.listeners.len),
-                config.limits.head_buffers,
-                config.limits.head_buffer_bytes,
-                resources.log_sink_fd,
-                // The path rides beside its fd so SIGHUP can reopen it (§8).
-                if (config.access_log_sink) |sink| switch (sink) {
-                    .stdout => null,
-                    .file => |path| path,
-                } else null,
-            );
+            const resources = try openStartupResources(&global_io, arena, config, demands);
             var server: ServerType = undefined;
             try server.init(arena, &global_io, config, config.limits);
             try server.bindExtensions(&.{ .arena = arena });
@@ -338,12 +326,16 @@ pub fn App(comptime extensions: extension.Extensions) type {
         fn startFits(arena: std.mem.Allocator, config: *const Config, demands: BudgetType.Demands) CheckExit {
             assert(config.listeners.len >= 1);
             assert(demands.fds > 0);
-            const resources = openStartupResources(arena, config, demands) catch |err|
+            // A loop of the check's own: `global_io` is the one a serve in
+            // this process claims, and the signal dispositions aim at it.
+            var io: ProductionIo = undefined;
+            const resources = openStartupResources(&io, arena, config, demands) catch |err|
                 return checkExitFor(err);
-            // Given straight back, because a check holds nothing. A `file`
-            // sink was still *created* if absent, exactly as a start creates
-            // it: the alternative is a check that passes on a log directory
-            // the start then cannot write.
+            // Given straight back, because a check holds nothing.
+            io.deinit();
+            // A `file` sink was still *created* if absent, exactly as a
+            // start creates it: the alternative is a check that passes on a
+            // log directory the start then cannot write.
             if (resources.log_sink_fd != ProductionIo.log_sink_stdout) {
                 ProductionIo.closeLogSink(resources.log_sink_fd);
             }
@@ -388,13 +380,15 @@ pub fn App(comptime extensions: extension.Extensions) type {
         }
 
         /// The §5/§8 startup gauntlet: raise `RLIMIT_NOFILE` to the demand,
-        /// open the access log's sink, parse every listener's certificate.
+        /// open the access log's sink, parse every listener's certificate,
+        /// build the loop at `io`.
         /// One function rather than two hand-synced sequences, because the
         /// order is itself a verdict: a config that fails two of these
         /// earns the answer of whichever a start reaches first, and
         /// `--check` reports that answer as an exit code an operator
         /// branches on.
         fn openStartupResources(
+            io: *ProductionIo,
             arena: std.mem.Allocator,
             config: *const Config,
             demands: BudgetType.Demands,
@@ -409,6 +403,7 @@ pub fn App(comptime extensions: extension.Extensions) type {
             // asked of it.
             try ProductionIo.ensureFdBudget(demands.fds);
             const log_sink_fd = try openLogSinkFd(config);
+            errdefer if (log_sink_fd != ProductionIo.log_sink_stdout) ProductionIo.closeLogSink(log_sink_fd);
             // Certificates parsed before the loop: a pair that will not
             // parse stops the process here, where the error can still
             // name it, rather than surfacing as a broken connection (§4).
@@ -416,11 +411,42 @@ pub fn App(comptime extensions: extension.Extensions) type {
             assert(tls_credentials.len == 0 or tls_credentials.len == config.listeners.len);
             const tls_certificate_sets = try loadTlsCertificateSets(arena, config, tls_credentials);
             assert(tls_certificate_sets.len == tls_credentials.len);
+            // Last, so what a config gets wrong is named before what the
+            // box refuses it.
+            try openLoop(io, arena, config, demands, log_sink_fd);
             return .{
                 .log_sink_fd = log_sink_fd,
                 .tls_credentials = tls_credentials,
                 .tls_certificate_sets = tls_certificate_sets,
             };
+        }
+
+        /// Build the loop at `io`, over a ring as deep as the config's
+        /// demand. Part of the gauntlet because the kernel may refuse the
+        /// ring (#536); anything else that fails here is the box's answer
+        /// too, since the config's own sizes were settled at step zero.
+        fn openLoop(
+            io: *ProductionIo,
+            arena: std.mem.Allocator,
+            config: *const Config,
+            demands: BudgetType.Demands,
+            log_sink_fd: @TypeOf(ProductionIo.log_sink_stdout),
+        ) error{EventLoopUnavailable}!void {
+            assert(config.listeners.len >= 1);
+            assert(demands.cq_entries > 0);
+            io.init(
+                arena,
+                demands.cq_entries,
+                @intCast(config.listeners.len),
+                config.limits.head_buffers,
+                config.limits.head_buffer_bytes,
+                log_sink_fd,
+                // The path rides beside its fd so SIGHUP can reopen it (§8).
+                if (config.access_log_sink) |sink| switch (sink) {
+                    .stdout => null,
+                    .file => |path| path,
+                } else null,
+            ) catch |err| return ProductionIo.refuseLoop(err);
         }
     };
 }
@@ -441,7 +467,8 @@ var serving: bool = false;
 /// uses it.
 var libcrypto_heap_storage: [constants.libcrypto_heap_bytes]u8 align(16) = undefined;
 
-/// Everything a start takes from the box before the loop exists.
+/// What a start takes from the box beside the loop, which the gauntlet
+/// builds where its caller keeps it.
 const StartupResources = struct {
     /// The fd `ProductionIo` writes access-log bytes to (§8).
     log_sink_fd: @TypeOf(ProductionIo.log_sink_stdout),
@@ -479,8 +506,9 @@ pub const CheckExit = enum(u8) {
     invalid_config = 1,
     /// The config is right and this machine is what refused it: the fd
     /// budget is above `RLIMIT_NOFILE`'s hard limit, the startup arena
-    /// could not be had, libcrypto would not take the fixed heap (§5), or
-    /// an endpoint's name did not resolve here (#480). The same config
+    /// could not be had, libcrypto would not take the fixed heap (§5), the
+    /// kernel or a seccomp profile refused the ring (#536), or an
+    /// endpoint's name did not resolve here (#480). The same config
     /// would start elsewhere.
     does_not_fit = 2,
 };
@@ -495,6 +523,7 @@ pub fn checkExitFor(err: anyerror) CheckExit {
         error.OutOfMemory,
         error.FdBudgetUnsatisfiable,
         error.LibcryptoHeapUnavailable,
+        error.EventLoopUnavailable,
         error.EndpointNameUnresolved,
         => .does_not_fit,
         else => .invalid_config,
@@ -672,6 +701,10 @@ test "checkExitFor: the box's refusals are told from the config's" {
     // The one value `ensureFdBudget` collapses every kernel answer into,
     // and the reason it has a distinct value at all.
     try std.testing.expectEqual(CheckExit.does_not_fit, checkExitFor(error.FdBudgetUnsatisfiable));
+    // The ring, by the one value `refuseLoop` gives it (#536). What the
+    // kernel answers is `PermissionDenied`, which a file earns too.
+    try std.testing.expectEqual(CheckExit.does_not_fit, checkExitFor(error.EventLoopUnavailable));
+    try std.testing.expectEqual(CheckExit.invalid_config, checkExitFor(error.PermissionDenied));
     // A name this box's resolver does not know may be known on the next
     // one (#480); a misspelled name says so on stderr beside the verdict.
     try std.testing.expectEqual(CheckExit.does_not_fit, checkExitFor(error.EndpointNameUnresolved));

@@ -2240,9 +2240,10 @@ the process.
 
 ### Checking a config without running it
 
-`--check` does everything a start does up to the banner: it loads the
-config, opens every file it names, prices the pools and measures the fd
-demand against `RLIMIT_NOFILE`. Then it exits without binding a port:
+`--check` does everything a start does short of taking a port: it loads
+the config, opens every file it names, prices the pools, measures the fd
+demand against `RLIMIT_NOFILE` and asks the kernel for the `io_uring`
+ring. Then it gives everything back and exits:
 
 ```console
 $ zoxy --check config.json
@@ -2282,10 +2283,23 @@ as at startup.
 |---|---|
 | `0` | the config loads and this machine can start it |
 | `1` | the config is wrong: unreadable, unparseable, semantically refused, or names a file that will not load |
-| `2` | the config is valid but *this machine* cannot fit it: the fd budget exceeds the `RLIMIT_NOFILE` hard limit, or an endpoint's name does not resolve here |
+| `2` | the config is valid but *this machine* cannot run it: the fd budget exceeds the `RLIMIT_NOFILE` hard limit, the kernel or a seccomp profile refuses the `io_uring` ring, or an endpoint's name does not resolve here |
 
 CI can branch on the split: a build agent with a stock `RLIMIT_NOFILE` may
 accept `2` for a config sized for production, but must never accept `1`.
+
+In a container, `2` most often means `io_uring` is denied. Docker's default
+seccomp profile blocks it, and so does containerd's from 2.0, which is what
+Kubernetes' `RuntimeDefault` selects. stderr says so, and a start fails with
+the same line:
+
+```console
+zoxy: cannot build the event loop: PermissionDenied (io_uring is denied by a seccomp profile, as container runtimes do by default, or by kernel.io_uring_disabled)
+```
+
+zoxy has no other event loop on Linux, so run it under a profile that allows
+`io_uring_setup`, `io_uring_enter` and `io_uring_register`. A CI job that
+checks configs in an ordinary container should accept `2`, as above.
 
 `--check` does the full load, so it needs the same file permissions the
 proxy would: a config naming production certificates cannot be checked on
