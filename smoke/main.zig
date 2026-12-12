@@ -144,6 +144,17 @@ const unresolved_config_text =
 const unresolved_config_reason_prefix = "zoxy: cannot resolve 'zoxy-smoke.invalid': ";
 const unresolved_config_verdict = "zoxy: invalid config '" ++ unresolved_config_path ++ "': EndpointNameUnresolved\n";
 
+/// What refusing the ring must say (#536): the last line of a check run's
+/// stderr, and a line of a start's. The runtime that denies io_uring is
+/// the usual reason a container's first start fails, so the line has to
+/// name it rather than a bare `PermissionDenied`.
+const ring_refused_log = "zoxy: cannot build the event loop: PermissionDenied " ++
+    "(io_uring is denied by a seccomp profile, as container runtimes do by default, " ++
+    "or by kernel.io_uring_disabled)\n";
+
+/// What a start the box refused exits with: an error out of `main`.
+const start_exit_refused: u8 = 1;
+
 /// What `--check` must exit with. Spelled here rather than imported from
 /// `main.zig`'s `CheckExit`, on the rule the rest of this file follows:
 /// the gate reads what the binary *did*, so a drift has to fail loudly
@@ -692,6 +703,10 @@ const Flags = struct {
     /// The HTTP/3 leg's client (#449), `smoke/h3_probe.zig`. The build
     /// always hands it over; a hand run without it fails the leg, saying so.
     h3_probe_path: ?[]const u8 = null,
+    /// What runs a command with io_uring denied (#536),
+    /// `smoke/deny_io_uring.zig`. Linux alone has a ring to deny; there, a
+    /// hand run without it fails the pre-flight, saying so.
+    deny_io_uring_path: ?[]const u8 = null,
 };
 
 /// The ports zoxy is told to bind. Kernel-assigned rather than fixed: a
@@ -747,7 +762,7 @@ fn run(arena: std.mem.Allocator, io: Io, flags: *const Flags) !u8 {
     // Before the spawn, because that ordering is the claim: the config
     // `--check` just passed is the one this run then serves.
     enterStage(.pre_flight);
-    const check_ok = try checkPassed(arena, io, flags.zoxy_path);
+    const check_ok = try preFlightPassed(arena, io, flags);
     var child = try spawnZoxy(io, flags.zoxy_path);
     var running = true;
     defer if (running) child.kill(io);
@@ -3013,6 +3028,15 @@ const CheckRun = struct {
     log: []const u8,
 };
 
+/// Everything asked of `--check` before the proxy starts. Both halves run
+/// and print, so a run that fails two ways says both.
+fn preFlightPassed(arena: std.mem.Allocator, io: Io, flags: *const Flags) !bool {
+    assert(flags.zoxy_path.len >= 1);
+    const check_ok = try checkPassed(arena, io, flags.zoxy_path);
+    const ring_refusal_ok = try ringRefusalPassed(arena, io, flags);
+    return check_ok and ring_refusal_ok;
+}
+
 /// The #301 pre-flight, over the very config this run is about to serve
 /// and over one no loader will take.
 ///
@@ -3089,6 +3113,44 @@ fn unresolvedAsPinned(unresolved: *const CheckRun) bool {
     return passed;
 }
 
+/// A box that refuses the ring (#536), over the config this run is about
+/// to serve: `--check` says the config is right and the box is not, and a
+/// start fails for the reason the check gave. The two are asserted
+/// together because agreeing is the claim. `--check` once passed here,
+/// since it stopped before the ring was asked for.
+fn ringRefusalPassed(arena: std.mem.Allocator, io: Io, flags: *const Flags) !bool {
+    assert(flags.zoxy_path.len >= 1);
+    if (builtin.os.tag != .linux) return true;
+    const launcher = flags.deny_io_uring_path orelse {
+        std.debug.print("smoke: no --deny-io-uring, so no refused ring to check\n", .{});
+        return false;
+    };
+    const checked = try runZoxyCaptured(arena, io, &.{ launcher, flags.zoxy_path, "--check", config_path });
+    const started = try runZoxyCaptured(arena, io, &.{ launcher, flags.zoxy_path, config_path });
+    var passed = true;
+    if (checked.exit_code != check_exit_does_not_fit) {
+        std.debug.print("FAIL: --check did not exit 2 where the ring is refused (exit {d})\n", .{checked.exit_code});
+        passed = false;
+    }
+    if (!checked.budget_on_stdout) {
+        std.debug.print("FAIL: --check printed no budget where the ring is refused\n", .{});
+        passed = false;
+    }
+    if (!std.mem.endsWith(u8, checked.log, ring_refused_log)) {
+        std.debug.print("FAIL: --check's stderr where the ring is refused was\n{s}", .{checked.log});
+        passed = false;
+    }
+    if (started.exit_code != start_exit_refused) {
+        std.debug.print("FAIL: a start without a ring did not exit 1 (exit {d})\n", .{started.exit_code});
+        passed = false;
+    }
+    if (std.mem.indexOf(u8, started.log, ring_refused_log) == null) {
+        std.debug.print("FAIL: a start without a ring said\n{s}", .{started.log});
+        passed = false;
+    }
+    return passed;
+}
+
 /// What one pinned refusal must look like.
 const Refusal = struct {
     /// The whole of what the run writes to stderr.
@@ -3129,7 +3191,7 @@ fn refusedAsPinned(refused: *const CheckRun, expected: *const Refusal) bool {
     return passed;
 }
 
-/// One `zoxy --check <config>`, with the two streams captured apart.
+/// One `zoxy --check <config>`.
 fn runZoxyCheck(
     arena: std.mem.Allocator,
     io: Io,
@@ -3138,15 +3200,29 @@ fn runZoxyCheck(
 ) !CheckRun {
     assert(zoxy_path.len >= 1);
     assert(config.len >= 1);
+    return runZoxyCaptured(arena, io, &.{ zoxy_path, "--check", config });
+}
+
+/// One run of a command that ends by itself, with the two streams
+/// captured apart.
+fn runZoxyCaptured(arena: std.mem.Allocator, io: Io, argv: []const []const u8) !CheckRun {
+    assert(argv.len >= 2);
+    assert(argv[0].len >= 1);
     const out_file = try Io.Dir.cwd().createFile(io, check_stdout_path, .{});
     defer out_file.close(io);
     const log_file = try Io.Dir.cwd().createFile(io, check_log_path, .{});
     defer log_file.close(io);
     var child = try std.process.spawn(io, .{
-        .argv = &.{ zoxy_path, "--check", config },
+        .argv = argv,
         .stdout = .{ .file = out_file },
         .stderr = .{ .file = log_file },
     });
+    // A start that should have been refused and was not serves until it is
+    // told to stop: the watchdog's to end, or it outlives a failed run
+    // with the ports still held.
+    assert(watchdog_child_pid.load(.acquire) == 0);
+    watchdog_child_pid.store(child.id.?, .release);
+    defer watchdog_child_pid.store(0, .release);
     const term = try child.wait(io);
     const text = try Io.Dir.cwd().readFileAlloc(
         io,
@@ -3264,8 +3340,12 @@ fn parseFlags(args: []const [:0]const u8) !Flags {
             index += 1;
             if (index == args.len) return error.InvalidArguments;
             flags.h3_probe_path = args[index];
+        } else if (std.mem.eql(u8, args[index], "--deny-io-uring")) {
+            index += 1;
+            if (index == args.len) return error.InvalidArguments;
+            flags.deny_io_uring_path = args[index];
         } else {
-            std.debug.print("usage: smoke [--zoxy path] [--h3-probe path]\n", .{});
+            std.debug.print("usage: smoke [--zoxy path] [--h3-probe path] [--deny-io-uring path]\n", .{});
             return error.InvalidArguments;
         }
     }

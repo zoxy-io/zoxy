@@ -378,8 +378,9 @@ const help_text =
     \\the config names is opened, so it needs the same file permissions the
     \\proxy would — and prints the budget banner to stdout. It exits 0 when
     \\the config would start on this machine, 1 when the config is wrong, and
-    \\2 when the config is right and this machine cannot fit it (an fd budget
-    \\above the RLIMIT_NOFILE hard limit, or an endpoint name that does not
+    \\2 when the config is right and this machine cannot run it (an fd budget
+    \\above the RLIMIT_NOFILE hard limit, an io_uring ring the kernel or a
+    \\container's seccomp profile refuses, or an endpoint name that does not
     \\resolve here).
     \\
     \\Signals:

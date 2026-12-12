@@ -392,11 +392,25 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    // What runs the proxy with io_uring denied (#536), as a container's
+    // default seccomp profile denies it. Only Linux has either.
+    const deny_io_uring_exe: ?*std.Build.Step.Compile = if (target.result.os.tag == .linux) b.addExecutable(.{
+        .name = "zoxy-smoke-deny-io-uring",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("smoke/deny_io_uring.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    }) else null;
     const smoke_run = b.addRunArtifact(smoke_exe);
     smoke_run.addArg("--zoxy");
     smoke_run.addArtifactArg(exe);
     smoke_run.addArg("--h3-probe");
     smoke_run.addArtifactArg(h3_probe_exe);
+    if (deny_io_uring_exe) |launcher| {
+        smoke_run.addArg("--deny-io-uring");
+        smoke_run.addArtifactArg(launcher);
+    }
     smoke_run.addPassthruArgs();
     const smoke_step = b.step("smoke", "Tier-0.5 live gate: the real binary against a live origin");
     smoke_step.dependOn(&smoke_run.step);
@@ -475,6 +489,10 @@ pub fn build(b: *std.Build) void {
     smoke_release_run.addArtifactArg(release_zoxy);
     smoke_release_run.addArg("--h3-probe");
     smoke_release_run.addArtifactArg(h3_probe_exe);
+    if (deny_io_uring_exe) |launcher| {
+        smoke_release_run.addArg("--deny-io-uring");
+        smoke_release_run.addArtifactArg(launcher);
+    }
     smoke_release_run.addPassthruArgs();
     smoke_release_run.step.dependOn(&smoke_run.step);
     const smoke_release_step = b.step(

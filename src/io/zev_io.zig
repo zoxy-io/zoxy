@@ -72,6 +72,7 @@ pub fn ZevIoOver(comptime Backend: type) type {
         pub const FdLimit = process.FdLimit;
         pub const fdLimit = process.fdLimit;
         pub const ensureFdBudget = process.ensureFdBudget;
+        pub const refuseLoop = process.refuseLoop;
         pub const openLogSink = process.openLogSink;
         pub const closeLogSink = process.closeLogSink;
         pub const fileTypeAt = process.fileTypeAt;
