@@ -61,7 +61,7 @@ const census = "a shed or refusal rung whose counter the census exempts (sim/mai
     "size, head or route table the sweep draws reaches it, and the exemption names the directed " ++
     "test that does";
 const config_shape = "configuration no seed states, resolved or acted on here: listener ALPN " ++
-    "lists, two QUIC binds, response header edits by add or remove, a literal redirect target, " ++
+    "lists, key-exchange group lists and their names, two QUIC binds, response header edits by add or remove, a literal redirect target, " ++
     "a health check's host, error pages and log headers past one, a route table whose order " ++
     "only a tie or a header predicate decides, weights that leave an endpoint unreachable, " ++
     "ramped caps, a deep `rewrite_prefix`, response status lists that match; config.zig's " ++
@@ -73,6 +73,17 @@ const startup = "startup's price (§5) and its parsing: budget.zig and the loade
     "config with it before Server.init, and the sim builds its pools and names in code";
 const comptime_only = "compile-time arithmetic: run by `comptime` asserts and startup's price, never " ++
     "by a running server";
+const rare_quic = "a schedule the gate's 4096 seeds stopped drawing once the sweep's QUIC " ++
+    "clients began offering X25519MLKEM768, whose two-datagram hello moves every later packet: " ++
+    "seeds 4097..65536 reach every line here (kcov, measured for 2.2.0), and the nightly's " ++
+    "blocks draw it";
+const goaway_arms = "a stream below the GOAWAY read in full or reset, beside one still " ++
+    "arriving: the sweep reaches the walk's `return true` past both switches (kcov, seeds " ++
+    "1..65536), and x86_64's kcov credits their dispatch to these lines only on an arm that " ++
+    "continues, which server_test.zig's #472 tests take";
+const asserted = "the negative answer of a lookup every serving caller asserts succeeds — a " ++
+    "key-exchange code point outside the vocabulary, which the loader refuses by name and the " ++
+    "engine and the client offer assert against; the module's tests ask it";
 const test_support = "test support beside the code it serves — a fixture, a builder, a fuzz source, " ++
     "a test address or peer — that the caller count takes for serving code by a name it shares";
 
@@ -212,6 +223,7 @@ pub const exemptions = [_]Exemption{
     .{ .path = "config.zig", .owner = "resolveBindMode", .lines = 5, .reason = unix },
     .{ .path = "config.zig", .owner = "resolveEndpointAddress", .lines = 4, .reason = unix },
     .{ .path = "config.zig", .owner = "resolveErrorPages", .lines = 1, .reason = config_shape },
+    .{ .path = "config.zig", .owner = "resolveGroups", .lines = 9, .reason = config_shape },
     .{ .path = "config.zig", .owner = "resolveHeaderMatches", .lines = 1, .reason = config_shape },
     .{ .path = "config.zig", .owner = "resolveHttpCheck", .lines = 4, .reason = config_shape },
     .{ .path = "config.zig", .owner = "resolveListener", .lines = 1, .reason = unix },
@@ -310,7 +322,9 @@ pub const exemptions = [_]Exemption{
     .{ .path = "http/h2/origin.zig", .owner = "request", .lines = 2, .reason = test_support },
     .{ .path = "http/h2/origin_pool.zig", .owner = "compose", .lines = 2, .reason = grpc_service },
     .{ .path = "http/h2/origin_pool.zig", .owner = "stepEvents", .lines = 3, .reason = rare },
+    .{ .path = "http/h3/Connection.zig", .owner = "allHeard", .lines = 2, .reason = rare_quic },
     .{ .path = "http/h3/Connection.zig", .owner = "begin", .lines = 1, .reason = test_support },
+    .{ .path = "http/h3/Connection.zig", .owner = "requestArriving", .lines = 2, .reason = goaway_arms },
     .{ .path = "http/h3/driver.zig", .owner = "onOverflowed", .lines = 7, .reason = census },
     .{ .path = "http/h3/driver.zig", .owner = "pollEvents", .lines = 1, .reason = census },
     .{ .path = "http/h3/driver.zig", .owner = "readLateRequests", .lines = 21, .reason = census },
@@ -421,12 +435,17 @@ pub const exemptions = [_]Exemption{
     .{ .path = "tls/OriginClient.zig", .owner = "deinit", .lines = 3, .reason = test_support },
     .{ .path = "tls/OriginClient.zig", .owner = "deliver", .lines = 9, .reason = test_support },
     .{ .path = "tls/OriginClient.zig", .owner = "feed", .lines = 11, .reason = test_support },
-    .{ .path = "tls/OriginClient.zig", .owner = "init", .lines = 2, .reason = test_support },
+    .{ .path = "tls/OriginClient.zig", .owner = "flushTo", .lines = 12, .reason = test_support },
+    .{ .path = "tls/OriginClient.zig", .owner = "init", .lines = 3, .reason = test_support },
     .{ .path = "tls/OriginClient.zig", .owner = "initServing", .lines = 10, .reason = test_support },
+    .{ .path = "tls/OriginClient.zig", .owner = "settle", .lines = 13, .reason = test_support },
     .{ .path = "tls/QuicCrypto.zig", .owner = "deinit", .lines = 4, .reason = test_teardown },
     .{ .path = "tls/Tickets.zig", .owner = "open", .lines = 2, .reason = tls_shape_part },
     .{ .path = "tls/Tickets.zig", .owner = "slotFor", .lines = 1, .reason = tls_shape },
     .{ .path = "tls/alpn.zig", .owner = "fromToken", .lines = 2, .reason = config_shape },
+    .{ .path = "tls/group.zig", .owner = "fromToken", .lines = 4, .reason = config_shape },
+    .{ .path = "tls/group.zig", .owner = "fromWire", .lines = 1, .reason = asserted },
+    .{ .path = "tls/group.zig", .owner = "token", .lines = 5, .reason = config_shape },
     .{ .path = "tls/trust.zig", .owner = "anchored", .lines = 1, .reason = kcov_line_x86 },
     .{ .path = "tls/trust.zig", .owner = "clientNames", .lines = 19, .reason = tls_shape },
     .{ .path = "tls/trust.zig", .owner = "keep", .lines = 13, .reason = tls_shape },
