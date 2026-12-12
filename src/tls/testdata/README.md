@@ -90,6 +90,20 @@ openssl req -new -x509 -key rsa2048-other-key.pem -subj "/CN=*.wild.zoxy.test" \
   -not_before 20190101000000Z -not_after 20490101000000Z -sha256 -out rsa2048-wild-cert.pem
 ```
 
+## The renewed fixture (#538)
+
+`renewed-key.pem` and `renewed-cert.pem`: what `cert.pem`'s files hold once
+it is renewed, for the same `DNS:spike.zoxy.test` under a fresh key, so a
+client can tell which of the two it was shown. Valid 2019 to 2049. Same
+warning as above: committed on purpose, trusted by nothing.
+
+```sh
+openssl ecparam -name prime256v1 -genkey -noout -out renewed-key.pem
+openssl req -new -x509 -key renewed-key.pem -subj "/CN=spike.zoxy.test" \
+  -addext "subjectAltName=DNS:spike.zoxy.test" \
+  -not_before 20190101000000Z -not_after 20490101000000Z -sha256 -out renewed-cert.pem
+```
+
 ## Origin trust fixtures (§7, TLS to an HTTP/2 origin)
 
 A small PKI for the verifier that checks an origin's chain, valid 2019 to

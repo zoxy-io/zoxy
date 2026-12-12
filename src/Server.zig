@@ -38,8 +38,10 @@ const sni_router = @import("net/sni_router.zig");
 const endpoint_sets = @import("endpoint_sets.zig");
 const relay = @import("net/relay.zig");
 const shed = @import("shed.zig");
+const CertificateStore = @import("tls/CertificateStore.zig");
 const Credentials = @import("tls/Credentials.zig");
 const CertificateChoice = @import("tls/certificate_set.zig").Choice;
+const certificate_refresh = @import("tls/certificate_refresh.zig");
 const Tickets = @import("tls/Tickets.zig");
 const TlsEngine = @import("tls/Engine.zig");
 const H2Session = @import("http/h2/Session.zig");
@@ -194,18 +196,13 @@ pub fn Server(comptime runtime: Runtime) type {
         retry_dials: []u16,
         listeners: []ListenerState,
         listeners_count: u16,
-        /// One slot per listener, null where that listener is plaintext
-        /// (§4). Parsed before `start` by whoever holds the process —
-        /// `zoxy.App` in a binary, the harness in a test — because doing
-        /// it takes the libcrypto heap, and that is the process's to
-        /// install. Empty until then, and
-        /// empty for the whole process on a deployment with no `tls`
-        /// block anywhere.
-        tls_credentials: []const ?Credentials,
-        /// #297: per listener, the certificates its ClientHello's server
-        /// name chooses among (the default first), or empty where it holds
-        /// one. Empty for the whole process until `setTlsCertificateSets`.
-        tls_certificate_sets: []const []const CertificateChoice,
+        /// Every certificate the listeners hold (§4). Loaded before
+        /// `start` by whoever holds the process — `zoxy.App` in a binary,
+        /// the harness in a test — because doing it takes the libcrypto
+        /// heap, and that is the process's to install. Null until then,
+        /// and for the whole process on a deployment with no `tls` block
+        /// anywhere.
+        certificates: ?*CertificateStore,
         /// The §4 TLS engine pool: one engine per session being
         /// handshaked or terminated, drawn at admission on a listener
         /// that terminates and returned at teardown. Empty — reserving
@@ -489,6 +486,9 @@ pub fn Server(comptime runtime: Runtime) type {
         /// #481: the clusters that follow names, asked again as their
         /// TTLs run out.
         resolver: dns_resolver.Resolver(runtime),
+        /// #538: the certificates that name their files, looked at again
+        /// for a renewal.
+        certificate_refresh: certificate_refresh.CertificateRefresh(runtime),
 
         const Self = @This();
 
@@ -599,15 +599,6 @@ pub fn Server(comptime runtime: Runtime) type {
             /// Copied from config so admission forks without reaching back
             /// through the listener index (§6, §7).
             protocol: config_module.Config.Listener.Protocol,
-            /// This listener's certificate chain and signing key (§4), or
-            /// null on a plaintext socket. Borrowed from the startup-lived
-            /// table `setTlsCredentials` handed over, and shared by every
-            /// engine this listener drives — a chain and a libcrypto key
-            /// are parsed once per listener, never per connection.
-            credentials: ?*const Credentials,
-            /// #297: what a ClientHello's server name chooses among, the
-            /// default (`credentials`) first; empty where there is one.
-            certificates: []const CertificateChoice,
             /// What this listener offers in ALPN (#271), most preferred
             /// first — canonical `tls/alpn.zig` tokens borrowed from the
             /// config, which lives for the process. Empty on a plaintext
@@ -809,10 +800,9 @@ pub fn Server(comptime runtime: Runtime) type {
             @memset(server.retry_dials, 0);
             server.listeners = try arena.alloc(ListenerState, config.listeners.len);
             server.listeners_count = @intCast(config.listeners.len);
-            // Empty until `setTlsCredentials`, which is before `start` when
+            // Null until `setCertificates`, which is before `start` when
             // there is anything to hand over and never otherwise.
-            server.tls_credentials = &.{};
-            server.tls_certificate_sets = &.{};
+            server.certificates = null;
             // Dead until `start` draws a key: `init` runs in tests that
             // never start a loop, and a sealing key drawn here would be
             // one the Io seam had not been asked for.
@@ -828,6 +818,7 @@ pub fn Server(comptime runtime: Runtime) type {
             try server.access_log.reserve(arena);
             try server.health.init(arena, server, keys, probeBufferBytes(options));
             try server.resolver.init(arena, server);
+            try server.certificate_refresh.init(arena, server);
         }
 
         /// One HTTP/2 session's shape at this config (#275): fields of up
@@ -1372,6 +1363,13 @@ pub fn Server(comptime runtime: Runtime) type {
             return dns_resolver.Resolver(runtime).bytesFor(config);
         }
 
+        /// The certificates' generations under `config`, and the refresh
+        /// that reads their files (#538): §5's `certificate_bytes` term.
+        pub fn certificateBytes(config: *const config_module.Config) u64 {
+            return CertificateStore.bytesFor(config) +
+                certificate_refresh.CertificateRefresh(runtime).bytesFor(config);
+        }
+
         /// Lend the serving path's header scratch for one parse and the
         /// window that reads it (§7: nothing parsed survives its callback,
         /// so that window ends where the callback does — hence the `defer
@@ -1632,43 +1630,29 @@ pub fn Server(comptime runtime: Runtime) type {
             server.admin.setBind(bind_address);
         }
 
-        /// Hand over the per-listener TLS credentials before `start` (§4).
-        /// A setter rather than an `init` argument because parsing them
-        /// takes the libcrypto heap, which is the process's to install
-        /// before the first credential: `zoxy.App` parses, this holds.
-        ///
-        /// The table must outlive the server: every engine on a listener
-        /// borrows that listener's entry for the session's life.
-        pub fn setTlsCredentials(server: *Self, credentials: []const ?Credentials) void {
-            assert(credentials.len == server.config.listeners.len);
-            server.tls_credentials = credentials;
+        /// Hand over the listeners' certificates before `start` (§4). A
+        /// setter rather than an `init` argument because loading them takes
+        /// the libcrypto heap, which is the process's to install before the
+        /// first key: `zoxy.App` loads, this holds. The store must outlive
+        /// the server, whose engines read its credentials.
+        pub fn setCertificates(server: *Self, store: *CertificateStore) void {
+            assert(store.listeners.len == server.config.listeners.len);
+            server.certificates = store;
         }
 
-        /// This listener's credentials, or null where it is plaintext or
-        /// none were handed over. Borrowed from the caller's table, so the
-        /// pointer is to the entry rather than to a copy: a `Credentials`
-        /// holds a libcrypto key object, and two copies pointing at one
-        /// key would be two owners of something with a single `deinit`.
-        fn credentialsFor(server: *Self, index: usize) ?*const Credentials {
-            if (index >= server.tls_credentials.len) return null;
-            if (server.tls_credentials[index]) |*entry| return entry;
-            return null;
+        /// The certificate this listener presents by default, or null
+        /// where it is plaintext. Asked of the store at every admission,
+        /// since a renewal changes the answer (#538).
+        fn credentialsFor(server: *const Self, state: *const ListenerState) ?*const Credentials {
+            const store = server.certificates orelse return null;
+            return store.credentialsFor(state.listener_index);
         }
 
-        /// Hand over the #297 certificate sets before `start`, from the
-        /// same caller and for the same reason as `setTlsCredentials`.
-        /// One entry per listener, empty where it holds one certificate;
-        /// a set's first choice is that listener's default credentials.
-        pub fn setTlsCertificateSets(server: *Self, sets: []const []const CertificateChoice) void {
-            assert(sets.len == server.config.listeners.len);
-            for (sets) |set| assert(set.len != 1);
-            server.tls_certificate_sets = sets;
-        }
-
-        /// This listener's certificate set, or empty where it holds one.
-        fn certificatesFor(server: *Self, index: usize) []const CertificateChoice {
-            if (index >= server.tls_certificate_sets.len) return &.{};
-            return server.tls_certificate_sets[index];
+        /// What a ClientHello to this listener chooses among (#297), the
+        /// default first; empty where it holds one.
+        fn certificatesFor(server: *const Self, state: *const ListenerState) []const CertificateChoice {
+            const store = server.certificates orelse return &.{};
+            return store.choicesFor(state.listener_index);
         }
 
         /// Draw a sealing key, which is what turns resumption on (§4).
@@ -1892,8 +1876,6 @@ pub fn Server(comptime runtime: Runtime) type {
                     .proxy_protocol = listener_config.proxy_protocol,
                     .unix_bind = listener_config.bind_address == .unix,
                     .protocol = listener_config.protocol,
-                    .credentials = server.credentialsFor(index),
-                    .certificates = server.certificatesFor(index),
                     .alpn_protocols = offer,
                     .alpn_fallback = config_module.alpn.withoutH2(offer),
                     .alpn_h2 = config_module.alpn.namesH2(offer),
@@ -1905,16 +1887,16 @@ pub fn Server(comptime runtime: Runtime) type {
                     .accepting = false,
                 };
                 // A listener the config says terminates TLS must have
-                // credentials by now: `zoxy.App` parses them before `start`, and
+                // a certificate by now: `zoxy.App` loads them before `start`, and
                 // starting without them would bind a socket that answers
                 // every handshake with a teardown.
-                assert((listener_config.tls != null) == (state.credentials != null));
-                if (state.certificates.len > 0) assert(state.certificates[0].credentials == state.credentials.?);
+                assert((listener_config.tls != null) == (server.credentialsFor(state) != null));
                 server.armAccept(state);
             }
             try server.admin.start();
             server.health.start();
             try server.resolver.start();
+            server.certificate_refresh.start();
             server.io.signalWait(Self, server, onSignal);
             // Last, and after every op above is armed: the watchdog bounds
             // a loop that has work to deliver, so arming it before there
@@ -2390,7 +2372,10 @@ pub fn Server(comptime runtime: Runtime) type {
         fn onSignal(server: *Self, signal: Io.Signal) void {
             switch (signal) {
                 .terminate => server.beginDrain(),
-                .reopen_log => server.access_log.requestReopen(),
+                .hangup => {
+                    server.access_log.requestReopen();
+                    server.certificate_refresh.ask();
+                },
             }
         }
 
@@ -2634,7 +2619,10 @@ pub fn Server(comptime runtime: Runtime) type {
                 server.admin.isQuiescent() and
                 server.access_log.isQuiescent() and
                 server.health.isQuiescent() and
-                server.resolver.isQuiescent();
+                server.resolver.isQuiescent() and
+                // #538: a certificate held past its handshake could never
+                // be renewed twice.
+                (server.certificates == null or server.certificates.?.pinned() == 0);
         }
 
         pub fn activeCount(server: *const Self) u32 {
@@ -2748,7 +2736,7 @@ pub fn Server(comptime runtime: Runtime) type {
             // the handshake's first byte because that is where a shed can
             // still be one — past `finishAdmission` the connection is in
             // the gate identity and the answer would have to be a teardown.
-            const tls: ?TlsAdmission = if (state.credentials != null)
+            const tls: ?TlsAdmission = if (server.credentialsFor(state) != null)
                 server.acquireTlsAdmission(state, conn, client_socket, buffer) orelse return
             else
                 null;
@@ -2798,7 +2786,7 @@ pub fn Server(comptime runtime: Runtime) type {
             client_socket: IoType.Socket,
             buffer: ?*relay.RelayBuffer,
         ) ?TlsAdmission {
-            const credentials = state.credentials.?;
+            const credentials = server.credentialsFor(state).?;
             const h2: ?*H2Slot = if (state.alpn_h2) server.acquireH2Session() else null;
             assert(h2 == null or state.alpn_h2);
             // A listener offering HTTP/2 alone has no HTTP/1.1 to fall back
@@ -2812,7 +2800,7 @@ pub fn Server(comptime runtime: Runtime) type {
             }
             const offer = if (h2 != null) state.alpn_protocols else state.alpn_fallback;
             assert(offer.len <= config_module.alpn.protocols_max);
-            const engine = server.acquireTlsEngine(credentials, state.certificates, offer, state.key_exchange_groups, state.client_ca) catch |err| {
+            const engine = server.acquireTlsEngine(credentials, server.certificatesFor(state), offer, state.key_exchange_groups, state.client_ca) catch |err| {
                 // The two causes want opposite answers from an operator —
                 // provision more engines, or size the libcrypto heap — so
                 // they keep separate rungs (§8). These are the first rungs
@@ -3049,7 +3037,7 @@ pub fn Server(comptime runtime: Runtime) type {
                 return error.Declined;
             };
             const state = &server.listeners[endpoint.listener_index];
-            assert(state.credentials != null); // A QUIC binding requires `tls`.
+            assert(server.credentialsFor(state) != null); // A QUIC binding requires `tls`.
             const engine = server.acquireQuicEngine(state, slot.transportParameters()) catch |err| {
                 switch (err) {
                     error.EnginesExhausted => server.counters.increment("h3_shed_tls_engines"),
@@ -3224,7 +3212,7 @@ pub fn Server(comptime runtime: Runtime) type {
             // connection: an engine without a credentialed listener would
             // be one this slot leaks, and a credentialed listener without
             // one would serve ciphertext as if it were a request.
-            assert((engine != null) == (listener.credentials != null));
+            assert((engine != null) == (server.credentialsFor(listener) != null));
             server.counters.increment("admitted");
             conn.prepare(
                 server,
@@ -3354,8 +3342,8 @@ pub fn Server(comptime runtime: Runtime) type {
         ) AcquireEngineError!*TlsEngine {
             assert(transport_parameters.len >= 1);
             return server.acquireEngine(
-                listener.credentials.?,
-                listener.certificates,
+                server.credentialsFor(listener).?,
+                server.certificatesFor(listener),
                 &.{},
                 listener.key_exchange_groups,
                 listener.client_ca,

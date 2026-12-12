@@ -332,10 +332,10 @@ test "zevio: the signal wait re-arms after every wake" {
         try zev_io.loop.tick(.wait);
         first = probe.signals_len == 1;
     }
-    zev_io.notifySignalFromHandler(.reopen_log);
+    zev_io.notifySignalFromHandler(.hangup);
     try tickUntil(&zev_io, &probe.done);
     try testing.expectEqual(Io.Signal.terminate, probe.signals[0]);
-    try testing.expectEqual(Io.Signal.reopen_log, probe.signals[1]);
+    try testing.expectEqual(Io.Signal.hangup, probe.signals[1]);
 }
 
 // --- Seam translation on a real kernel ---------------------------------------
@@ -1103,14 +1103,14 @@ test "zevio sim: a scheduled signal reaches the signal wait at its virtual time"
     sim_io.signalWait(SimProbe, &probe, SimProbe.onSignal);
     const at = sim_io.nowNs() + 3 * std.time.ns_per_s;
     sim_io.simProcess().scheduleSignal(.terminate, at);
-    sim_io.simProcess().scheduleSignal(.reopen_log, at + std.time.ns_per_s);
+    sim_io.simProcess().scheduleSignal(.hangup, at + std.time.ns_per_s);
     var ticks: u32 = 0;
     while (probe.signals_len < 2) : (ticks += 1) {
         try testing.expect(ticks < ticks_max);
         try sim_io.loop.tick(.wait);
     }
     try testing.expectEqual(Io.Signal.terminate, probe.signals[0]);
-    try testing.expectEqual(Io.Signal.reopen_log, probe.signals[1]);
+    try testing.expectEqual(Io.Signal.hangup, probe.signals[1]);
     try testing.expect(sim_io.nowNs() >= at + std.time.ns_per_s);
 }
 
@@ -1378,13 +1378,13 @@ test "zevio sim: a strand of the seam's timers spares a scheduled signal" {
     var strand: StrandProbe = .{};
     sim_io.signalWait(SimProbe, &probe, SimProbe.onSignal);
     sim_io.timerStart(&strand.timer, std.time.ns_per_s, StrandProbe, &strand, StrandProbe.onTimer);
-    sim_io.simProcess().scheduleSignal(.reopen_log, sim_io.nowNs() + 2 * std.time.ns_per_s);
+    sim_io.simProcess().scheduleSignal(.hangup, sim_io.nowNs() + 2 * std.time.ns_per_s);
     try testing.expectEqual(@as(u32, 1), sim_io.strandPending(.timer));
     sim_io.simProcess().alarmStart(3 * std.time.ns_per_s, 7, .drain_stalled);
     try sim_io.run();
     // The signal came, the seam's timer never did, and the alarm ended it.
     try testing.expectEqual(@as(u8, 1), probe.signals_len);
-    try testing.expectEqual(Io.Signal.reopen_log, probe.signals[0]);
+    try testing.expectEqual(Io.Signal.hangup, probe.signals[0]);
     try testing.expect(strand.timer_result == null);
     try testing.expectEqual(@as(?u8, 7), sim_io.simProcess().aborted_with);
     sim_io.deinit();

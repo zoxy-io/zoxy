@@ -152,6 +152,10 @@ client_cert_refused: bool,
 /// `certificates` is a listener with one certificate: nothing to choose.
 certificates: []const certificate_set.Choice,
 certificate_chosen: bool,
+/// The credentials this handshake reads, pinned until it is over (#538):
+/// a renewal frees them once nothing does. Null once connected, since
+/// nothing after the handshake reads a certificate or its key.
+credentials: ?*const Credentials,
 chosen_certificate: usize,
 handshake_seed: [key_share_seed_bytes]u8,
 handshake_random: [32]u8,
@@ -464,6 +468,9 @@ pub fn init(engine: *Engine, config: *const Config) !void {
         engine.quic_transport_parameters_len = @intCast(quic.transport_parameters.len);
         engine.handshake_alpn = quic_alpn;
     }
+    engine.credentials = null;
+    // Pins them (#538). Nothing from here on may fail: an `init` that
+    // failed is given back without the `deinit` that lets them go.
     engine.startHandshake(config.credentials);
     engine.records = .init(&engine.record_storage);
     engine.outbox_len = 0;
@@ -480,6 +487,9 @@ pub fn init(engine: *Engine, config: *const Config) !void {
 /// byte, so the restart discards nothing.
 fn startHandshake(engine: *Engine, credentials: *const Credentials) void {
     assert(credentials.chain.len >= 1);
+    engine.letGoOfCredentials();
+    credentials.pin();
+    engine.credentials = credentials;
     // The seed *is* the secret: no keypair to generate ahead of the
     // hello, and no failure to shed — #222's livelock lived in a fallible
     // P-256 keygen this path does not have. zssl takes whichever prefix
@@ -546,18 +556,22 @@ fn chooseCertificate(engine: *Engine) void {
 }
 
 /// The choice itself, once a hello is parsed — over TCP or QUIC alike:
-/// select by `hello` and, unless the default won, restart the handshake
-/// under the chosen certificate.
+/// select by `hello` and, unless the handshake already runs under the
+/// certificate chosen, restart it under that one.
 fn chooseFor(engine: *Engine, hello: *const client_hello.Hello) void {
     assert(!engine.certificate_chosen);
     assert(engine.chosen_certificate == 0);
     engine.certificate_chosen = true;
     const chosen = certificate_set.select(engine.certificates, hello);
     assert(chosen < engine.certificates.len);
-    if (chosen == 0) return;
     engine.chosen_certificate = chosen;
+    // Compared by the pair and not its place: the default this handshake
+    // began with may have been renewed since (#538), and what was chosen,
+    // by its names and its key's schemes, is the one there now.
+    const credentials = engine.certificates[chosen].credentials;
+    if (engine.credentials.? == credentials) return;
     engine.hs.deinit();
-    engine.startHandshake(engine.certificates[chosen].credentials);
+    engine.startHandshake(credentials);
 }
 
 /// Which of the listener's certificates this handshake presents (#297):
@@ -578,6 +592,14 @@ pub fn signedWithRsa(engine: *const Engine) bool {
 
 pub fn deinit(engine: *Engine) void {
     engine.hs.deinit();
+    engine.letGoOfCredentials();
+}
+
+/// The handshake is over, or is starting again under another certificate.
+fn letGoOfCredentials(engine: *Engine) void {
+    const held = engine.credentials orelse return;
+    held.unpin();
+    engine.credentials = null;
 }
 
 pub fn isConnected(engine: *const Engine) bool {
@@ -620,6 +642,7 @@ pub fn quicCrypto(engine: *Engine, level: QuicLevel, bytes: []const u8, sink: *c
             .connected => sink.connected(sink.ctx),
         }
     }
+    if (engine.isConnected()) engine.letGoOfCredentials();
     return bytes.len;
 }
 
@@ -693,6 +716,7 @@ pub fn received(engine: *Engine, n: usize, sink: *const Sink) !void {
     engine.records.advance(n);
     if (!engine.certificate_chosen) engine.chooseCertificate();
     try engine.pump(sink);
+    if (engine.isConnected()) engine.letGoOfCredentials();
 }
 
 /// Feed ciphertext the caller already holds — bytes that arrived before

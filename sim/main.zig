@@ -728,6 +728,9 @@ const Census = struct {
     /// Handshakes shown each of a #297 listener's certificates — the
     /// default, the P-384 one, the second P-256 one — by the name asked.
     certificates_shown: [Harness.sni_choices_count]u64 = @splat(0),
+    /// Handshakes on a #538 seed shown the default certificate as it was,
+    /// and renewed.
+    renewal_sides_shown: [2]u64 = @splat(0),
     /// Requests an origin received carrying a verified client's
     /// fingerprint (#304): mutual TLS, end to end.
     client_certs_forwarded: u64 = 0,
@@ -848,6 +851,9 @@ const Census = struct {
         if (harness.tls_sni) {
             for (&census.certificates_shown, harness.tls_choices_shown) |*total, shown| total.* += shown;
         }
+        if (harness.tls_renewal) {
+            for (&census.renewal_sides_shown, harness.tls_default_shown) |*total, shown| total.* += shown;
+        }
         const forwarded_before = census.forwarded_ip6_verified;
         census.forwarded_ip6_verified += harness.origin_http.forwarded_ip6_verified;
         census.cookies_joined += harness.origin_http.cookies_joined;
@@ -882,6 +888,11 @@ const Census = struct {
             return false;
         }
         assert(std.mem.min(u64, &census.certificates_shown) >= 1);
+        for (census.renewal_sides_shown, [_][]const u8{ "before", "after" }) |shown, side| {
+            if (shown >= 1) continue;
+            std.debug.print("sim census: no handshake was shown a certificate {s} its renewal (#538)\n", .{side});
+            return false;
+        }
         if (census.client_certs_forwarded == 0) {
             std.debug.print("sim census: no origin received a verified client's fingerprint (#304)\n", .{});
             return false;

@@ -116,6 +116,9 @@ pub const Config = struct {
     /// would be a per-cluster prober — a different design and a
     /// different budget, not a tidier config.
     health_interval_ms: u32 = constants.health_interval_ms_default,
+    /// Pause between looks at the files of every certificate that names
+    /// them (#538); 0 looks only when a SIGHUP asks.
+    certificate_refresh_ms: u32 = constants.certificate_refresh_ms_default,
     /// Effective pool sizes (§5, §8). The comptime constants stay the
     /// hard, budget-asserted ceilings; config may only shrink below them
     /// — for capacity planning, and so the overload benchmark can hit
@@ -174,6 +177,26 @@ pub const Config = struct {
         const ops = resolverOpsOf(config.resolver, config.clusters);
         assert((ops == 0) == (config.resolver == null));
         return ops;
+    }
+
+    /// Every certificate the listeners hold, each default included.
+    pub fn certificateCount(config: *const Config) u32 {
+        const count = tlsCertificateCount(config.listeners);
+        assert(count <= constants.tls_certificates_max);
+        return @intCast(count);
+    }
+
+    /// The certificates whose files are known, and so may be renewed
+    /// while zoxy serves (#538).
+    pub fn renewableCertificates(config: *const Config) u32 {
+        var count: u32 = 0;
+        for (config.listeners) |*listener| {
+            const tls = if (listener.tls) |*tls| tls else continue;
+            count += @intFromBool(tls.source != null);
+            for (tls.certificates) |*certificate| count += @intFromBool(certificate.source != null);
+        }
+        assert(count <= config.certificateCount());
+        return count;
     }
 
     /// The resolver's UDP sockets (#481): one per address family its
@@ -623,6 +646,9 @@ pub const Config = struct {
             /// What a startup error calls this pair: the two paths a JSON
             /// config named, or whatever the code that built it says.
             label: []const u8,
+            /// Where to read the pair again when it is renewed (#538), or
+            /// null for bytes that stay as they are.
+            source: ?CertificateSource = null,
             /// What this listener offers in ALPN (#271), most preferred
             /// first: canonical `tls/alpn.zig` tokens, never the config's
             /// own spellings. `["http/1.1"]` on an `http` listener whose
@@ -655,6 +681,15 @@ pub const Config = struct {
             cert_pem: []const u8,
             key_pem: []const u8,
             label: []const u8,
+            /// As the default pair's (#538).
+            source: ?CertificateSource = null,
+        };
+
+        /// The two PEM files of a pair (#538). Read by the running process,
+        /// so they must stay readable to its user.
+        pub const CertificateSource = struct {
+            cert_path: []const u8,
+            key_path: []const u8,
         };
 
         /// A listener's mutual-TLS policy (#304). Per listener, never per
@@ -1219,6 +1254,10 @@ pub const ValidationError = error{
     /// A name's startup address outside its family or its port, or more
     /// in one family than `addresses_max`.
     ClusterDnsAddressInvalid,
+    /// A listener certificate's path is empty: opened, it would name the
+    /// current directory.
+    ListenerTlsCertPathEmpty,
+    ListenerTlsKeyPathEmpty,
     TimeoutZero,
     TimeoutOverLimit,
     TimeoutOrderInvalid,
@@ -1475,6 +1514,7 @@ fn configOf(options: *const Options, resolved: Resolved) Config {
         .request_timeout_ms = timeouts.request_ms,
         .tunnel_timeout_ms = timeouts.tunnel_ms,
         .health_interval_ms = timeouts.health_interval_ms,
+        .certificate_refresh_ms = timeouts.certificate_refresh_ms,
         .limits = resolved.limits,
         .admin_bind = if (options.admin) |admin| admin.bind else null,
         .access_log_sink = resolved.access_log_sink,
@@ -4508,6 +4548,7 @@ fn resolveTls(
         .cert_pem = stated.cert_pem,
         .key_pem = stated.key_pem,
         .label = stated.label,
+        .source = try resolveSource(stated.source),
         .alpn = try resolveAlpn(arena, stated.alpn, protocol),
         .groups = resolveGroups(arena, stated.groups) catch |err| switch (err) {
             error.GroupsEmpty => return error.ListenerTlsGroupsEmpty,
@@ -4531,7 +4572,17 @@ fn resolveCertificates(
         return error.ListenerTlsCertificatesOverLimit;
     }
     assert(certificates.len < constants.tls_certificates_max);
+    for (certificates) |*certificate| _ = try resolveSource(certificate.source);
     return certificates;
+}
+
+/// A pair's files (#538). An empty path would be opened as the current
+/// directory, at every refresh, so it is refused whoever wrote it.
+fn resolveSource(source: ?Config.Listener.CertificateSource) ResolveError!?Config.Listener.CertificateSource {
+    const stated = source orelse return null;
+    if (stated.cert_path.len == 0) return error.ListenerTlsCertPathEmpty;
+    if (stated.key_path.len == 0) return error.ListenerTlsKeyPathEmpty;
+    return stated;
 }
 
 /// Every certificate the process will load, each listener's default
@@ -5000,11 +5051,13 @@ fn validateTimeouts(timeouts: *const Options.Timeouts) ValidationError!void {
     }
     // The three optional caps (§6, §8): 0 means "no cap" on each — no age
     // limit, no request deadline, and a drain that waits for the last
-    // connection — so only the shared ceiling is enforced.
+    // connection — so only the shared ceiling is enforced. The same holds
+    // of the certificate refresh, whose 0 waits for a SIGHUP (#538).
     const optional = [_]u32{
         timeouts.max_lifetime_ms,
         timeouts.request_ms,
         timeouts.drain_deadline_ms,
+        timeouts.certificate_refresh_ms,
     };
     for (optional) |value| {
         if (value > constants.timeout_ms_max) {

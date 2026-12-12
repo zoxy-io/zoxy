@@ -95,6 +95,9 @@ pub const Listener = struct {
         key_pem: []const u8,
         /// What a startup error calls this pair.
         label: []const u8,
+        /// Where a running zoxy reads this pair again when it is renewed
+        /// (#538), or null to keep these bytes for the process's life.
+        source: ?CertificateSource = null,
         /// The ALPN offer, most preferred first; null offers the
         /// protocol's own — HTTP/1.1 on an http listener, nothing on an
         /// l4 one, which takes no offer.
@@ -113,6 +116,7 @@ pub const Listener = struct {
     pub const Group = group.Group;
     pub const ClientVerify = config.Config.Listener.ClientVerify;
     pub const Certificate = config.Config.Listener.Certificate;
+    pub const CertificateSource = config.Config.Listener.CertificateSource;
 
     pub const ClientCa = struct {
         /// The PEM bundle a client's chain must reach.
@@ -522,6 +526,10 @@ pub const Timeouts = struct {
     drain_deadline_ms: u32 = 0,
     /// The serving loop's watchdog (#311), or null for none.
     loop_watchdog_ms: ?u32 = null,
+    /// How often the files of a pair that states a `source` are looked at
+    /// for a renewal (#538); 0 leaves it to SIGHUP. Nothing is looked at
+    /// where no pair states one.
+    certificate_refresh_ms: u32 = constants.certificate_refresh_ms_default,
 };
 
 /// Pool counts and buffer sizes (§5). Each member left null is sized by

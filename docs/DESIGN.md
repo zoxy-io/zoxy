@@ -77,7 +77,11 @@ than as drift:
 - **Worker threads and cross-thread queues.** CPU scale-out means more
   processes (§3).
 - **Config reload.** The config is parsed once, and changing it means a
-  restart. SIGHUP only reopens the access log's file (§8).
+  restart. The one exception is what a listener certificate's files hold
+  (§4, Renewing a certificate): certificates expire on a schedule of their
+  own, and which files, listeners and names there are still never changes.
+  SIGHUP takes up those files and the access log's again (§8), and nothing
+  else.
 - **Registry discovery.** Consul, the Kubernetes API and other registries
   are a build's own code. That code either finds its endpoints before the
   options exist, or replaces a cluster's set while zoxy serves, through
@@ -315,7 +319,8 @@ exists because of this asymmetry.
 
 ### Signals, alarms, entropy
 
-SIGTERM and SIGINT start the drain (§8); SIGHUP reopens the access log.
+SIGTERM and SIGINT start the drain (§8); SIGHUP takes up the access log
+and the certificates again (§4, §8).
 A `sigaction` handler sets a mask and writes an eventfd, which the loop
 waits on (`signalWait`), so signal handling happens on the loop like
 everything else. SIGPIPE and SIGUSR1 are ignored.
@@ -431,6 +436,52 @@ itself. It parses the first complete ClientHello record
 handshake with the chosen pair. A process holds at most 256 certificates,
 each with at most 128 names, and a listed certificate that names no DNS
 host stops startup.
+
+#### Renewing a certificate
+
+A pair whose files are known is renewed while zoxy serves (#538). The JSON
+front-end always knows them; a build states them as the pair's `source`,
+and a pair without one keeps its bytes for the process's life.
+
+**The store** (`tls/CertificateStore.zig`) owns every pair, with room for
+two generations of a renewable one, reserved at startup. One is live. A
+renewal is loaded into the other by the same function a start uses, with
+every check it makes, and only then becomes live. A refused one leaves
+the live pair untouched.
+
+**A handshake keeps the generation it began with.** The engine pins its
+credentials when it starts a handshake, moves the pin if the ClientHello
+chooses another pair, and lets go once connected: nothing after a
+handshake reads a certificate or its key. The choice is made among the
+pairs live when the hello arrives, so a listener of several that was
+renewed since the connection opened shows the new one. A generation is
+freed, its private key with it, when nothing pins it, looked for every
+second. So a tunnel that lives for days holds no old key, and a renewal
+waits only if a handshake is still open from before the previous one; it is
+then offered again every second, and the handshake's own deadline bounds
+the wait.
+
+**The refresh** (`tls/certificate_refresh.zig`) is a loop citizen with one
+timer. Every `certificate_refresh_ms`, and within a second of a SIGHUP, it
+compares each file's identity (device, inode, size and times) with what
+it last judged, reads a pair that differs, and offers the store bytes
+that differ from the live pair's. Three choices in it:
+
+- **It polls.** A Kubernetes Secret changes by the rename of a link two
+  directories above the file, which a watch on the file does not see.
+- **It reads on the loop**, synchronously, as a log reopen is made (§8).
+  The files are small and local. What costs more is proving the key is the
+  certificate's, about what an RSA or ECDSA handshake costs (§3), so a
+  tick loads one pair at most.
+- **A half written pair is refused, not waited for.** Two files cannot be
+  replaced at once by every tool. A new certificate beside the old key
+  fails `CertificateKeyMismatch`, and the second write makes the pair a
+  changed one again. A refusal of the files' contents is not repeated until
+  they change; one that may be this box's doing is, at every look.
+
+**What it leaves alone.** Session tickets stay valid, since they prove a
+session and not a certificate, and they expire within the hour. Client CAs and
+the CAs an origin's chain must reach are read once, at startup.
 
 #### Mutual TLS
 
@@ -636,9 +687,10 @@ cost gigabytes. A deployment past the cap sheds instead.
 
 Beside the pools there are four fixed reservations:
 
-- **The libcrypto heap**, a static BSS array of 13 MiB: 2 MiB, plus
-  8 KiB × 1024 sessions, plus 12 KiB × 256 certificates (priced at
-  RSA-4096's cost). Static storage keeps the heap alive through
+- **The libcrypto heap**, a static BSS array of 16 MiB: 2 MiB, plus
+  8 KiB × 1024 sessions, plus 12 KiB × 256 certificates × the 2
+  generations a renewal holds at once (priced at RSA-4096's cost). Static
+  storage keeps the heap alive through
   libcrypto's exit cleanup, which can free blocks after `main` returns.
   Sequential handshakes reuse freed blocks after warmup; concurrent
   sessions hold their own blocks, which is why the reservation grows with
@@ -646,8 +698,11 @@ Beside the pools there are four fixed reservations:
   TLS is configured. Its 1024 sessions are shared by listener engines,
   `h2` origin connections and HTTPS sessions, and a config whose sum
   passes 1024 is refused. `zig build tls-heap-proof` checks the
-  per-certificate cost, and that sequential handshakes reuse the same
-  heap space after warmup.
+  per-certificate cost, and that sequential handshakes, and renewals,
+  reuse the same heap space after warmup.
+- **The certificates**: 32 KiB per generation, two for a pair that can be
+  renewed, and two buffers of 256 KiB, the most a PEM file may be, to read
+  one pair into.
 - **The access log**, when a sink is configured: two staging buffers
   (64 KiB together by default), plus a per-stream table that captures
   named headers.
@@ -668,7 +723,8 @@ config, checked before the server starts.
 - `stream_ops_max` (2) per stream slot;
 - two per listener: its accept, and the cancel a drain arms on it;
 - fixed reservations for the admin plane, the access log, probes, the
-  signal, the drain, the parked-upstream sweep and the watchdog;
+  signal, the drain, the parked-upstream sweep, the watchdog and the
+  certificate refresh;
 - `h2_origin_ops_max` (4) per HTTP/2 origin connection;
 - `quic_endpoint_ops_max` (48) per QUIC binding: its 8 receives with a
   cancel each, and 32 sends; its connections hold none;
@@ -679,9 +735,9 @@ config, checked before the server starts.
 Upstream slots add nothing. A leased slot's socket ops belong to its
 exchange and are charged to the stream, and a parked slot holds no op,
 since one sweep timer reaps them all. Each admitted connection therefore
-costs 4 ops. At a ⅞ fill of 65536 CQ entries, with 58 fixed ops that
+costs 4 ops. At a ⅞ fill of 65536 CQ entries, with 59 fixed ops that
 include the maximum probe concurrency, that yields
-(57344 − 58) / 4 = 14321 conn slots, before charging configured
+(57344 − 59) / 4 = 14321 conn slots, before charging configured
 listeners, shared HTTP/2 streams or HTTP/2 origin connections. The
 upstream ceiling matches it, because every admitted L7 connection can be
 mid-exchange at once.
@@ -703,8 +759,9 @@ connection ceiling.
 - the accept transient and the admin connection;
 - the upstream slots;
 - health probes;
-- 2 × each log file (the one held, plus the one opening during a
-  reopen);
+- each log file held, plus the one file open for a moment: a log's during
+  a reopen, or a certificate's while it is read again. Both happen between
+  other things on the one thread, so never together;
 - HTTP/2 origin connections;
 - one UDP socket per QUIC binding;
 - the resolver's sockets (#481), one per nameserver family.
@@ -2039,7 +2096,7 @@ and h3spec), and how fast the proxy is (the bench).
 | gate | command | when | what it proves |
 |---|---|---|---|
 | unit + fuzz corpus | `zig build test` | every change | every unit test; each fuzz target's corpus |
-| libcrypto heap proof | `zig build tls-heap-proof` | every change | fixed-heap hooks, the per-certificate cost and reuse across sequential handshakes |
+| libcrypto heap proof | `zig build tls-heap-proof` | every change | fixed-heap hooks, the per-certificate cost and reuse across sequential handshakes and renewals |
 | lint | `zig build lint` | every change | the boundaries and Tiger Style rules a reader would miss |
 | simulation | `zig build sim` | every change (4096 seeds); nightly (10 shards × 100k, ReleaseSafe) | the real data path under an adversary; every counter and op reached |
 | live gate | `zig build smoke`, `smoke-release` | every change | the shipped binary, on a real kernel, judged by equalities |
@@ -2158,7 +2215,9 @@ of the listener's certificates, exactly or under a wildcard and in any
 letter case; or a name the wildcard does not cover, an unknown name, or
 none. They offer every signature scheme, or only ECDSA, P-256 or
 RSA-PSS. Where the listener asks for a client certificate, they present
-the client CA's leaf, another CA's, or nothing.
+the client CA's leaf, another CA's, or nothing. On half of seeds the
+default certificate's files are renewed while they handshake: the key
+first, then the certificate, then bytes that are neither (#538).
 
 ALPN gets its own draws. On half the seeds whose TLS terminator is an
 `http` listener speaking HTTP/2, the terminator offers `h2` after
@@ -2351,6 +2410,7 @@ counter and every seam op kind, and reach these scenarios:
 - each bodiless path is answered whole somewhere;
 - an IPv6 client is announced to an origin and forwarded to one;
 - every certificate of a listener that holds several is chosen by name;
+- a renewed certificate is shown both as it was and renewed;
 - some HTTP/2 send stops at a client's window, and some HPACK resize is
   heard;
 - some stream is answered over HTTP/2 on a TLS listener;
@@ -2464,7 +2524,10 @@ Its legs cover:
 - a cluster that follows a name the harness's own nameserver answers
   over real UDP: the start resolves it, keeping the first in address
   order of an answer past `addresses_max`, a request reaches the origin,
-  the name moves, and the proxy takes one new set and drains (#481).
+  the name moves, and the proxy takes one new set and drains (#481);
+- a certificate reached through a link, as a Kubernetes Secret's is: the
+  link is swapped, and a client that trusts only the new certificate's CA
+  goes from refused to served by the same process (#538).
 
 The gate runs twice: against the default build, and against the
 ReleaseSafe build that release.yml ships (`zig build smoke-release`),
@@ -2652,6 +2715,8 @@ src/
     trust.zig           chain verification; certificate DNS names
     Credentials.zig     a PEM chain and key, parsed once
     certificate_set.zig choosing a certificate by SNI and signature scheme
+    CertificateStore.zig  every listener's pairs, in two generations
+    certificate_refresh.zig  looks at the pairs' files, and offers a renewal
     alpn.zig            the ALPN list a listener offers
     Tickets.zig         stateless resumption: two rotating sealing keys
     libcrypto_heap.zig  libcrypto's allocations into one fixed buffer

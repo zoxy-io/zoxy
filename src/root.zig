@@ -95,6 +95,8 @@ pub const shed = @import("shed.zig");
 /// only place libcrypto is reachable from — lint-enforced.
 pub const tls = struct {
     pub const Credentials = @import("tls/Credentials.zig");
+    /// Every listener's certificates, and their renewal (#538).
+    pub const CertificateStore = @import("tls/CertificateStore.zig");
     pub const Engine = @import("tls/Engine.zig");
     pub const libcrypto_heap = @import("tls/libcrypto_heap.zig");
     pub const Tickets = @import("tls/Tickets.zig");
@@ -128,6 +130,10 @@ pub const tls = struct {
         /// The certificate's SAN: a client offering any other name fails
         /// verification for a reason unrelated to what is under test.
         pub const host_name = "spike.zoxy.test";
+        /// What that pair's files hold once it is renewed (#538): the same
+        /// name under another key.
+        pub const renewed_cert_pem = @embedFile("tls/testdata/renewed-cert.pem");
+        pub const renewed_key_pem = @embedFile("tls/testdata/renewed-key.pem");
         /// A P-384 pair for `p384_host_name`, and a second P-256 one for
         /// `origin_host_name` (#297): what a listener holding several
         /// certificates chooses among. Signed under RFC 6979 nonces, an
@@ -246,6 +252,7 @@ test {
     _ = Server;
     _ = shed;
     _ = tls.Credentials;
+    _ = tls.CertificateStore;
     _ = tls.Engine;
     _ = tls.Tickets;
     _ = @import("tls/alpn.zig");

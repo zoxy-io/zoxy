@@ -114,7 +114,43 @@ test "a handshake runs entirely on the fixed libcrypto heap" {
     const settled = heap_mod.usedPeak();
     for (0..plateau_rsa_handshakes) |_| try handshake(&warm);
     try std.testing.expectEqual(settled, heap_mod.usedPeak());
+
+    // #538: a renewal loads the new key beside the old and frees the old,
+    // for as long as the process runs. Both kinds of key pass through both
+    // places. Warmed first, as above and for its reason; the next round
+    // must then claim nothing. (Measured 2026-12-12: 2 KiB in the first
+    // hundred, and none in the 3900 after them.)
+    var storage: [2][constants.tls_certificate_generation_bytes]u8 = undefined;
+    var held: [2]Credentials = undefined;
+    for (&held, &storage, 0..) |*credential, *room, turn| credential.* = try renewal(room, turn);
+    for (0..plateau_renewals) |turn| try renew(&held, &storage, turn);
+    const renewed = heap_mod.usedPeak();
+    for (0..plateau_renewals) |turn| try renew(&held, &storage, turn);
+    for (&held) |*credential| credential.deinit();
+    try std.testing.expectEqual(renewed, heap_mod.usedPeak());
 }
+
+fn renewal(room: []u8, turn: usize) !Credentials {
+    var fixed: std.heap.FixedBufferAllocator = .init(room);
+    const rsa = turn % 2 == 1;
+    return Credentials.load(
+        fixed.allocator(),
+        if (rsa) rsa4096_cert_pem else cert_pem,
+        if (rsa) rsa4096_key_pem else key_pem,
+        .{},
+    );
+}
+
+/// The older of the two generations gives way to a fresh pair, which signs.
+fn renew(held: *[2]Credentials, storage: *[2][constants.tls_certificate_generation_bytes]u8, turn: usize) !void {
+    const place = turn % 2;
+    held[place].deinit();
+    held[place] = try renewal(&storage[place], turn / 2);
+    try handshake(&held[place]);
+}
+
+/// Renewals per plateau round (#538).
+const plateau_renewals: u8 = 64;
 
 /// Sequential RSA handshakes per plateau round (#411).
 const plateau_rsa_handshakes: u8 = 64;

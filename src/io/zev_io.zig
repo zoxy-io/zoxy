@@ -1137,7 +1137,7 @@ pub fn ZevIoOver(comptime Backend: type) type {
             assert(mask & ~signal_bits_all == 0);
             const callback = io.signal_callback.?;
             if (mask & signalBit(.terminate) != 0) callback(io.signal_userdata, .terminate);
-            if (mask & signalBit(.reopen_log) != 0) callback(io.signal_userdata, .reopen_log);
+            if (mask & signalBit(.hangup) != 0) callback(io.signal_userdata, .hangup);
             io.armSignalWait();
         }
 
@@ -1180,7 +1180,7 @@ pub fn ZevIoOver(comptime Backend: type) type {
         fn onRawSignal(signal_number: posix.SIG) callconv(.c) void {
             const signal: Io.Signal = switch (signal_number) {
                 .TERM, .INT => .terminate,
-                .HUP => .reopen_log,
+                .HUP => .hangup,
                 else => return,
             };
             const io = signal_target orelse return;
@@ -1197,6 +1197,19 @@ pub fn ZevIoOver(comptime Backend: type) type {
         pub fn alarmCancel(io: *ZevIo) void {
             if (comptime simulated) return io.sim.alarmCancel();
             process.alarmCancel();
+        }
+
+        // --- Files read again while serving (#538) -------------------------------------
+
+        pub fn fileIdentity(io: *ZevIo, path: []const u8) ?Io.FileIdentity {
+            if (comptime simulated) return io.sim.fileIdentity(path);
+            return process.fileIdentity(path);
+        }
+
+        /// The whole file, in `buffer`.
+        pub fn fileRead(io: *ZevIo, path: []const u8, buffer: []u8) Io.FileReadError![]const u8 {
+            if (comptime simulated) return io.sim.fileRead(path, buffer);
+            return process.fileRead(path, buffer);
         }
 
         pub fn fillRandom(io: *ZevIo, buffer: []u8) void {

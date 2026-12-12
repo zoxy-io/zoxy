@@ -36,6 +36,7 @@ const parser = @import("http/parser.zig");
 const Server = @import("Server.zig").Server;
 const simulated = @import("io/simulated.zig");
 const SimIo = simulated.Io;
+const CertificateStore = @import("tls/CertificateStore.zig");
 const Credentials = @import("tls/Credentials.zig");
 const TlsClient = @import("tls/TestClient.zig").TestClient(SimIo);
 
@@ -686,7 +687,7 @@ const Http1Bed = struct {
     client2: HttpClient,
     drain_timer_completion: SimIo.Completion,
     origin_stop_completion: SimIo.Completion,
-    tls_credentials: [1]?Credentials,
+    certificates: ?CertificateStore,
 
     const idle_timeout_ms: u32 = 1000;
     /// Deliberately 20× tighter than the idle timeout so a test can witness
@@ -990,13 +991,11 @@ const Http1Bed = struct {
             .keepalive_requests = options.keepalive_requests,
             .forwarded = options.forwarded,
             .proxy_status = options.proxy_status,
-            // The bed loads its credentials itself (`loadTlsCredentials`),
-            // so what this states is only that the listener terminates —
-            // with the bytes it would have loaded them from.
+            // What `loadCertificates` loads the bed's store from.
             .tls = if (options.tls)
                 .{
-                    .cert_pem = @embedFile("tls/testdata/cert.pem"),
-                    .key_pem = @embedFile("tls/testdata/key.pem"),
+                    .cert_pem = fixture_cert_pem,
+                    .key_pem = fixture_key_pem,
                     .label = "the bed's fixture",
                     .alpn = options.alpn,
                     .groups = options.groups,
@@ -1082,7 +1081,7 @@ const Http1Bed = struct {
             .consult_slots = options.consult_slots,
         });
         try bed.server.bindExtensions(&.{ .arena = arena });
-        try bed.loadTlsCredentials(arena, options.tls);
+        try bed.loadCertificates(arena, options.tls);
         try bed.server.start();
         bed.origin = .{
             .response = options.origin_response,
@@ -1178,24 +1177,18 @@ const Http1Bed = struct {
     /// Stand in for what `zoxy.App` does before `start` (§4): this file runs
     /// under the Io seam, so it embeds the fixtures rather than reading
     /// them. Its own function for `setUp`'s length limit.
-    fn loadTlsCredentials(bed: *Http1Bed, arena: std.mem.Allocator, on: bool) !void {
-        bed.tls_credentials = .{null};
+    fn loadCertificates(bed: *Http1Bed, arena: std.mem.Allocator, on: bool) !void {
+        bed.certificates = null;
         if (!on) return;
-        bed.tls_credentials[0] = try Credentials.load(
-            arena,
-            fixture_cert_pem,
-            fixture_key_pem,
-            // Deterministic signatures, so a seeded run replays a
-            // byte-exact handshake (§9). Never set in production.
-            .{ .deterministic_nonce = true },
-        );
-        bed.server.setTlsCredentials(&bed.tls_credentials);
+        bed.certificates = @as(CertificateStore, undefined);
+        // Deterministic signatures, so a seeded run replays a
+        // byte-exact handshake (§9). Never set in production.
+        try bed.certificates.?.init(arena, &bed.config, .{ .deterministic_nonce = true });
+        bed.server.setCertificates(&bed.certificates.?);
     }
 
     fn tearDown(bed: *Http1Bed) void {
-        if (bed.tls_credentials[0]) |*credentials| {
-            credentials.deinit();
-        }
+        if (bed.certificates) |*certificates| certificates.deinit();
         bed.arena_state.deinit();
     }
 

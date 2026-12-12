@@ -10,6 +10,9 @@ pub const Io = @import("zev_io.zig").ZevIoOver(zev.Simulator);
 /// which only `src/io/` may.
 pub const Faults = zev.Simulator.Faults;
 
+/// What a path holds over a run, for `simProcess().files` (#538).
+pub const ScriptedFile = @import("sim_process.zig").ScriptedFile;
+
 /// Transfers cut short half the time, at a uniform length: SimIo's
 /// `partial_io`, which cut half of them short (a quarter to one byte).
 pub const short_transfers: Faults = blk: {

@@ -386,8 +386,9 @@ const help_text =
     \\Signals:
     \\  SIGTERM, SIGINT   Drain in-flight connections, then exit 0. The
     \\                    counters are printed once on the way out.
-    \\  SIGHUP            Reopen the access log's file sink (rotation).
-    \\                    No other meaning: config changes are a restart.
+    \\  SIGHUP            Reopen the access log's file sink (rotation), and
+    \\                    look at the listeners' certificate files for a
+    \\                    renewal. Config changes are a restart.
     \\  SIGUSR1           Ignored. It printed the counters until they moved
     \\                    to the admin listener's /metrics, which frames each
     \\                    rendering as its own response.

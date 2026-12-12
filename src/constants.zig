@@ -459,7 +459,7 @@ comptime {
 pub const libcrypto_heap_bytes_per_engine: u32 = 8 * 1024;
 
 /// What one loaded certificate's signing key holds on the libcrypto heap
-/// for the process's life (#297, #411), priced at the costliest key zoxy
+/// while it is loaded (#297, #411), priced at the costliest key zoxy
 /// admits. Measured in `tls/heap_proof_test.zig`, which asserts both: ~4.0
 /// KiB per P-256 key, and ~10.9 KiB per RSA-4096 key once it has signed —
 /// RSA caches its Montgomery contexts on the key at the first signature,
@@ -473,6 +473,32 @@ pub const libcrypto_heap_bytes_per_certificate: u32 = 12 * 1024;
 /// heap, which is a static reservation, so the count needs a ceiling for
 /// the reservation to cover any config the loader accepts.
 pub const tls_certificates_max: u32 = 256;
+
+/// Generations of one certificate held at once (#538): the one new
+/// handshakes are given, and the one a renewal replaced, until the last
+/// handshake that began under it has finished. A third never exists: a
+/// renewal waits for the older one to be free.
+pub const tls_certificate_generations: u32 = 2;
+
+/// One generation's memory (#538): the chain's DER, the DNS names its leaf
+/// covers, and the slices into both. Fixed, so a renewed certificate is
+/// loaded into room reserved at startup, whatever it holds.
+pub const tls_certificate_generation_bytes: u32 = 32 * 1024;
+
+/// How often the files of a certificate that names them are looked at for
+/// a change (`timeouts.certificate_refresh_ms`, #538). A renewal comes
+/// days before the old certificate expires, so a minute is prompt, and
+/// what it costs is two `stat`s per certificate.
+pub const certificate_refresh_ms_default: u32 = 60_000;
+
+/// The furthest the refresh timer sleeps: how long a SIGHUP waits to be
+/// acted on.
+pub const certificate_refresh_tick_ms: u32 = 1_000;
+
+/// Certificates one tick looks at, the rest left to the next. A load ends
+/// the tick early: parsing a pair and proving its key costs the loop what
+/// one or two handshakes do, so two are never done back to back.
+pub const certificate_checks_per_tick: u32 = 16;
 
 /// The most DNS names zoxy reads off one certificate to select it by
 /// (#297). Past it the load is refused, naming the file, rather than
@@ -508,7 +534,7 @@ pub fn libcryptoHeapBytes(tls_engines: u32, tls_certificates: u32) u32 {
     // With no sessions to serve, the reservation is zero.
     if (tls_engines == 0) return 0;
     return libcrypto_heap_base_bytes + tls_engines * libcrypto_heap_bytes_per_engine +
-        tls_certificates * libcrypto_heap_bytes_per_certificate;
+        tls_certificates * tls_certificate_generations * libcrypto_heap_bytes_per_certificate;
 }
 
 /// The compiled reservation: what the deepest pool a config may ask for
@@ -555,7 +581,18 @@ comptime {
     // The reservation is a u32 sum of three terms; widened, it must fit.
     assert(@as(u64, libcrypto_heap_base_bytes) +
         @as(u64, tls_engines_max) * libcrypto_heap_bytes_per_engine +
-        @as(u64, tls_certificates_max) * libcrypto_heap_bytes_per_certificate <= std.math.maxInt(u32));
+        @as(u64, tls_certificates_max) * tls_certificate_generations * libcrypto_heap_bytes_per_certificate <= std.math.maxInt(u32));
+    // The generation replaced and the one replacing it.
+    assert(tls_certificate_generations == 2);
+    // A generation holds the decode's whole storage, every name's octets,
+    // which are the chain's own, and the list of names as it grew. The
+    // storage never gives a piece back, so each length the list outgrew
+    // stays: at std's growth of a half each time, under four times the
+    // last. Room that ran out all the same would refuse the pair.
+    assert(tls_certificate_generation_bytes >= 2 * tls_cert_chain_bytes_max +
+        4 * tls_certificate_names_max * @sizeOf([]const u8));
+    assert(certificate_refresh_tick_ms >= 1);
+    assert(certificate_checks_per_tick >= 1);
     // A listener's default plus at least one more, or `certificates`
     // could never be given at all.
     assert(tls_certificates_max >= 2);
@@ -1634,8 +1671,9 @@ pub const access_log_line_bytes_max: u32 = accessLogLineBytes(access_log_headers
 /// server's one drain-deadline timer (its stuck-teardown backstop is
 /// armed from that timer's own delivery, so the two never co-arm), the
 /// parked-upstream sweep (one timer for the whole pool: a parked upstream
-/// holds no op of its own), and #311's loop-watchdog tick. The sweep and
-/// the tick are reserved whether or not a config arms them, on the same
+/// holds no op of its own), #311's loop-watchdog tick, and #538's
+/// certificate-refresh timer. The sweep, the tick and the refresh are
+/// reserved whether or not a config arms them, on the same
 /// terms as the admin and access-log reservations: a budget that moved
 /// with a `timeouts` key would make the ring depth a property of the
 /// operator's watchdog policy, and the point of reserving the tick here
@@ -1681,7 +1719,7 @@ pub fn inFlightOps(
         streamSlotsFor(conn_slots, stream_slots) * stream_ops_max +
         2 * (listeners + admin_listeners) +
         admin_conns * admin_conn_ops_max + access_log_ops_max +
-        health_probes * health_probe_ops_max + 1 + 1 + 1 + 1 +
+        health_probes * health_probe_ops_max + 1 + 1 + 1 + 1 + 1 +
         // An HTTP/2 origin connection's own ops (§7): its exchanges' legs
         // deliver on their streams' completions, already charged above.
         h2_origin_connections * h2_origin_ops_max +
@@ -1908,7 +1946,8 @@ pub const completion_queue_entries: u32 =
 /// probe, each of which may hold one while dialing (§7) + the access
 /// log's file sink when the
 /// config names one (§8 — the `stdout` sink is one of the three stdio
-/// descriptors already counted). Closed form so `ensureFdBudget` can
+/// descriptors already counted) + the one file a certificate refresh
+/// reads at a time (#538). Closed form so `ensureFdBudget` can
 /// check the *effective* size against RLIMIT_NOFILE; the admin
 /// reservation is fixed, and so is the prober's floor of one probe.
 ///
@@ -1925,6 +1964,7 @@ pub fn fdsRequired(
     h2_origin_connections: u32,
     quic_endpoints: u32,
     resolver_sockets: u32,
+    certificate_files: u32,
 ) u32 {
     assert(conn_slots <= conn_slots_max);
     assert(upstream_slots <= upstream_slots_max);
@@ -1934,6 +1974,11 @@ pub fn fdsRequired(
     // transient during a SIGHUP reopen — the new fd opens before the old
     // one closes, so a failed rotation keeps a working log (§8).
     assert(access_log_files <= 1);
+    // Zero or one as well (#538): a certificate's files are opened one at a
+    // time, and read and closed before anything else runs — so this
+    // transient and the reopen's are never held together, and cost one
+    // between them.
+    assert(certificate_files <= 1);
     assert(health_probes >= 1);
     assert(health_probes <= health_probe_concurrency_max);
     assert(h2_origin_connections <= h2_origin_connections_max);
@@ -1943,7 +1988,8 @@ pub fn fdsRequired(
     // so the conn term's client socket is one each of them does not use.
     return 3 + 1 + 1 + (listeners + admin_listeners) +
         2 * conn_slots + 1 + admin_conns + upstream_slots + health_probes +
-        2 * access_log_files + h2_origin_connections + quic_endpoints +
+        access_log_files + @max(access_log_files, certificate_files) +
+        h2_origin_connections + quic_endpoints +
         // The resolver's UDP sockets (#481), one per nameserver family.
         resolver_sockets;
 }
@@ -1978,7 +2024,7 @@ pub const relay_buffers_default: u32 = conn_slots_default;
 /// stock 4096 `RLIMIT_NOFILE` rather than by admission: matching 1386
 /// would put the default at 4170 fds, over that line, for capacity an
 /// unconfigured proxy is not there to serve. 1311 is the largest value
-/// that still clears that line — `fdsRequired(conn_slots_default, x, 1, 1, 1, 0, 0, 0)`
+/// that still clears that line — `fdsRequired(conn_slots_default, x, 1, 1, 1, 0, 0, 0, 1)`
 /// is `2784 + x` (the health probe's reserved fd and the access log's
 /// possible file sink both included, the sink at its SIGHUP-reopen worst
 /// of two fds: naming a log file is not *tuning*, so the lean promise
@@ -2124,10 +2170,11 @@ comptime {
     // The conn-slot ceiling is derived, not chosen: the largest slot
     // count whose worst-case ops fit the ⅞-CQ budget (at the default =
     // loosest fill) after the fixed ops — the admin listener and client,
-    // the access log, the prober — are carved out (§5). The four bare
+    // the access log, the prober — are carved out (§5). The five bare
     // `- 1`s below are the ones `inFlightOps` spells the same way and in
     // the same order: the signal wake, the drain timer, the parked-
-    // upstream sweep, and #311's loop-watchdog tick. They are the terms
+    // upstream sweep, #311's loop-watchdog tick and #538's certificate
+    // refresh. They are the terms
     // most easily left behind when one is added — `@divFloor` will absorb
     // a missing op until it happens not to, which is a ceiling that is
     // right by luck (the sweep was, until this was written down). The
@@ -2140,7 +2187,7 @@ comptime {
         @divExact(completion_queue_entries, 8) * cq_fill_eighths_default -
             2 * admin_listeners -
             admin_conns * admin_conn_ops_max - access_log_ops_max -
-            health_probe_concurrency_max * health_probe_ops_max - 1 - 1 - 1 - 1,
+            health_probe_concurrency_max * health_probe_ops_max - 1 - 1 - 1 - 1 - 1,
         conn_ops_max + stream_ops_max,
     ));
     assert(admin_listeners >= 1);
@@ -2354,6 +2401,10 @@ pub const PoolSizes = struct {
     /// its rounds and the set it builds; zero unless a cluster follows
     /// names.
     resolver_bytes: u64,
+    /// Every listener certificate's room, two generations of it where the
+    /// files are known, and what reading them again takes (#538); zero
+    /// unless a listener terminates TLS.
+    certificate_bytes: u64,
     /// The §5 head-buffer ring: how many buffers the deployment registered
     /// (`limits.head_buffers`; zero on an L4-only config) and the unit
     /// size of each. The total term is `count × (unit + 1)` — the slab
@@ -2538,7 +2589,7 @@ pub fn memoryBytesTotal(sizes: *const PoolSizes) u64 {
         @as(u64, sizes.stream_slots) * sizes.stream_bytes +
         @as(u64, sizes.relay_buffers) * sizes.relay_buffer_pair_bytes +
         @as(u64, sizes.upstream_slots) * sizes.upstream_bytes +
-        sizes.access_log_bytes + sizes.log_header_bytes +
+        sizes.access_log_bytes + sizes.log_header_bytes + sizes.certificate_bytes +
         sizes.endpoint_table_bytes + sizes.metrics_bytes + sizes.answer_bytes + sizes.policy_edit_bytes + sizes.consult_bytes + sizes.resolver_bytes +
         @as(u64, sizes.tunnels) * sizes.tunnel_buffer_pair_bytes +
         @as(u64, sizes.head_buffers) * (sizes.head_buffer_bytes + 1) +
@@ -2642,6 +2693,7 @@ test "budgets: HTTP/2 is priced by its own terms, and its shared streams by thei
         .policy_edit_bytes = 0,
         .consult_bytes = 0,
         .resolver_bytes = 0,
+        .certificate_bytes = 0,
         .head_buffers = 0,
         .head_buffer_bytes = head_buffer_bytes_default,
         .upstream_head_buffers = 0,
@@ -2730,6 +2782,7 @@ test "budgets: memory total matches the closed form" {
         .policy_edit_bytes = 0,
         .consult_bytes = 0,
         .resolver_bytes = 0,
+        .certificate_bytes = 0,
         .head_buffers = conn_slots_max,
         .head_buffer_bytes = head_buffer_bytes_default,
         .upstream_head_buffers = upstream_slots_max,
@@ -2757,6 +2810,7 @@ test "budgets: memory total matches the closed form" {
         .policy_edit_bytes = 0,
         .consult_bytes = 0,
         .resolver_bytes = 0,
+        .certificate_bytes = 0,
         // The L4-only shape: no ring, no upstream head pool, no scratch
         // terms — but the prober's buffer is unconditional.
         .head_buffers = 0,
@@ -2789,6 +2843,7 @@ test "budgets: memory total matches the closed form" {
         .policy_edit_bytes = 0,
         .consult_bytes = 0,
         .resolver_bytes = 0,
+        .certificate_bytes = 0,
         .head_buffers = 0,
         .head_buffer_bytes = head_buffer_bytes_default,
         .upstream_head_buffers = 0,
@@ -2831,6 +2886,7 @@ test "budgets: memory total matches the closed form" {
         .policy_edit_bytes = 0,
         .consult_bytes = 0,
         .resolver_bytes = 0,
+        .certificate_bytes = 0,
         .head_buffers = 0,
         .head_buffer_bytes = head_buffer_bytes_default,
         .upstream_head_buffers = 0,
@@ -2863,15 +2919,15 @@ test "budgets: c10k ceiling fd count needs a raised NOFILE" {
     // at startup (§5); this pins the ceiling closed form.
     try std.testing.expectEqual(
         @as(u32, 42987),
-        fdsRequired(conn_slots_max, upstream_slots_max, 0, 0, health_probe_concurrency_max, 0, 0, 0),
+        fdsRequired(conn_slots_max, upstream_slots_max, 0, 0, health_probe_concurrency_max, 0, 0, 0, 0),
     );
     // A file sink is two fds — held plus the SIGHUP-reopen transient —
     // at the ceiling as everywhere.
     try std.testing.expectEqual(
         @as(u32, 42989),
-        fdsRequired(conn_slots_max, upstream_slots_max, 0, 1, health_probe_concurrency_max, 0, 0, 0),
+        fdsRequired(conn_slots_max, upstream_slots_max, 0, 1, health_probe_concurrency_max, 0, 0, 0, 0),
     );
-    try std.testing.expect(fdsRequired(conn_slots_max, upstream_slots_max, 0, 1, health_probe_concurrency_max, 0, 0, 0) <= 65536);
+    try std.testing.expect(fdsRequired(conn_slots_max, upstream_slots_max, 0, 1, health_probe_concurrency_max, 0, 0, 0, 0) <= 65536);
     // The out-of-box side of this is pinned by "the default deployment is
     // lean" below, not restated here.
 }
@@ -2882,7 +2938,14 @@ test "budgets: the default deployment is lean" {
     // ceiling — operators opt up through `limits` (§5). One listener.
     // With the one file sink a config can name included: the lean line
     // holds whether or not the access log writes to a file.
-    try std.testing.expect(fdsRequired(conn_slots_default, upstream_slots_default, 1, 1, 1, 0, 0, 0) < 4096);
+    try std.testing.expect(fdsRequired(conn_slots_default, upstream_slots_default, 1, 1, 1, 0, 0, 0, 1) < 4096);
+    // A certificate's file is read between other things, as the log's
+    // reopen is, so beside a file sink it costs nothing more (#538).
+    const plain = fdsRequired(conn_slots_default, upstream_slots_default, 1, 0, 1, 0, 0, 0, 0);
+    const sink = fdsRequired(conn_slots_default, upstream_slots_default, 1, 1, 1, 0, 0, 0, 0);
+    try std.testing.expectEqual(plain + 1, fdsRequired(conn_slots_default, upstream_slots_default, 1, 0, 1, 0, 0, 0, 1));
+    try std.testing.expectEqual(plain + 2, sink);
+    try std.testing.expectEqual(sink, fdsRequired(conn_slots_default, upstream_slots_default, 1, 1, 1, 0, 0, 0, 1));
     try std.testing.expect(
         completionQueueDepthFor(conn_slots_default, 0, 1, 1, 0, 0, 0, cq_fill_eighths_default) <
             completion_queue_entries,
@@ -2907,7 +2970,7 @@ test "budgets: conn slots sit at the completion-queue ceiling" {
     const one_more = (conn_slots_max + 1) * (conn_ops_max + stream_ops_max) +
         2 * admin_listeners +
         admin_conns * admin_conn_ops_max + access_log_ops_max +
-        health_probe_concurrency_max * health_probe_ops_max + 1 + 1 + 1 + 1;
+        health_probe_concurrency_max * health_probe_ops_max + 1 + 1 + 1 + 1 + 1;
     try std.testing.expect(one_more > @divExact(completion_queue_entries, 8) * cq_fill_eighths_default);
 }
 

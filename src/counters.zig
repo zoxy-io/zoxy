@@ -948,6 +948,16 @@ pub const Counters = struct {
     /// and on a listener holding both kinds, the clients that could not
     /// verify the ECDSA certificate, which says when the RSA one can go.
     tls_rsa_signed: Value = Value.init(0),
+    /// Certificates renewed while serving (#538): the pair's files changed,
+    /// and what they hold passed every check a start makes. Handshakes
+    /// begun since are shown it.
+    tls_certificates_renewed: Value = Value.init(0),
+    /// Renewals refused (#538): a file that cannot be read, a chain that
+    /// does not parse, a key that is not the certificate's. The old
+    /// certificate keeps serving until it expires, so this rising without
+    /// the one above following is the alert to set. One or two beside a
+    /// renewal that took is a tool writing the two files one at a time.
+    tls_certificate_renewals_refused: Value = Value.init(0),
     /// Sealing keys replaced (#202). Rotation is driven from the seal, so
     /// this counts intervals *that saw traffic* — a proxy idle across one
     /// rotates once, at its next handshake, and that is the intended
