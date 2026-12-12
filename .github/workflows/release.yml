@@ -240,6 +240,10 @@ jobs:
     name: publish release
     needs: build
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      dry: ${{ steps.ver.outputs.dry }}
+      latest: ${{ steps.ver.outputs.latest }}
     steps:
       # A real release builds the tag. A dispatch would otherwise default to
       # the branch it was launched from, building one commit and then labelling
@@ -532,3 +536,104 @@ jobs:
             cat dist/SHA256SUMS.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # The container image: the two Linux binaries `build` made and checked,
+  # in an image that adds nothing (Dockerfile). Nothing is compiled here, so
+  # the image and the tarball of one release hold the same bytes.
+  #
+  # A job of its own, after the release: an image that fails leaves a
+  # complete release behind it and is re-run alone.
+  image:
+    name: container image
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/zoxy-io/zoxy
+      VERSION: ${{ needs.publish.outputs.version }}
+      LATEST: ${{ needs.publish.outputs.latest }}
+    steps:
+      # For the Dockerfile; the same ref as the jobs above, for their reason.
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.inputs.dry_run == 'true' && github.ref || (github.event.inputs.tag || github.ref) }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: zoxy-*-linux
+          path: staging
+          merge-multiple: true
+
+      # Docker names architectures its own way, and the Dockerfile copies
+      # from a directory per name.
+      - name: Stage the binaries
+        run: |
+          set -euo pipefail
+          for pair in x86_64:amd64 aarch64:arm64; do
+            mkdir -p "image/${pair#*:}"
+            tar xzf "staging/zoxy-$VERSION-${pair%%:*}-linux.tar.gz" -C "image/${pair#*:}" zoxy
+          done
+          file image/*/zoxy
+
+      # What this runner can execute, before anything is pushed: the image
+      # starts as its own user on a read-only root and is the version being
+      # released. That the binary serves is the build job's check, on the
+      # same bytes.
+      - name: Check the image
+        run: |
+          set -euo pipefail
+          docker build -f Dockerfile -t zoxy:check image
+          reported=$(docker run --rm --read-only --cap-drop ALL zoxy:check --version)
+          echo "image: $reported"
+          case "$reported" in
+            *"$VERSION"*) ;;
+            *) echo "::error::image reports '$reported', expected $VERSION"; exit 1 ;;
+          esac
+
+      # Both platforms under one tag. Only COPY runs, so the arm64 half
+      # needs no emulation; the builder is for the multi-platform index,
+      # which the default one cannot write. `latest` follows the release's
+      # own rule, so a maintenance release never moves it.
+      - name: Build both platforms, and push a real release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRY: ${{ needs.publish.outputs.dry }}
+        run: |
+          set -euo pipefail
+          docker buildx create --name release --use
+          tags=(--tag "$IMAGE:$VERSION")
+          if [ "$LATEST" = "true" ]; then tags+=(--tag "$IMAGE:latest"); fi
+          # As above: only an explicit 'false' publishes.
+          output=(--output type=cacheonly)
+          if [ "$DRY" = "false" ]; then
+            docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<< "$GH_TOKEN"
+            output=(--push)
+          fi
+          docker buildx build -f Dockerfile \
+            --platform linux/amd64,linux/arm64 \
+            --provenance=false \
+            --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --label "org.opencontainers.image.licenses=MIT" \
+            "${tags[@]}" "${output[@]}" image
+
+      # As anyone would pull it: signed out, and for both platforms. GHCR
+      # creates a package private, and only an owner can open it, in the
+      # package's settings. Until then every pull is refused, which a push
+      # that succeeded does not show.
+      - name: Verify the image was published
+        if: needs.publish.outputs.dry != 'true'
+        run: |
+          set -euo pipefail
+          docker logout ghcr.io
+          if ! docker buildx imagetools inspect "$IMAGE:$VERSION" --raw > index.json; then
+            echo "::error::$IMAGE:$VERSION cannot be pulled anonymously. If the package is private, make it public in its settings and re-run this job."
+            exit 1
+          fi
+          for arch in amd64 arm64; do
+            jq -e --arg arch "$arch" '.manifests | any(.platform.architecture == $arch)' index.json > /dev/null \
+              || { echo "::error::$IMAGE:$VERSION has no linux/$arch"; exit 1; }
+          done
+          echo "$IMAGE:$VERSION published for amd64 and arm64"
