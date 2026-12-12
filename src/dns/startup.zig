@@ -83,8 +83,8 @@ fn resolveName(
     var found: std.ArrayList(IpAddress) = .empty;
     var reason: Reason = .no_address;
     for (types) |record_type| {
-        var room: [constants.dns_addresses_max]IpAddress = undefined;
-        const answer = ask(io, resolver, name, record_type, room[0..addresses_max]);
+        var room: [constants.dns_reply_addresses_max]IpAddress = undefined;
+        const answer = ask(io, resolver, name, record_type, &room);
         const reply = switch (answer) {
             .reply => |reply| reply,
             .failed => |failed| {
@@ -92,12 +92,15 @@ fn resolveName(
                 continue;
             },
         };
-        const addresses = room[0..reply.count];
-        dns_endpoints.sortAddresses(addresses);
-        for (addresses) |address| {
-            const repeated = found.items.len >= 1 and found.items[found.items.len - 1].eql(&address);
-            if (!repeated) try found.append(arena, address);
+        assert(reply.dropped == 0);
+        const taken = dns_endpoints.takeFirst(room[0..reply.count], addresses_max);
+        if (taken.cut()) {
+            // The only notice a start gives: serving, it is a counter.
+            std.debug.print("zoxy: {s}:{d} has {d} {s} addresses; the first {d} are used (dns.addresses_max)\n", .{
+                name.host, name.port, taken.offered, record_type.familyText(), taken.count,
+            });
         }
+        try found.appendSlice(arena, room[0..taken.count]);
     }
     if (found.items.len == 0) {
         std.debug.print("zoxy: cannot resolve '{s}': {s}\n", .{ name.host, reason.text() });

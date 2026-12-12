@@ -278,6 +278,25 @@ test "resolver: an answer past `addresses_max` keeps the first in address order 
     try std.testing.expect(scenario.counter("dns_answers_truncated") >= 1);
 }
 
+test "resolver: an answer past `addresses_max` in another order is the same set (#537)" {
+    // Four addresses, the order turned at every phase: room for two.
+    const scenario = try runScenario(&.{
+        .seed = 4823,
+        .phases = &.{
+            .{ .from_ns = 0, .addresses = &.{ ip("10.0.0.6:1"), ip("10.0.0.5:1"), ip("10.0.0.4:1"), ip("10.0.0.3:1") } },
+            .{ .from_ns = 300 * std.time.ns_per_ms, .addresses = &.{ ip("10.0.0.5:1"), ip("10.0.0.3:1"), ip("10.0.0.6:1"), ip("10.0.0.4:1") } },
+            .{ .from_ns = 600 * std.time.ns_per_ms, .addresses = &.{ ip("10.0.0.4:1"), ip("10.0.0.6:1"), ip("10.0.0.3:1"), ip("10.0.0.5:1") } },
+        },
+        .addresses_max = 2,
+    }, 900);
+    defer endScenario(scenario);
+    try scenario.expectLive(&.{ ip("10.0.0.3:9000"), ip("10.0.0.4:9000") });
+    try std.testing.expect(scenario.counter("dns_answers_truncated") >= 3);
+    // The startup address gave way to the first answer, and nothing moved
+    // after that.
+    try std.testing.expectEqual(@as(u64, 1), scenario.counter("dns_updates_applied"));
+}
+
 test "resolver: every nameserver failing keeps the set, and the round asks again at the floor (#481)" {
     const scenario = try runScenario(&.{
         .seed = 4821,

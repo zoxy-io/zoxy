@@ -10,7 +10,7 @@
 //! type; it asks nothing else, and is told nothing.
 //!
 //! The harness moves the name (`move`): from then on it answers with the
-//! second address, and the gate watches the proxy follow.
+//! second set of addresses, and the gate watches the proxy follow.
 
 const std = @import("std");
 
@@ -32,9 +32,12 @@ const header_bytes = 12;
 /// The question's name, type and class, as a reply echoes them.
 const question_bytes = host_wire.len + 4;
 const type_a: u16 = 1;
-/// A reply: the header, the question, and one A record whose owner points
-/// back at the question's name.
-const reply_bytes_max = header_bytes + question_bytes + 16;
+/// An A record whose owner points back at the question's name.
+const record_bytes = 16;
+/// Addresses one answer gives, at most.
+pub const addresses_max = 2;
+/// A reply: the header, the question, and an A record per address.
+const reply_bytes_max = header_bytes + question_bytes + addresses_max * record_bytes;
 
 comptime {
     assert(host_wire.len == host.len + 2);
@@ -45,16 +48,19 @@ pub const Nameserver = struct {
     socket: Io.net.Socket,
     /// The kernel-assigned port, read back after the bind.
     port: u16,
-    /// The name's IPv4 address before `move` and after it.
-    before: [4]u8,
-    after: [4]u8,
+    /// The name's IPv4 addresses before `move` and after it, in the
+    /// order a reply lists them.
+    before: []const [4]u8,
+    after: []const [4]u8,
     moved: std.atomic.Value(bool),
     stopping: std.atomic.Value(bool),
     /// Queries answered, for the leg's own failure text.
     answered: std.atomic.Value(u32),
     group: Io.Group,
 
-    pub fn start(nameserver: *Nameserver, io: Io, before: [4]u8, after: [4]u8) !void {
+    pub fn start(nameserver: *Nameserver, io: Io, before: []const [4]u8, after: []const [4]u8) !void {
+        assert(before.len >= 1 and before.len <= addresses_max);
+        assert(after.len >= 1 and after.len <= addresses_max);
         nameserver.io = io;
         nameserver.before = before;
         nameserver.after = after;
@@ -96,18 +102,19 @@ fn serveTask(nameserver: *Nameserver) void {
     while (true) {
         const incoming = nameserver.socket.receive(nameserver.io, &buffer) catch return;
         if (nameserver.stopping.load(.acquire)) return;
-        const address = if (nameserver.moved.load(.acquire)) nameserver.after else nameserver.before;
-        const answered = answer(incoming.data, &address, &reply_buffer) orelse continue;
+        const addresses = if (nameserver.moved.load(.acquire)) nameserver.after else nameserver.before;
+        const answered = answer(incoming.data, addresses, &reply_buffer) orelse continue;
         nameserver.socket.send(nameserver.io, &incoming.from, answered) catch continue;
         _ = nameserver.answered.fetchAdd(1, .monotonic);
     }
 }
 
 /// The reply to `query`, or null when it is no query for `host`: an A
-/// record of `address`, or no record for another type. zoxy's queries carry an EDNS0 record after
-/// the question, which this reply does not echo — RFC 6891 lets a server
-/// that does not speak EDNS0 answer without one.
-fn answer(query: []const u8, address: *const [4]u8, buffer: *[reply_bytes_max]u8) ?[]const u8 {
+/// record per address, or no record for another type. zoxy's queries
+/// carry an EDNS0 record after the question, which this reply does not
+/// echo — RFC 6891 lets a server that does not speak EDNS0 answer without
+/// one.
+fn answer(query: []const u8, addresses: []const [4]u8, buffer: *[reply_bytes_max]u8) ?[]const u8 {
     if (query.len < header_bytes) return null;
     // QR clear, and one question.
     if (query[2] & 0x80 != 0) return null;
@@ -118,7 +125,7 @@ fn answer(query: []const u8, address: *const [4]u8, buffer: *[reply_bytes_max]u8
     const record_type = std.mem.readInt(u16, question[host_wire.len..][0..2], .big);
     const echoed = question[0..question_bytes];
     if (record_type != type_a) return reply(query[0..2], 0, echoed, buffer);
-    return replyWithAddress(query[0..2], echoed, address, buffer);
+    return replyWithAddresses(query[0..2], echoed, addresses, buffer);
 }
 
 /// A header and `question` echoed, no answer.
@@ -134,14 +141,17 @@ fn reply(id: *const [2]u8, rcode: u8, question: []const u8, buffer: *[reply_byte
     return buffer[0 .. header_bytes + question.len];
 }
 
-fn replyWithAddress(id: *const [2]u8, question: []const u8, address: *const [4]u8, buffer: *[reply_bytes_max]u8) []const u8 {
+fn replyWithAddresses(id: *const [2]u8, question: []const u8, addresses: []const [4]u8, buffer: *[reply_bytes_max]u8) []const u8 {
     assert(question.len == question_bytes);
+    assert(addresses.len >= 1 and addresses.len <= addresses_max);
     const head = reply(id, 0, question, buffer);
-    std.mem.writeInt(u16, buffer[6..8], 1, .big); // one answer
-    const record = buffer[head.len..][0..16];
-    // The owner, a pointer to the question's name at the header's end;
-    // type A, class IN, TTL 0, four octets of address.
-    record.* = .{ 0xc0, header_bytes, 0, 1, 0, 1, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0 };
-    @memcpy(record[12..16], address);
-    return buffer[0 .. head.len + record.len];
+    std.mem.writeInt(u16, buffer[6..8], @intCast(addresses.len), .big);
+    for (addresses, 0..) |*address, index| {
+        const record = buffer[head.len + index * record_bytes ..][0..record_bytes];
+        // The owner, a pointer to the question's name at the header's end;
+        // type A, class IN, TTL 0, four octets of address.
+        record.* = .{ 0xc0, header_bytes, 0, 1, 0, 1, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0 };
+        @memcpy(record[12..16], address);
+    }
+    return buffer[0 .. head.len + addresses.len * record_bytes];
 }

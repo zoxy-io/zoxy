@@ -1344,7 +1344,9 @@ nameservers for every followed name that states no addresses
 the resolver uses once serving, so the set a cluster starts with and
 every later set come from one source — never from the system resolver's
 hosts file or search domains. A name that no nameserver gives an address
-stops the start. `config.resolve` then sees only addresses, and starts
+stops the start. An answer past `addresses_max` is cut as the resolver
+cuts one (`dns/endpoints.zig`'s `takeFirst`), and the start says so on
+stderr. `config.resolve` then sees only addresses, and starts
 the cluster from its own and every name's, each address once.
 
 **Room.** zoxy sizes such a cluster's endpoint slots (#428) itself: its
@@ -1381,7 +1383,10 @@ other error RCODE, moves on to the next nameserver; past the last one,
 the query fails for this round and keeps the addresses it had. NXDOMAIN
 and a truncated answer fail the query at once. A NOERROR answer replaces
 the query's addresses — sorted, each once, the first `addresses_max` kept
-(`dns_answers_truncated`) — and an answer with no records empties them. A
+(`dns_answers_truncated`) — and an answer with no records empties them.
+The reply is read into room for every address one can carry
+(`dns_reply_addresses_max`), so the first are chosen from all of them: a
+server that shuffles its replies, as CoreDNS does, still gives one set. A
 CNAME chain that ends at no record is the server's failure, not an empty
 name, and moves on to the next nameserver.
 
@@ -2457,7 +2462,8 @@ Its legs cover:
   which a start must also fail, with the reason the check gave (#536);
 - the loop watchdog;
 - a cluster that follows a name the harness's own nameserver answers
-  over real UDP: the start resolves it, a request reaches the origin,
+  over real UDP: the start resolves it, keeping the first in address
+  order of an answer past `addresses_max`, a request reaches the origin,
   the name moves, and the proxy takes one new set and drains (#481).
 
 The gate runs twice: against the default build, and against the
