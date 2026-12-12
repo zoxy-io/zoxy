@@ -79,7 +79,7 @@ pub fn Resolver(comptime runtime: Runtime) type {
         /// One cluster's set as a round builds it: sized for the widest.
         set: []SetEndpoint,
         /// One reply's addresses, read before the reply is believed.
-        reply_room: [constants.dns_addresses_max]IpAddress,
+        reply_room: [constants.dns_reply_addresses_max]IpAddress,
         timer: IoType.Completion,
         timer_cancel: IoType.Completion,
         timer_armed: bool,
@@ -710,28 +710,16 @@ pub fn Resolver(comptime runtime: Runtime) type {
             assert(query.waiting);
             assert(reply.outcome == .answered);
             resolver.server.counters.increment("dns_answered");
-            const answered = resolver.reply_room[0..reply.count];
-            dns_endpoints.sortAddresses(answered);
-            // Sorted, so a repeated address is its neighbour; compacted in
-            // place, never past the query's room — and an address left
-            // out for want of it is what the truncation counts, not a
-            // record the reply merely repeated.
-            var unique: u16 = 0;
-            var truncated = reply.dropped != 0;
-            for (answered) |address| {
-                if (unique >= 1 and dns_endpoints.orderAddresses(&resolver.reply_room[unique - 1], &address) == .eq) continue;
-                if (unique == query.addresses.len) {
-                    truncated = true;
-                    continue;
-                }
-                resolver.reply_room[unique] = address;
-                unique += 1;
-            }
-            assert(unique <= query.addresses.len);
-            if (truncated) resolver.server.counters.increment("dns_answers_truncated");
-            if (resolver.changes(query, resolver.reply_room[0..unique])) resolver.rounds[query.round].dirty = true;
-            @memcpy(query.addresses[0..unique], resolver.reply_room[0..unique]);
-            query.addresses_count = unique;
+            // Room for every address a reply can carry, so the first are
+            // chosen from all of them.
+            assert(reply.dropped == 0);
+            const taken = dns_endpoints.takeFirst(resolver.reply_room[0..reply.count], @intCast(query.addresses.len));
+            assert(taken.count <= query.addresses.len);
+            if (taken.cut()) resolver.server.counters.increment("dns_answers_truncated");
+            const addresses = resolver.reply_room[0..taken.count];
+            if (resolver.changes(query, addresses)) resolver.rounds[query.round].dirty = true;
+            @memcpy(query.addresses[0..taken.count], addresses);
+            query.addresses_count = taken.count;
             query.ttl_s = reply.ttl_s;
             query.waiting = false;
             resolver.settle(query, true, now_ns);

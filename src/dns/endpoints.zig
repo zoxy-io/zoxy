@@ -37,6 +37,47 @@ pub fn orderAddresses(a: *const IpAddress, b: *const IpAddress) std.math.Order {
     return std.math.order(a.getPort(), b.getPort());
 }
 
+/// What `takeFirst` kept of an answer.
+pub const Taken = struct {
+    /// The addresses kept, at the front.
+    count: u16,
+    /// The addresses the answer gave, each counted once.
+    offered: u16,
+
+    pub fn cut(taken: *const Taken) bool {
+        assert(taken.count <= taken.offered);
+        return taken.count < taken.offered;
+    }
+};
+
+/// Sort `addresses` and keep each once, the first `room` of them: what a
+/// cluster takes of an answer longer than its `addresses_max`. Chosen in
+/// address order and not the reply's, which a server may shuffle each
+/// time it is asked: the same answer must give the same set, at startup
+/// as at every refresh. A repeat is not an address left out.
+pub fn takeFirst(addresses: []IpAddress, room: u16) Taken {
+    assert(room >= 1);
+    assert(addresses.len <= std.math.maxInt(u16));
+    sortAddresses(addresses);
+    // Sorted, so a repeat is its neighbour; compacted in place.
+    var taken: Taken = .{ .count = 0, .offered = 0 };
+    var previous: ?IpAddress = null;
+    for (addresses) |address| {
+        if (previous) |*held| {
+            if (orderAddresses(held, &address) == .eq) continue;
+        }
+        previous = address;
+        taken.offered += 1;
+        if (taken.count == room) continue;
+        addresses[taken.count] = address;
+        taken.count += 1;
+    }
+    assert(taken.count <= room);
+    assert(taken.count <= taken.offered);
+    assert((taken.count == 0) == (addresses.len == 0));
+    return taken;
+}
+
 comptime {
     // The family order above rests on the tag's: IPv4's tag first.
     assert(@backingInt(IpAddress.Family.ip4) < @backingInt(IpAddress.Family.ip6));
@@ -100,6 +141,38 @@ test "sortAddresses: IPv4 first, then octets, then port" {
     try std.testing.expect(addresses[1].eql(&testAddress("10.0.0.1:81")));
     try std.testing.expect(addresses[2].eql(&testAddress("10.0.0.2:80")));
     try std.testing.expect(addresses[3].eql(&testAddress("[::1]:80")));
+}
+
+test "takeFirst: the first in address order, whatever order the answer came in (#537)" {
+    const sorted = [_]IpAddress{
+        testAddress("10.0.0.1:80"),
+        testAddress("10.0.0.2:80"),
+        testAddress("10.0.0.3:80"),
+        testAddress("10.0.0.4:80"),
+    };
+    var prng = std.Random.DefaultPrng.init(537);
+    for (0..32) |_| {
+        var answer = sorted;
+        prng.random().shuffle(IpAddress, &answer);
+        const taken = takeFirst(&answer, 2);
+        try std.testing.expectEqual(Taken{ .count = 2, .offered = 4 }, taken);
+        try std.testing.expect(taken.cut());
+        for (answer[0..2], sorted[0..2]) |*kept, *expected| try std.testing.expect(kept.eql(expected));
+    }
+}
+
+test "takeFirst: a repeat is neither kept twice nor counted as left out" {
+    var answer = [_]IpAddress{
+        testAddress("10.0.0.2:80"),
+        testAddress("10.0.0.1:80"),
+        testAddress("10.0.0.2:80"),
+    };
+    const taken = takeFirst(&answer, 2);
+    try std.testing.expectEqual(Taken{ .count = 2, .offered = 2 }, taken);
+    try std.testing.expect(!taken.cut());
+    try std.testing.expect(answer[0].eql(&testAddress("10.0.0.1:80")));
+    try std.testing.expect(answer[1].eql(&testAddress("10.0.0.2:80")));
+    try std.testing.expectEqual(Taken{ .count = 0, .offered = 0 }, takeFirst(&.{}, 2));
 }
 
 test "mergeDuplicates: one address kept once, its strongest claim winning" {

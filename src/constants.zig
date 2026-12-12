@@ -631,6 +631,13 @@ pub const dns_refresh_ms_max: u32 = 86_400_000;
 pub const dns_addresses_max_default: u16 = 16;
 pub const dns_addresses_max: u16 = 64;
 
+/// Address records one reply can carry: after the header, each is at
+/// least a one-octet owner (the root, which a CNAME may name), ten octets
+/// of type, class, TTL and length, and an A record's four. A reply is read into this much room, so the
+/// first `addresses_max` are chosen from all of it: room for fewer would
+/// take whichever came first in a reply its server shuffles.
+pub const dns_reply_addresses_max: u16 = (dns_message_bytes_max - 12) / (1 + 10 + 4);
+
 /// CNAMEs one reply may chain through before its addresses (#481). A
 /// longer chain is refused as malformed rather than followed: a resolver
 /// flattens real chains far shorter than this.
@@ -654,6 +661,7 @@ comptime {
     assert(dns_addresses_max_default <= dns_addresses_max);
     // Every address of a full reply fits the room a reply has.
     assert(@as(u32, dns_addresses_max) * 16 < dns_message_bytes_max);
+    assert(dns_addresses_max <= dns_reply_addresses_max);
 }
 
 /// Upper bound on one chunk-size line (hex size, extensions, CRLF) in a

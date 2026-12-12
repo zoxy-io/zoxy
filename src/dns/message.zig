@@ -34,6 +34,15 @@ pub const RecordType = enum(u16) {
         };
     }
 
+    /// The family its addresses are in, as a message to the operator
+    /// names it.
+    pub fn familyText(record_type: RecordType) []const u8 {
+        return switch (record_type) {
+            .a => "IPv4",
+            .aaaa => "IPv6",
+        };
+    }
+
     /// The record type an address is answered in: A for IPv4, AAAA for
     /// IPv6. The one place the family fork is written, for the resolver
     /// and the responder alike.
@@ -570,6 +579,32 @@ test "readReply: past the room, addresses are counted and not written" {
     const reply = try testExchange(&answer, .a, &room);
     try std.testing.expectEqual(@as(u16, 2), reply.count);
     try std.testing.expectEqual(@as(u16, 1), reply.dropped);
+}
+
+test "readReply: the fullest reply a datagram can carry drops no address (#537)" {
+    // The question `a`, a CNAME from it to the root, then A records the
+    // root owns in one octet each: the densest a reply can be packed.
+    const head = [_]u8{
+        0, 7,   0x81, 0x80, 0, 1, 0, 0,    0,  0, 0, 0,
+        1, 'a', 0,    0,    1, 0, 1, 0xc0, 12, 0, 5, 0,
+        1, 0,   0,    0,    9, 0, 1, 0,
+    };
+    const record_bytes = 1 + record_fixed_bytes + 4;
+    const records = (constants.dns_message_bytes_max - head.len) / record_bytes;
+    var bytes: [constants.dns_message_bytes_max]u8 = undefined;
+    @memcpy(bytes[0..head.len], &head);
+    std.mem.writeInt(u16, bytes[6..8], records + 1, .big);
+    for (0..records) |index| {
+        const record = bytes[head.len + index * record_bytes ..][0..record_bytes];
+        record.* = .{ 0, 0, 1, 0, 1, 0, 0, 0, 9, 0, 4, 10, 0, 0, @intCast(index) };
+    }
+    var room: [constants.dns_reply_addresses_max]IpAddress = undefined;
+    const reply = try readReply(bytes[0 .. head.len + records * record_bytes], 7, "a", .a, 80, &room);
+    try std.testing.expectEqual(Outcome.answered, reply.outcome);
+    try std.testing.expectEqual(@as(u16, records), reply.count);
+    try std.testing.expectEqual(@as(u16, 0), reply.dropped);
+    // More than a cluster may take, so what it takes is a choice.
+    try std.testing.expect(reply.count > constants.dns_addresses_max);
 }
 
 test "readReply: a reply that is not the query's is refused" {

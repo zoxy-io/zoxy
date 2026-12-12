@@ -1745,9 +1745,12 @@ load balancer whose addresses rotate, a failover record.
   DNS server, as you would any client.
 - **Room.** `addresses_max` (16 by default, at most 64) caps one name's
   addresses in each family; an answer with more keeps the first in
-  address order. The cluster's endpoint tables hold twice that for each
-  name and family, so a whole new set fits while the old one drains. The
-  banner prices the tables, and the resolver as `dns resolver`.
+  address order, however the server orders its replies. A start that
+  leaves some out says so on stderr: `zoxy: api.internal:8080 has 20 IPv4
+  addresses; the first 16 are used (dns.addresses_max)`. The cluster's
+  endpoint tables hold twice that for each name and family, so a whole
+  new set fits while the old one drains. The banner prices the tables,
+  and the resolver as `dns resolver`.
 - **Not beside** a `unix:` endpoint in the same cluster.
 
 The resolver's counters: `dns_queries_sent`, each query ending in one of

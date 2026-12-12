@@ -2564,8 +2564,11 @@ fn loopWatchdogPassed(arena: std.mem.Allocator, io: Io, zoxy_path: []const u8) !
 /// Where the followed name points (#481): the origin, on the harness's
 /// loopback, until the leg moves it to an address nothing listens at —
 /// which nothing dials, since the leg sends no request after the move.
-const dns_before = [4]u8{ 127, 0, 0, 1 };
-const dns_after = [4]u8{ 127, 0, 0, 2 };
+/// The config takes one address of an answer, and the first answer gives
+/// two, the later one first: a proxy that cut it in the reply's order
+/// would start at an address nothing listens at (#537).
+const dns_before = [_][4]u8{ .{ 127, 0, 0, 3 }, .{ 127, 0, 0, 1 } };
+const dns_after = [_][4]u8{.{ 127, 0, 0, 2 }};
 
 /// How long the leg waits for the proxy to follow the moved name: twenty
 /// refresh floors of its config, scraped every 25 ms.
@@ -2573,12 +2576,13 @@ const dns_follow_attempts_max: u32 = 80;
 
 /// #481's leg: a proxy whose cluster follows `dns_module.host`, answered
 /// by this harness's own nameserver. Its start asks the nameserver and
-/// names the answer on stderr; a request then reaches the origin through
-/// it; the name moves, and the proxy follows within a few refreshes, the
-/// counters saying so; and it drains cleanly with its resolver running.
+/// names the answer on stderr, and what it left out; a request then
+/// reaches the origin through it; the name moves, and the proxy follows
+/// within a few refreshes, the counters saying so; and it drains cleanly
+/// with its resolver running.
 fn dnsLegPassed(arena: std.mem.Allocator, io: Io, zoxy_path: []const u8) !bool {
     var nameserver: dns_module.Nameserver = undefined;
-    try nameserver.start(io, dns_before, dns_after);
+    try nameserver.start(io, &dns_before, &dns_after);
     defer nameserver.stop();
     const listen_port = try harness_module.reservePort(io);
     const admin_port = try harness_module.reservePort(io);
@@ -2617,7 +2621,11 @@ fn dnsLegPassed(arena: std.mem.Allocator, io: Io, zoxy_path: []const u8) !bool {
         std.debug.print("FAIL: the dns leg's proxy did not drain cleanly\n", .{});
         passed = false;
     }
-    const said = try std.fmt.allocPrint(arena, "zoxy: {s}:{d} is 127.0.0.1:{d}\n", .{ dns_module.host, origin.port, origin.port });
+    const said = try std.fmt.allocPrint(
+        arena,
+        "zoxy: {0s}:{1d} has 2 IPv4 addresses; the first 1 are used (dns.addresses_max)\nzoxy: {0s}:{1d} is 127.0.0.1:{1d}\n",
+        .{ dns_module.host, origin.port },
+    );
     if (!try legLogMentions(arena, io, dns_log_path, said)) {
         std.debug.print("FAIL: the dns leg's proxy did not name its startup answer\n", .{});
         passed = false;
@@ -2681,7 +2689,7 @@ const dns_config_template =
     \\    ],
     \\    "clusters": {{ "follow": {{
     \\        "endpoints": ["{s}:{d}"],
-    \\        "dns": {{ "refresh_min_ms": 100, "refresh_max_ms": 200 }} }} }},
+    \\        "dns": {{ "refresh_min_ms": 100, "refresh_max_ms": 200, "addresses_max": 1 }} }} }},
     \\    "resolver": {{ "nameservers": ["127.0.0.1:{d}"], "timeout_ms": 500 }},
     \\    "admin": {{ "bind": "127.0.0.1:{d}" }}
     \\}}
