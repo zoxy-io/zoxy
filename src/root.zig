@@ -246,6 +246,8 @@ test {
     _ = tls.Engine;
     _ = tls.Tickets;
     _ = @import("tls/alpn.zig");
+    _ = @import("tls/group.zig");
+    _ = @import("tls/key_exchange.zig");
     _ = @import("tls/trust.zig");
     _ = @import("tls/certificate_set.zig");
     _ = @import("tls/OriginClient.zig");

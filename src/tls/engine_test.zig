@@ -13,7 +13,8 @@ const Engine = @import("Engine.zig");
 const certificate_set = @import("certificate_set.zig");
 const trust = @import("trust.zig");
 const zssl = @import("zssl");
-const client_offer = @import("client_offer.zig");
+const group = @import("group.zig");
+const key_exchange = @import("key_exchange.zig");
 
 const assert = std.debug.assert;
 
@@ -127,11 +128,13 @@ const Client = struct {
         verify_schemes: []const zssl.backend.SignatureScheme,
     ) !void {
         assert(verify_schemes.len >= 1);
+        const classical = key_exchange.clientOffer(group.classical_offer, &@as([32]u8, @splat(0x51)));
         client.hs = .init(&.{
             .client_random = @splat(0x52),
-            .key_share_private = client_offer.keySharePrivate(&@as([32]u8, @splat(0x51))),
-            .groups = &client_offer.groups,
-            .key_shares = &client_offer.key_shares,
+            .key_share_private = classical.key_share_private,
+            .retry_key_share_private = classical.retry_key_share_private,
+            .groups = classical.groups,
+            .key_shares = classical.key_shares,
             .server_name = server_name,
             // The fixture is self-signed and what these tests exercise is
             // zoxy's engine, not this client's trust decisions — except
@@ -952,11 +955,13 @@ const QuicBed = struct {
     }
 
     fn connectAs(bed: *QuicBed, server_name: []const u8) void {
+        const classical = key_exchange.clientOffer(group.classical_offer, &@as([32]u8, @splat(0x51)));
         bed.client = zssl.ClientHandshake.init(&.{
             .client_random = @splat(0x52),
-            .key_share_private = client_offer.keySharePrivate(&@as([32]u8, @splat(0x51))),
-            .groups = &client_offer.groups,
-            .key_shares = &client_offer.key_shares,
+            .key_share_private = classical.key_share_private,
+            .retry_key_share_private = classical.retry_key_share_private,
+            .groups = classical.groups,
+            .key_shares = classical.key_shares,
             .server_name = server_name,
             .alpn_protocols = Engine.quic_alpn,
             .certificate_policy = .insecure_no_verification,

@@ -1867,7 +1867,7 @@ test "extension: a consult finds only a cluster in the clear on HTTP/1.1 (#437)"
     const clusters = [_]config_module.Config.Cluster{
         .{ .name = "authz", .endpoints = &endpoints },
         .{ .name = "grpc", .endpoints = &endpoints, .protocol = .h2c },
-        .{ .name = "https", .endpoints = &endpoints, .tls = .{ .server_name = "authz", .anchors = &.{} } },
+        .{ .name = "https", .endpoints = &endpoints, .tls = .{ .server_name = "authz", .anchors = &.{}, .groups = config_module.group.default_offer } },
     };
     const site: PolicySite = .{
         .listener_index = 0,

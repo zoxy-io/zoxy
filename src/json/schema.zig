@@ -375,6 +375,7 @@ fn writeItems(out: *Stringify, comptime Child: type, comptime meta: anytype) Wri
                 switch (meta.items) {
                     .http_method => try writeMethodEnum(out),
                     .alpn_protocol => try writeAlpnEnum(out),
+                    .key_exchange_group => try writeGroupEnum(out),
                 }
             } else {
                 try out.objectField("type");
@@ -528,6 +529,17 @@ fn writeAlpnEnum(out: *Stringify) Writer.Error!void {
     try out.objectField("enum");
     try out.beginArray();
     for (protocols) |protocol| try out.write(protocol.token());
+    try out.endArray();
+}
+
+/// The key-exchange vocabulary as an `"enum"` array of its registry
+/// names, read off `tls/group.zig` as the ALPN one is off `tls/alpn.zig`.
+fn writeGroupEnum(out: *Stringify) Writer.Error!void {
+    const groups = std.enums.values(loader.group.Group);
+    comptime assert(groups.len >= 1);
+    try out.objectField("enum");
+    try out.beginArray();
+    for (groups) |named| try out.write(named.token());
     try out.endArray();
 }
 

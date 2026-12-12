@@ -283,15 +283,13 @@ pub fn Driver(comptime runtime: Runtime) type {
             session.socket = stream.upstream_socket.?;
             var entropy: [64]u8 = undefined;
             server.io.fillRandom(&entropy);
-            // A scalar of zeros is the one x25519 refuses; the stream is
-            // random, so this never moves anything a peer could see.
-            entropy[32] |= 1;
             session.client.start(&.{
                 .protocol = .http1,
                 .server_name = tls.server_name,
                 .anchors = tls.anchors,
+                .groups = tls.groups,
                 .client_random = entropy[0..32].*,
-                .x25519_private = entropy[32..64].*,
+                .key_exchange_seed = entropy[32..64].*,
                 .now_sec = nowSec(server),
             });
             session.phase = .handshaking;

@@ -15,7 +15,8 @@ const std = @import("std");
 const zssl = @import("zssl");
 
 const Engine = @import("Engine.zig");
-const client_offer = @import("client_offer.zig");
+const group = @import("group.zig");
+const key_exchange = @import("key_exchange.zig");
 
 /// A ticket held between two connections, as the TCP test client holds
 /// one: the bytes and the PSK, outliving the session that issued them.
@@ -63,9 +64,15 @@ pub const Config = struct {
     server_name: []const u8,
     /// This client's transport parameters, encoded (RFC 9000 §18).
     transport_parameters: []const u8,
-    /// The client random, then the key share's private half: the caller's
-    /// entropy, so a simulator's seed decides the handshake.
+    /// The client random, then what every key-exchange secret is stretched
+    /// from: the caller's entropy, so a simulator's seed decides the
+    /// handshake.
     seed: [64]u8,
+    /// What the hello offers in `supported_groups`, most preferred first.
+    /// The hybrid's share does not fit one Initial datagram beside the
+    /// rest of the hello, so offering it first is how a gate sends a
+    /// ClientHello across two (RFC 9001 §4.3).
+    groups: []const u16 = group.classical_offer,
     /// The suites the hello offers, in preference order. The server picks
     /// from these alone, so offering one keys the session under it: what
     /// a gate sweeps ChaCha20-Poly1305 and AES-256-GCM through, which the
@@ -88,11 +95,13 @@ pub fn init(client: *QuicClient, config: *const Config, sink: *const Engine.Quic
     client.resumed = false;
     client.server_key_bytes = 0;
     client.suite = null;
+    const offer = key_exchange.clientOffer(config.groups, config.seed[32..64]);
     client.hs = zssl.ClientHandshake.init(&.{
         .client_random = config.seed[0..32].*,
-        .key_share_private = client_offer.keySharePrivate(config.seed[32..64]),
-        .groups = &client_offer.groups,
-        .key_shares = &client_offer.key_shares,
+        .key_share_private = offer.key_share_private,
+        .retry_key_share_private = offer.retry_key_share_private,
+        .groups = offer.groups,
+        .key_shares = offer.key_shares,
         .server_name = config.server_name,
         .alpn_protocols = Engine.quic_alpn,
         .certificate_policy = .leaf_signature,

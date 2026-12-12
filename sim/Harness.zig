@@ -4319,8 +4319,7 @@ fn startTlsClient(
         // protocol instead is the §6 half-close arriving mid-keep-alive,
         // which nothing else in the sweep produces.
         .close_after_echo = !pairs,
-        .x25519_seed = seeds[0],
-        .p256_seed = seeds[1],
+        .key_exchange_seed = seeds[0],
         .random = seeds[2],
     }) catch unreachable; // Seeded keypairs; the inputs are ours.
     // A fresh session holds nothing yet: whatever ticket this slot's
@@ -4355,8 +4354,7 @@ fn startTlsH2Client(
         .exchange_end = .judged,
         .judge = .{ .context = exchange, .complete = H2Client.judgeComplete },
         .close_after_echo = true,
-        .x25519_seed = seeds[0],
-        .p256_seed = seeds[1],
+        .key_exchange_seed = seeds[0],
         .random = seeds[2],
     }) catch unreachable; // Seeded keypairs; the inputs are ours.
     assert(client.capturedTicket() == null);

@@ -13,7 +13,8 @@ const std = @import("std");
 const constants = @import("../constants.zig");
 
 const Credentials = @import("Credentials.zig");
-const client_offer = @import("client_offer.zig");
+const group = @import("group.zig");
+const key_exchange = @import("key_exchange.zig");
 const heap_mod = @import("libcrypto_heap.zig");
 const zssl = @import("zssl");
 
@@ -122,28 +123,39 @@ const plateau_rsa_handshakes: u8 = 64;
 const rsa4096_cert_pem = @embedFile("testdata/rsa4096-cert.pem");
 const rsa4096_key_pem = @embedFile("testdata/rsa4096-key.pem");
 
-/// One full in-memory handshake, raw zssl both sides. Its own function so
-/// the plateau check above can run it repeatedly — every buffer here is a
-/// local, so a handshake's whole libcrypto footprint is freed on return.
+/// One full in-memory handshake, raw zssl both sides, x25519 alone. Its
+/// own function so the plateau check above can run it repeatedly — every
+/// buffer here is a local, so a handshake's whole libcrypto footprint is
+/// freed on return.
 fn handshake(credentials: *const Credentials) !void {
+    const x25519 = group.Group.x25519.wire();
+    const settled = try handshakeOffering(credentials, group.classical_offer, &.{x25519});
+    assert(settled == x25519);
+}
+
+/// The same, the client offering `offered` and the server taking `taken`:
+/// the group they settled on.
+fn handshakeOffering(credentials: *const Credentials, offered: []const u16, taken: []const u16) !u16 {
     var server_reassembly: [16 * 1024]u8 = undefined;
     var server_flight: [zssl.Credentials.chain_bytes_max + 1024]u8 = undefined;
     var server: zssl.ServerHandshake = .init(&.{
         .credentials = &credentials.inner,
         .server_random = @splat(0x43),
         .key_share_private = @splat(0x42),
-        .groups = &.{zssl.client_hello.group_x25519},
+        .groups = taken,
         .reassembly = &server_reassembly,
         .flight = &server_flight,
     });
     defer server.deinit();
 
     var client_reassembly: [16 * 1024]u8 = undefined;
+    const offer = key_exchange.clientOffer(offered, &@as([32]u8, @splat(0x51)));
     var client: zssl.ClientHandshake = .init(&.{
         .client_random = @splat(0x52),
-        .key_share_private = client_offer.keySharePrivate(&@as([32]u8, @splat(0x51))),
-        .groups = &client_offer.groups,
-        .key_shares = &client_offer.key_shares,
+        .key_share_private = offer.key_share_private,
+        .retry_key_share_private = offer.retry_key_share_private,
+        .groups = offer.groups,
+        .key_shares = offer.key_shares,
         .server_name = "spike.zoxy.test",
         .certificate_policy = .insecure_no_verification,
         .reassembly = &client_reassembly,
@@ -163,6 +175,30 @@ fn handshake(credentials: *const Credentials) !void {
 
     assert(client.state == .connected);
     assert(server.state == .connected);
+    return client.negotiated().?.group;
+}
+
+test "a hybrid handshake runs on the fixed heap too, and recycles like a classical one" {
+    // The heap is the first test's, installed once for the process; this
+    // one only reads its frontier.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var credentials = try Credentials.load(arena_state.allocator(), cert_pem, key_pem, .{});
+    defer credentials.deinit();
+    const hybrid = group.Group.x25519_mlkem768.wire();
+    try std.testing.expectEqual(hybrid, try handshakeOffering(&credentials, group.default_offer, group.default_offer));
+    const after_first = heap_mod.usedPeak();
+    try std.testing.expect(after_first > 0);
+    // ML-KEM's key objects live for one call each, inside zssl's backend,
+    // so sixteen more hybrid handshakes must cost the frontier nothing...
+    for (0..plateau_handshakes) |_| {
+        try std.testing.expectEqual(hybrid, try handshakeOffering(&credentials, group.default_offer, group.default_offer));
+    }
+    try std.testing.expectEqual(after_first, heap_mod.usedPeak());
+    // ...and the whole frontier, a hybrid working set on top of every
+    // earlier test's, stays inside the base the reservation sets aside
+    // for one-time tables and what sequential handshakes recycle.
+    try std.testing.expect(after_first <= constants.libcrypto_heap_base_bytes);
 }
 
 const Wire = struct {

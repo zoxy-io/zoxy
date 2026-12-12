@@ -501,6 +501,25 @@ Reusing origin connections across clients is sound because they carry no
 client identity: the pool is keyed by cluster and endpoint, and zoxy
 sends no client certificate to origins.
 
+#### Key exchange
+
+The cluster's `tls.groups` is the `supported_groups` offer, from the closed
+vocabulary in `tls/group.zig`. The default is `X25519MLKEM768`, `x25519`,
+`secp256r1`, `secp384r1`. `tls/key_exchange.zig` decides which groups the
+first hello shares: the first, plus the second when the first is the
+hybrid, as browsers send. A server that wants another listed group retries
+the client into it (RFC 8446 §4.1.4), and the client answers because every
+handshake holds a secret back for the retry.
+
+zssl draws no randomness, so every secret arrives from the caller. The
+client draws 32 bytes through the Io seam and stretches them by
+HKDF-Expand over the 288 bytes the shares and the retry could need. The
+seam serves at most 256 bytes a call, and a uniformly random key is what
+HKDF-Expand takes. Each secret then has its top bit cleared and a low bit
+set (`fitSecret`), so a P-256 or P-384 scalar is never zero nor at or past
+the curve's order. zssl uses scalars as given, and without the fitting
+about one P-256 handshake in 2^32 would fail.
+
 ## 5. Memory, budgets and the config
 
 ### The promise

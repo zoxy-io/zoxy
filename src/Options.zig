@@ -37,6 +37,7 @@ const filter = @import("http/filter.zig");
 const parser = @import("http/parser.zig");
 const io = @import("io/io.zig");
 const alpn = @import("tls/alpn.zig");
+const group = @import("tls/group.zig");
 const dns_host = @import("dns/host.zig");
 
 /// The sockets the proxy accepts on; at least one.
@@ -486,7 +487,12 @@ pub const Cluster = struct {
         server_name: []const u8,
         /// The PEM bundle every origin's chain must reach.
         ca_pem: []const u8,
+        /// The key-exchange groups to offer, most preferred first; null
+        /// offers `group.default_offer`, the hybrid first.
+        groups: ?[]const Group = null,
     };
+
+    pub const Group = group.Group;
 };
 
 /// Connection lifecycle deadlines, in milliseconds (§4, §6, §8).

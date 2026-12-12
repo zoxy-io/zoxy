@@ -14,7 +14,8 @@ const std = @import("std");
 const constants = @import("../constants.zig");
 const parser = @import("../http/parser.zig");
 const zssl = @import("zssl");
-const client_offer = @import("client_offer.zig");
+const group = @import("group.zig");
+const key_exchange = @import("key_exchange.zig");
 
 const assert = std.debug.assert;
 
@@ -328,9 +329,14 @@ pub fn TestClient(comptime IoType: type) type {
             scheme_offer: SchemeOffer = .all,
             /// A record to send corrupted, or none.
             corruption: Corruption = .none,
-            /// Seeds for the two keyshares and the client random.
-            x25519_seed: [32]u8 = @splat(0x61),
-            p256_seed: [32]u8 = @splat(0x62),
+            /// What the hello offers in `supported_groups`, most preferred
+            /// first, as wire code points. The classical groups unless a
+            /// gate asks for the hybrid: a gate that is not about key
+            /// exchange should not be paying for ML-KEM.
+            groups: []const u16 = group.classical_offer,
+            /// What every key-exchange secret is stretched from, and the
+            /// client random.
+            key_exchange_seed: [32]u8 = @splat(0x61),
             random: [32]u8 = @splat(0x63),
         };
 
@@ -344,14 +350,16 @@ pub fn TestClient(comptime IoType: type) type {
         ) !void {
             checkOptions(&options);
             client.io = io;
-            // The seed *is* the x25519 scalar, and the offer shares that
-            // group alone (`client_offer.zig`) — so there is no second
-            // keyshare to generate and no fallible keygen on this path.
+            // Every secret comes from the seed (`key_exchange.zig`), and
+            // zssl's keygen cannot fail on one it has fitted — so there is
+            // no fallible keygen on this path.
+            const offer = key_exchange.clientOffer(options.groups, &options.key_exchange_seed);
             client.hs = .init(&.{
                 .client_random = options.random,
-                .key_share_private = client_offer.keySharePrivate(&options.x25519_seed),
-                .groups = &client_offer.groups,
-                .key_shares = &client_offer.key_shares,
+                .key_share_private = offer.key_share_private,
+                .retry_key_share_private = offer.retry_key_share_private,
+                .groups = offer.groups,
+                .key_shares = offer.key_shares,
                 // Empty names nothing: a hello with no `server_name` at all.
                 .server_name = if (options.host_name.len == 0) null else options.host_name,
                 // The fixtures are self-signed, so no chain or name is
