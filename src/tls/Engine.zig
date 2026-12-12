@@ -36,6 +36,8 @@ const zssl = @import("zssl");
 const Credentials = @import("Credentials.zig");
 const Tickets = @import("Tickets.zig");
 const alpn = @import("alpn.zig");
+const group = @import("group.zig");
+const key_exchange = @import("key_exchange.zig");
 const trust = @import("trust.zig");
 const certificate_set = @import("certificate_set.zig");
 const client_hello = @import("../net/client_hello.zig");
@@ -151,9 +153,11 @@ client_cert_refused: bool,
 certificates: []const certificate_set.Choice,
 certificate_chosen: bool,
 chosen_certificate: usize,
-handshake_seed: [32]u8,
+handshake_seed: [key_share_seed_bytes]u8,
 handshake_random: [32]u8,
 handshake_alpn: []const []const u8,
+/// The listener's groups, in its preference order (`Config.groups`).
+handshake_groups: []const u16,
 /// QUIC mode (#449): this endpoint's transport parameters, copied, for
 /// the EncryptedExtensions zssl writes — zero-length when the engine
 /// terminates TLS over TCP instead.
@@ -202,21 +206,18 @@ pub const plaintext_record_bytes_max = zssl.record.plaintext_bytes_max;
 /// tolerating a split is refusing a peer whose MTU chose it.
 const reassembly_bytes: usize = 16 * 1024;
 
-/// The key-exchange groups this server will negotiate, in preference
-/// order — one, because a 32-byte seed is what `Config` carries and
-/// x25519's scalar is exactly that. zssl asserts every entry is a group
-/// it can complete, so a widening here is caught at `init` rather than
-/// at the HelloRetryRequest it would otherwise send and fail to answer.
-const groups_offered = [_]u16{zssl.client_hello.group_x25519};
+/// What `Config.key_share_seed` carries: the server's secret for the
+/// widest group it can settle on, the hybrid's encapsulation randomness
+/// and X25519 scalar. A classical group takes a prefix.
+pub const key_share_seed_bytes = key_exchange.server_secret_bytes;
 
 comptime {
-    // The seed fills the scalar exactly, so the padding `init` writes is
-    // never read: x25519 is the only group offered, and its private half
-    // is the prefix zssl takes.
-    assert(groups_offered.len == 1);
-    const offered = zssl.backend.Group.fromWire(groups_offered[0]).?;
-    assert(offered.serverPrivateBytes() ==
-        @typeInfo(@FieldType(Config, "x25519_seed")).array.len);
+    // The seed is the whole secret, so no group's prefix runs past it.
+    for (std.enums.values(group.Group)) |named| {
+        const known = zssl.backend.Group.fromWire(named.wire()).?;
+        assert(known.serverPrivateBytes() <= key_share_seed_bytes);
+    }
+    assert(key_share_seed_bytes == zssl.backend.group_server_private_bytes_max);
 }
 
 /// Where zssl assembles the server flight before sealing it: the chain
@@ -227,8 +228,12 @@ const flight_scratch_bytes: usize = @max(
 );
 
 /// A ServerHello record, generously: the fixed fields plus the key
-/// share, x25519's 32 bytes — the one group offered (`groups_offered`).
+/// share, up to the hybrid's 1120 bytes of ciphertext and X25519 share.
 const server_hello_bytes_max: usize = 2 * 1024;
+
+comptime {
+    assert(server_hello_bytes_max >= zssl.record.header_bytes + zssl.server_messages.server_hello_bytes_max);
+}
 
 /// The server flight: the certificate chain (bounded at startup by
 /// `tls_cert_chain_bytes_max`) plus CertificateVerify, Finished, framing.
@@ -301,9 +306,10 @@ comptime {
 }
 
 pub const Config = struct {
-    /// Ephemeral X25519 seed — deterministic in the simulator, from
-    /// entropy in production. The engine derives the keypair.
-    x25519_seed: [32]u8,
+    /// The key-exchange secret, for whichever group the hello settles on
+    /// — deterministic in the simulator, from entropy in production.
+    /// zssl derives the keypair, or for the hybrid encapsulates under it.
+    key_share_seed: [key_share_seed_bytes]u8,
     /// ServerHello random (RFC 8446 §4.1.3) — same injection rule.
     random: [32]u8,
     /// This listener's cert chain and signing key. Borrowed, not owned:
@@ -322,6 +328,9 @@ pub const Config = struct {
     /// `tls/alpn.zig` tokens, or empty to negotiate none. Borrowed like
     /// `credentials` — the listener's for the process.
     alpn_protocols: []const []const u8 = &.{},
+    /// The listener's key-exchange groups, most preferred first, as wire
+    /// code points (`tls/group.zig`). Borrowed like `credentials`.
+    groups: []const u16 = group.default_offer,
     /// The listener's #304 client-certificate policy, or null to ask no
     /// client for one. Its anchors are borrowed like `credentials`.
     client_auth: ?ClientAuth = null,
@@ -434,9 +443,13 @@ pub fn init(engine: *Engine, config: *const Config) !void {
     assert(config.client_auth == null or engine.client_anchors.len >= 1);
     assert(config.alpn_protocols.len <= alpn.protocols_max);
     for (config.alpn_protocols) |token| assert(alpn.Protocol.fromToken(token) != null);
-    engine.handshake_seed = config.x25519_seed;
+    assert(config.groups.len >= 1);
+    assert(config.groups.len <= group.groups_max);
+    for (config.groups) |code| assert(group.Group.fromWire(code) != null);
+    engine.handshake_seed = config.key_share_seed;
     engine.handshake_random = config.random;
     engine.handshake_alpn = config.alpn_protocols;
+    engine.handshake_groups = config.groups;
     engine.handshake_client_auth = config.client_auth;
     engine.certificates = config.certificates;
     assert(config.certificates.len != 1);
@@ -467,29 +480,24 @@ pub fn init(engine: *Engine, config: *const Config) !void {
 /// byte, so the restart discards nothing.
 fn startHandshake(engine: *Engine, credentials: *const Credentials) void {
     assert(credentials.chain.len >= 1);
-    // The seed *is* the private scalar: x25519 clamps internally, so
-    // there is no keypair to generate and no failure to shed. That
-    // retires #222's livelock at the source — the fallible P-256 keygen
-    // it lived in is not on this path any more.
-    //
-    // zssl sizes the secret for the widest group it can complete
-    // (X25519MLKEM768's 64 bytes) and lets a shorter one take a prefix, so
-    // the tail here is padding that x25519 never reads — `groups` below is
-    // what makes that true, and the assert on it is what keeps the two
-    // agreeing.
-    var key_share_private: [zssl.backend.group_server_private_bytes_max]u8 = @splat(0);
-    key_share_private[0..engine.handshake_seed.len].* = engine.handshake_seed;
+    // The seed *is* the secret: no keypair to generate ahead of the
+    // hello, and no failure to shed — #222's livelock lived in a fallible
+    // P-256 keygen this path does not have. zssl takes whichever prefix
+    // the settled group needs, and `fitSecret` makes every prefix one it
+    // takes as drawn: a P-256 or P-384 scalar never zero, never at or
+    // past the order.
+    var key_share_private: [key_share_seed_bytes]u8 = engine.handshake_seed;
+    key_exchange.fitSecret(&key_share_private);
+    defer std.crypto.secureZero(u8, &key_share_private);
     engine.hs = .init(&.{
         .credentials = &credentials.inner,
         .server_random = engine.handshake_random,
         .key_share_private = key_share_private,
-        // x25519 alone, which is what this proxy has always negotiated.
-        // zssl can complete secp256r1 and secp384r1 on the server side
-        // now, and offering them would widen interop — but a P-384
-        // scalar is 48 bytes where `acquireTlsEngine` draws 32, so
-        // taking them is an entropy-draw change and a decision of its
-        // own, not a consequence of a dependency bump (§4).
-        .groups = &groups_offered,
+        // The listener's `tls.groups`: X25519MLKEM768 first by default,
+        // then the classical three (§4). Of the groups a client shared,
+        // the first here wins; a client that shared none of them is
+        // retried into the first it supports.
+        .groups = engine.handshake_groups,
         .alpn_protocols = engine.handshake_alpn,
         .reassembly = &engine.reassembly,
         .flight = &engine.flight,

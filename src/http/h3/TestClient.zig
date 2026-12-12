@@ -224,12 +224,14 @@ pub fn TestClient(comptime IoType: type) type {
             on_done: *const fn (*anyopaque) void,
             context: *anyopaque,
         ) !void {
-            return client.startOffering(io, server, requests, seed, "localhost", QuicClient.offer_default, on_done, context);
+            return client.startOffering(io, server, requests, seed, "localhost", QuicClient.offer_default, QuicClient.groups_classical, on_done, context);
         }
 
         /// `start`, the hello naming `server_name` (#297) — what a listener
-        /// holding several certificates chooses by — and offering `suites`
-        /// in preference order: one suite alone keys the session under it.
+        /// holding several certificates chooses by — offering `suites` in
+        /// preference order, where one suite alone keys the session under
+        /// it, and `groups` (`QuicClient.groups_default` sends the hybrid's
+        /// share, and a hello across two Initial datagrams).
         pub fn startOffering(
             client: *Self,
             io: *IoType,
@@ -238,11 +240,18 @@ pub fn TestClient(comptime IoType: type) type {
             seed: [64]u8,
             server_name: []const u8,
             suites: []const CipherSuite,
+            groups: []const u16,
             on_done: *const fn (*anyopaque) void,
             context: *anyopaque,
         ) !void {
-            return client.begin(io, server, requests, seed, server_name, suites, null, on_done, context);
+            return client.begin(io, server, requests, seed, server_name, .{ .suites = suites, .groups = groups }, null, on_done, context);
         }
+
+        /// What a hello offers: its suites and its key-exchange groups.
+        const Offer = struct {
+            suites: []const CipherSuite,
+            groups: []const u16,
+        };
 
         /// `start`, the hello offering `ticket` (#455): a session an
         /// earlier client was issued, which the server resumes or ignores.
@@ -258,7 +267,8 @@ pub fn TestClient(comptime IoType: type) type {
             context: *anyopaque,
         ) !void {
             assert(ticket.identity_bytes >= 1);
-            return client.begin(io, server, requests, seed, "localhost", QuicClient.offer_default, ticket, on_done, context);
+            const offer: Offer = .{ .suites = QuicClient.offer_default, .groups = QuicClient.groups_classical };
+            return client.begin(io, server, requests, seed, "localhost", offer, ticket, on_done, context);
         }
 
         fn begin(
@@ -268,16 +278,18 @@ pub fn TestClient(comptime IoType: type) type {
             requests: []const Request,
             seed: [64]u8,
             server_name: []const u8,
-            suites: []const CipherSuite,
+            offer: Offer,
             resume_with: ?*const SessionTicket,
             on_done: *const fn (*anyopaque) void,
             context: *anyopaque,
         ) !void {
             assert(server_name.len >= 1);
-            assert(suites.len >= 1);
+            assert(offer.suites.len >= 1);
+            assert(offer.groups.len >= 1);
             // Before anything that can fail: `negotiatedSuite` reads these
             // whether or not the handshake began.
             client.tls.suite = null;
+            client.tls.key_exchange_group = null;
             client.tls.connected = false;
             client.tls.resumed = false;
             client.tls.ticket = .empty;
@@ -320,7 +332,8 @@ pub fn TestClient(comptime IoType: type) type {
                 .server_name = server_name,
                 .transport_parameters = try client.quic.localTransportParameters(&parameters),
                 .seed = seed,
-                .cipher_suites = suites,
+                .cipher_suites = offer.suites,
+                .groups = offer.groups,
                 .resume_with = resume_with,
             }, &sink);
             client.armReceive();
@@ -536,6 +549,13 @@ pub fn TestClient(comptime IoType: type) type {
         pub fn negotiatedSuite(client: *const Self) ?CipherSuite {
             if (client.tls.suite != null) assert(client.tls.connected);
             return client.tls.suite;
+        }
+
+        /// The key-exchange group the session keyed under, as a wire code
+        /// point, or null for one that never connected.
+        pub fn negotiatedGroup(client: *const Self) ?u16 {
+            if (client.tls.key_exchange_group != null) assert(client.tls.connected);
+            return client.tls.key_exchange_group;
         }
 
         /// The public key the server's leaf carried (#297), or null before

@@ -342,6 +342,8 @@ bodiless_prng: std.Random.DefaultPrng,
 h3_violation_prng: std.Random.DefaultPrng,
 /// Which HTTP/3 clients offer one cipher suite alone, and which.
 quic_suite_prng: std.Random.DefaultPrng,
+/// What each HTTP/3 client's hello offers for key exchange (§4).
+quic_group_prng: std.Random.DefaultPrng,
 /// Which shape the HTTP/2 origin answers each request in, drawn per
 /// request on clean seeds too (`pickH2Answer`), and how many of each it
 /// staged whole.
@@ -436,6 +438,10 @@ tls_names: [tls_client_slots][]const u8,
 /// so the listener's choice between key types is swept, and so is the
 /// refusal of an offer no certificate the name reaches can sign under.
 tls_scheme_offers: [tls_client_slots]zoxy.tls.SchemeOffer,
+/// What each TLS slot's hello offers for key exchange (§4): the default
+/// listener keys every offer, the hybrid's included, so the sweep runs
+/// each group through the engine under its schedules.
+tls_group_offers: [tls_client_slots]l7.GroupOffer,
 /// #297 over QUIC: the name each HTTP/3 client's hello asks for.
 h3_names: [h3_clients_max][]const u8,
 tls_sni_credentials: [sni_certificates.len]?zoxy.tls.Credentials,
@@ -818,6 +824,7 @@ pub fn setUp(harness: *Harness, arena: std.mem.Allocator, seed: u64) !void {
     if (!harness.clean) harness.io.simProcess().shortSinkWrites(500_000);
     harness.drain_at_ns = deriveDrainAt(harness.clean, random);
     harness.drawSni(seed);
+    harness.drawTlsGroups(seed);
     harness.drawTlsCorruptions(seed);
     harness.drawL4Sni(seed);
     harness.drawHttpProtocol(seed);
@@ -2892,6 +2899,7 @@ fn drawHttpProtocol(harness: *Harness, seed: u64) void {
     harness.bodiless_prng = std.Random.DefaultPrng.init(seed ^ 0x0204_0204_0204_0204);
     harness.h3_violation_prng = std.Random.DefaultPrng.init(seed ^ 0x9114_9204_9114_9204);
     harness.quic_suite_prng = std.Random.DefaultPrng.init(seed ^ 0x1303_1302_1303_1302);
+    harness.quic_group_prng = std.Random.DefaultPrng.init(seed ^ 0x11ec_001d_0017_0018);
     harness.h2_shape_prng = std.Random.DefaultPrng.init(seed ^ 0x9113_0008_9113_0008);
     harness.h2_shapes_answered = @splat(0);
     var protocol_prng = std.Random.DefaultPrng.init(seed ^ 0x0275_0275_0275_0275);
@@ -3385,6 +3393,15 @@ fn verifyClientCertificate(harness: *Harness, client: *const TlsClient, index: u
     if (harness.clean and told and !client.refusedForClientCertificate()) return error.TlsClientRefusalMissing;
     harness.tls_client_refusals += 1;
     return true;
+}
+
+/// Each TLS slot's key-exchange offer, uniformly: a stream of its own, so
+/// the draws every other choice makes are the ones they were.
+fn drawTlsGroups(harness: *Harness, seed: u64) void {
+    var group_prng = std.Random.DefaultPrng.init(seed ^ 0x11ec_11ec_001d_001d);
+    const random = group_prng.random();
+    for (&harness.tls_group_offers) |*offer| offer.* = random.enumValue(l7.GroupOffer);
+    assert(harness.tls_group_offers.len == tls_client_slots);
 }
 
 /// Half of seeds give the terminating listener `sni_certificates`, and
@@ -4027,6 +4044,9 @@ fn prepareH3Clients(harness: *Harness) void {
         client.breakRules(harness.drawH3Violation());
         // A third offer ChaCha20-Poly1305 alone, a third AES-256-GCM.
         client.suite_offer = harness.quic_suite_prng.random().enumValue(l7.H3SuiteOffer);
+        // A quarter offer the hybrid, whose hello takes two Initial
+        // datagrams; the rest the classical groups or one curve alone.
+        client.group_offer = harness.quic_group_prng.random().enumValue(l7.GroupOffer);
         client.on_ended = clientEndedHook;
         client.context = harness;
     }
@@ -4278,6 +4298,7 @@ fn startTlsClient(
     client.start(&harness.io, Harness.tlsBindAddress(harness.ip6_clients), .{
         .host_name = harness.tls_names[index],
         .scheme_offer = harness.tls_scheme_offers[index],
+        .groups = harness.tls_group_offers[index].list(),
         .client_credentials = harness.clientIdentity(index),
         .resume_with = resume_with,
         .alpn = harness.tls_alpn_offers[index].protocols(),
@@ -4346,6 +4367,7 @@ fn startTlsH2Client(
     client.start(&harness.io, Harness.tlsBindAddress(harness.ip6_clients), .{
         .host_name = harness.tls_names[index],
         .scheme_offer = harness.tls_scheme_offers[index],
+        .groups = harness.tls_group_offers[index].list(),
         .client_credentials = harness.clientIdentity(index),
         .resume_with = resume_with,
         .alpn = harness.tls_alpn_offers[index].protocols(),

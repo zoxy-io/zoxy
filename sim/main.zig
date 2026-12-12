@@ -763,6 +763,8 @@ const Census = struct {
     version_negotiations_heard: u64 = 0,
     /// QUIC sessions a narrowed offer keyed under its one suite, by suite.
     quic_suites_keyed: [l7.H3SuiteOffer.narrowed.len]u64 = @splat(0),
+    /// QUIC sessions keyed under each key-exchange offer's group (§4).
+    quic_groups_keyed: [l7.GroupOffer.offers.len]u64 = @splat(0),
     /// gRPC health calls an HTTP/2 origin answered (§7): SERVING, then
     /// NOT_SERVING.
     grpc_health_answered: [2]u64 = @splat(0),
@@ -916,6 +918,11 @@ const Census = struct {
             std.debug.print("sim census: no QUIC session keyed under {s}\n", .{@tagName(offer)});
             return false;
         }
+        for (census.quic_groups_keyed, l7.GroupOffer.offers) |keyed, offer| {
+            if (keyed >= 1) continue;
+            std.debug.print("sim census: no QUIC session keyed under the {s} offer's group\n", .{@tagName(offer)});
+            return false;
+        }
         if (census.version_negotiations_heard == 0) {
             std.debug.print("sim census: no probe heard a Version Negotiation\n", .{});
             return false;
@@ -979,6 +986,7 @@ const Census = struct {
                     if (candidate == offer) keyed.* += 1;
                 }
             }
+            if (client.groupKeyed()) |offer| census.quic_groups_keyed[@backingInt(offer)] += 1;
             if (client.violationAnswered()) |violation| {
                 assert(violation != .none);
                 for (l7.H3Violation.violations, &census.h3_violations_answered) |candidate, *answered| {

@@ -771,6 +771,8 @@ const Http1Bed = struct {
         /// What a `tls` listener offers in ALPN (#271), `h2` included
         /// (#275) — set straight on the listener, as `h2c` is.
         alpn: []const []const u8 = config_module.alpn.http_default,
+        /// The listener's key-exchange groups, as `tls.groups` resolves.
+        groups: []const u16 = config_module.group.default_offer,
         /// The §8 drain deadline. The bed's default is a real one; a
         /// tunnel scenario needs the zero case, which is production's
         /// default and the one #180 had to answer for.
@@ -997,6 +999,7 @@ const Http1Bed = struct {
                     .key_pem = @embedFile("tls/testdata/key.pem"),
                     .label = "the bed's fixture",
                     .alpn = options.alpn,
+                    .groups = options.groups,
                     .client_ca = options.tls_client_ca,
                 }
             else

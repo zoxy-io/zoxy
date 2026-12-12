@@ -49,12 +49,20 @@ server_key_bytes: u16,
 /// The suite the session keyed under, kept once it connects: readable after
 /// `deinit`, as the key is.
 suite: ?CipherSuite,
+/// The key-exchange group it keyed under, as a wire code point: kept the
+/// same way.
+key_exchange_group: ?u16,
 
 /// A TLS 1.3 cipher suite (RFC 8446 §B.4), as zssl names them: what the
 /// hello offers, and what the session keys under.
 pub const CipherSuite = zssl.cipher_suite.CipherSuite;
 /// What a hello offers unless told otherwise: all three, AES-128-GCM first.
 pub const offer_default: []const CipherSuite = &zssl.cipher_suite.offer_default;
+/// The key-exchange offers a gate picks between: the classical groups, a
+/// hello that fits one Initial datagram, and zoxy's default, the hybrid
+/// first, whose hello takes two.
+pub const groups_classical: []const u16 = group.classical_offer;
+pub const groups_default: []const u16 = group.default_offer;
 
 /// What a server's flight may need reassembled before the client reads it:
 /// a certificate chain of a few kilobytes, with room to spare.
@@ -95,6 +103,7 @@ pub fn init(client: *QuicClient, config: *const Config, sink: *const Engine.Quic
     client.resumed = false;
     client.server_key_bytes = 0;
     client.suite = null;
+    client.key_exchange_group = null;
     const offer = key_exchange.clientOffer(config.groups, config.seed[32..64]);
     client.hs = zssl.ClientHandshake.init(&.{
         .client_random = config.seed[0..32].*,
@@ -168,6 +177,8 @@ pub fn deliver(client: *QuicClient, level: Engine.QuicLevel, bytes: []const u8, 
                 // there is no leaf's key to keep.
                 if (!client.resumed) client.keepServerKey();
                 client.suite = std.meta.activeTag(client.hs.ladder.?);
+                client.key_exchange_group = client.hs.negotiated().?.group;
+                assert(std.mem.indexOfScalar(u16, client.hs.config.groups, client.key_exchange_group.?) != null);
                 // zssl refuses a ServerHello naming a suite it did not offer.
                 assert(std.mem.indexOfScalar(CipherSuite, client.hs.config.cipher_suites, client.suite.?) != null);
                 sink.connected(sink.ctx);

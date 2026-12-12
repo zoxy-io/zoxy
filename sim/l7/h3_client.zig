@@ -23,6 +23,7 @@ const zoxy = @import("zoxy");
 const canon = @import("canon.zig");
 const scripts = @import("scripts.zig");
 const h2_client = @import("h2_client.zig");
+const GroupOffer = @import("group_offer.zig").GroupOffer;
 
 const TestClient = zoxy.http.h3.TestClient;
 const assert = std.debug.assert;
@@ -61,6 +62,9 @@ pub const ClientError = error{
     /// A session keyed under a suite its hello did not offer, or — on a
     /// clean seed — a narrowed offer that never keyed one at all.
     SuiteUnoffered,
+    /// A session keyed under a group other than the one the default
+    /// listener's preference picks from what the hello shared.
+    GroupUnexpected,
 };
 
 /// What a client's QUIC hello offers: every suite, AES-128-GCM first, or
@@ -172,6 +176,8 @@ pub fn Client(comptime IoType: type) type {
         violation: Violation,
         /// Set by the harness after `prepare`.
         suite_offer: SuiteOffer,
+        /// Set by the harness after `prepare`.
+        group_offer: GroupOffer,
         seed: [64]u8,
         requests: [requests_max]TestClient.Request,
         headers: [requests_max][3]TestClient.Field,
@@ -207,6 +213,7 @@ pub fn Client(comptime IoType: type) type {
             client.interim_owed = false;
             client.violation = .none;
             client.suite_offer = .every;
+            client.group_offer = .classical;
             client.seed = seed;
             client.began = false;
             client.ended = false;
@@ -263,6 +270,7 @@ pub fn Client(comptime IoType: type) type {
                 client.seed,
                 client.server_name,
                 client.suite_offer.list(),
+                client.group_offer.list(),
                 onDone,
                 client,
             ) catch return client.end(); // No socket to bind: nothing ran.
@@ -343,6 +351,7 @@ pub fn Client(comptime IoType: type) type {
             const capped = max_lifetime_ns != 0 and client.began and
                 client.transport.peerClosedGracefully(max_lifetime_ns);
             try client.verifySuite();
+            try client.verifyGroup();
             const owed = client.violation.owed();
             if (owed) |violation| try client.verifyViolation(violation);
             // A connection error may cut what else was in flight.
@@ -418,6 +427,24 @@ pub fn Client(comptime IoType: type) type {
                 return;
             }
             if (client.clean) return error.SuiteUnoffered;
+        }
+
+        /// Whatever the hello offered, a session keys under the group the
+        /// default listener prefers among those it shared: the hybrid
+        /// where shared, then x25519, then the one curve a narrowed hello
+        /// named.
+        fn verifyGroup(client: *const Self) ClientError!void {
+            assert(client.began or client.transport.negotiatedGroup() == null);
+            const keyed = client.transport.negotiatedGroup() orelse return;
+            if (keyed != client.group_offer.keyed()) return error.GroupUnexpected;
+        }
+
+        /// The offer this client's session keyed under, for the census;
+        /// null for no session.
+        pub fn groupKeyed(client: *const Self) ?GroupOffer {
+            const keyed = client.transport.negotiatedGroup() orelse return null;
+            assert(keyed == client.group_offer.keyed());
+            return client.group_offer;
         }
 
         /// The suite a narrowed offer keyed this client's session under,

@@ -84,6 +84,7 @@ pub const SpellingError = error{
     ListenerTlsFileUnreadable,
     ListenerTlsCertificatesEmpty,
     ListenerTlsAlpnUnknown,
+    ListenerTlsGroupsUnknown,
     ClusterTlsGroupsUnknown,
     ClusterProxyProtocolSendUnknown,
     ClusterProtocolUnknown,
@@ -897,6 +898,10 @@ fn tlsOf(
         .key_pem = pair.key_pem,
         .label = pair.label,
         .alpn = try alpnOf(arena, tls.alpn),
+        .groups = groupsOf(arena, tls.groups) catch |err| switch (err) {
+            error.GroupUnknown => return error.ListenerTlsGroupsUnknown,
+            error.OutOfMemory => return error.OutOfMemory,
+        },
         .client_ca = try clientCaOf(arena, &tls.client_ca, files),
         .certificates = try certificatesOf(arena, tls.certificates, files),
     };
@@ -2151,6 +2156,7 @@ pub const TlsJson = struct {
     cert: []const u8,
     key: []const u8,
     alpn: ?[]const []const u8 = null,
+    groups: ?[]const []const u8 = null,
     /// #304: verify clients against these CAs; absent asks none.
     client_ca: ?ClientCaJson = null,
     /// #297: more certificates, chosen by the client's server name.
@@ -2182,6 +2188,16 @@ pub const TlsJson = struct {
             .min_items = 1,
             .max_items = alpn.protocols_max,
             .items = SchemaItems.alpn_protocol,
+        },
+        .groups = .{
+            .desc = "Key-exchange groups to accept, most preferred first. Absent " ++
+                "accepts `X25519MLKEM768`, `x25519`, `secp256r1`, `secp384r1`. Of " ++
+                "the groups a client sent a key share for, the first listed here " ++
+                "wins; a client that shared none of them is asked for one with a " ++
+                "HelloRetryRequest, and one that supports none is refused.",
+            .min_items = 1,
+            .max_items = group.groups_max,
+            .items = SchemaItems.key_exchange_group,
         },
         .client_ca = .{
             .desc = "Ask every client for a certificate and verify it against " ++
@@ -5830,6 +5846,7 @@ const schema_gaps = [_]SchemaGapEntry{
     .{ .name = "ListenerModeWithoutUnixBind", .gap = .cross_block },
     .{ .name = "ListenerTlsAlpnDuplicate", .gap = .duplicate },
     .{ .name = "ListenerTlsAlpnOnL4", .gap = .cross_block },
+    .{ .name = "ListenerTlsGroupsDuplicate", .gap = .duplicate },
     .{ .name = "ListenerTlsWithSniRoutes", .gap = .cross_block },
     .{ .name = "ListenerUnixBindClientMatch", .gap = .cross_block },
     .{ .name = "ListenerUnixBindClusterSend", .gap = .cross_block },
@@ -8224,6 +8241,39 @@ test "config: a terminating listener cannot reach a PROXY-sending cluster" {
         );
         try std.testing.expect(parsed.clusters[0].proxy_protocol_send != null);
     }
+}
+
+test "config: a listener's tls.groups is what it accepts, the hybrid first where it names none" {
+    const head = "{\"listeners\":[{\"bind\":\"127.0.0.1:1\",\"http\":{\"cluster\":\"a\"}," ++
+        "\"tls\":{\"cert\":\"/c.pem\",\"key\":\"/k.pem\"";
+    const tail = "}}],\"clusters\":{\"a\":{\"endpoints\":[\"127.0.0.1:2\"]}}," ++
+        "\"timeouts\":{\"connect_ms\":1,\"idle_ms\":2,\"drain_deadline_ms\":1}}";
+    {
+        var arena_state: std.heap.ArenaAllocator = undefined;
+        defer arena_state.deinit();
+        const parsed = try expectParseOk(&arena_state, head ++ tail);
+        try std.testing.expectEqualSlices(u16, group.default_offer, parsed.listeners[0].tls.?.groups);
+    }
+    // An l4 listener terminates too, so it takes the key as well.
+    {
+        var arena_state: std.heap.ArenaAllocator = undefined;
+        defer arena_state.deinit();
+        const l4 = "{\"listeners\":[{\"bind\":\"127.0.0.1:1\",\"l4\":{\"cluster\":\"a\"}," ++
+            "\"tls\":{\"cert\":\"/c.pem\",\"key\":\"/k.pem\"";
+        const parsed = try expectParseOk(&arena_state, l4 ++ ",\"groups\":[\"secp256r1\",\"X25519MLKEM768\"]" ++ tail);
+        try std.testing.expectEqualSlices(
+            u16,
+            &.{ group.Group.secp256r1.wire(), group.Group.x25519_mlkem768.wire() },
+            parsed.listeners[0].tls.?.groups,
+        );
+    }
+    try expectParseError(error.ListenerTlsGroupsUnknown, head ++ ",\"groups\":[\"X25519Kyber768Draft00\"]" ++ tail);
+    try expectParseError(error.ListenerTlsGroupsUnknown, head ++ ",\"groups\":[\"P-384\"]" ++ tail);
+    try expectParseError(error.ListenerTlsGroupsEmpty, head ++ ",\"groups\":[]" ++ tail);
+    try expectParseError(
+        error.ListenerTlsGroupsDuplicate,
+        head ++ ",\"groups\":[\"secp384r1\",\"secp384r1\"]" ++ tail,
+    );
 }
 
 test "config: tls.alpn offers what the listener speaks, and only that (#271)" {
