@@ -1,0 +1,15 @@
+{
+    "listeners": [
+        { "bind": "0.0.0.0:8080", "http": { "routes": [{ "prefix": "/", "cluster": "origin" }] } }
+    ],
+    "admin": { "bind": "0.0.0.0:9100" },
+    "clusters": {
+        "origin": {
+            "endpoints": ["origin.zoxy-example.svc.cluster.local:8080"],
+            "dns": { "refresh_max_ms": 5000, "addresses_max": 64 },
+            "check": { "type": "http", "path": "/healthz" }
+        }
+    },
+    "timeouts": { "drain_deadline_ms": 20000 },
+    "access_log": { "sink": "stdout" }
+}

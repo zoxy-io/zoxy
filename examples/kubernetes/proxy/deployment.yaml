@@ -1,0 +1,96 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: zoxy
+  labels:
+    app.kubernetes.io/name: zoxy
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: zoxy
+  strategy:
+    # A pod leaves only once its replacement is ready. A config zoxy
+    # refuses never becomes ready, so the old pods keep serving.
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: zoxy
+    spec:
+      # preStop's 10 s, the config's drain_deadline_ms of 20 s, and room.
+      terminationGracePeriodSeconds: 40
+      # zoxy never talks to the Kubernetes API.
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        # RuntimeDefault blocks io_uring. The file must be on the node,
+        # under /var/lib/kubelet/seccomp, before the pod is created.
+        seccompProfile:
+          type: Localhost
+          localhostProfile: zoxy/zoxy-seccomp.json
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: zoxy
+      containers:
+        - name: zoxy
+          image: ghcr.io/zoxy-io/zoxy
+          args: ["/etc/zoxy/config.json"]
+          ports:
+            - name: http
+              containerPort: 8080
+            - name: admin
+              containerPort: 9100
+          # zoxy closes its listeners the moment SIGTERM arrives, and nodes
+          # take a few seconds to stop sending to a pod that is leaving.
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 10
+          readinessProbe:
+            httpGet:
+              path: /metrics
+              port: admin
+            periodSeconds: 5
+          # Slow to act on purpose: a busy proxy must not be restarted for
+          # answering late.
+          livenessProbe:
+            httpGet:
+              path: /metrics
+              port: admin
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            # One thread, so at most one CPU. No CPU limit: throttling
+            # would stop the event loop. Memory is the banner's total, plus
+            # room for socket buffers, which the kernel charges to the pod.
+            requests:
+              cpu: 500m
+              memory: 128Mi
+            limits:
+              memory: 256Mi
+          # `kubectl describe pod` then shows why a start was refused.
+          terminationMessagePolicy: FallbackToLogsOnError
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/zoxy
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: zoxy-config

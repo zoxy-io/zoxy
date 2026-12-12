@@ -35,6 +35,9 @@ direnv activates the shell). Read before writing code:
 - CI's `backends` job compiles the builds `ci` never runs:
   `zig build -Dtarget=aarch64-macos` and `-Dtarget=x86_64-macos`
   (zev's kqueue backend).
+- CI's `kubernetes` job runs `scripts/kubernetes-smoke.sh` on x86_64 and
+  arm64: the container image and `examples/kubernetes` on a kind cluster.
+  Locally it needs docker, kind, kubectl and jq.
 - `zig build bench` (Tier 1: zrk against an nginx origin) runs at merge,
   not per change — compare bands across runs, never single numbers.
 

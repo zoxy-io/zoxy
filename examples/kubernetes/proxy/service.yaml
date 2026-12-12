@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: zoxy
+  labels:
+    app.kubernetes.io/name: zoxy
+spec:
+  # ClusterIP: reachable inside the cluster. The admin port is left out, as
+  # it answers anyone who can reach it.
+  selector:
+    app.kubernetes.io/name: zoxy
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

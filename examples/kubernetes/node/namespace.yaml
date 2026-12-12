@@ -1,0 +1,9 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: zoxy-node
+  labels:
+    # The DaemonSet writes to the node through a hostPath volume, which the
+    # stricter standards refuse. Nothing else runs here: zoxy's own
+    # namespace keeps `restricted`.
+    pod-security.kubernetes.io/enforce: privileged

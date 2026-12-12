@@ -190,6 +190,78 @@ jobs:
             .zig-cache/zoxy-h3spec/
           if-no-files-found: ignore
 
+  kubernetes:
+    name: kubernetes (kind, ${{ matrix.arch }})
+    # The container image and examples/kubernetes on a real cluster (#537):
+    # the image release.yml publishes, built from the same Dockerfile and
+    # flags, then scripts/kubernetes-smoke.sh. No other gate runs zoxy under
+    # a container runtime's seccomp filter, behind a Service, or against
+    # CoreDNS.
+    #
+    # Both architectures, because the seccomp profile is one file for two:
+    # a system call arm64 alone needs is one only arm64 can miss.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+            flags: -Dtarget=x86_64-linux-musl -Dcpu=x86_64_v3+aes+pclmul
+            kind_sha256: aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
+            kubectl_sha256: dbb78632a3ce9f64c5dbe98bf4200d3063ef67f806745cdf95caf0e1497f4ca8
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            flags: -Dtarget=aarch64-linux-musl
+            kind_sha256: 20022bee6cfcd5086cb7234d218e3454e6090022f2a8f55d1fa7fcf42c3867a2
+            kubectl_sha256: 266da77a984d697e61062c7e37ddfee81b95804913ea7e564a9188a04784d871
+    runs-on: ${{ matrix.runner }}
+    env:
+      # kind's release names the node image it was tested with, by digest;
+      # kubectl is that Kubernetes' minor version.
+      KIND_URL: https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-${{ matrix.arch }}
+      KUBECTL_URL: https://dl.k8s.io/release/v1.37.4/bin/linux/${{ matrix.arch }}/kubectl
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+
+      - name: Install kind and kubectl
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/kubernetes"
+          mkdir -p "$bin"
+          curl -fsSL --retry 3 -o "$bin/kind" "$KIND_URL"
+          echo "${{ matrix.kind_sha256 }}  $bin/kind" | sha256sum -c -
+          curl -fsSL --retry 3 -o "$bin/kubectl" "$KUBECTL_URL"
+          echo "${{ matrix.kubectl_sha256 }}  $bin/kubectl" | sha256sum -c -
+          chmod +x "$bin/kind" "$bin/kubectl"
+          echo "$bin" >> "$GITHUB_PATH"
+
+      - name: Build the image
+        run: |
+          set -euo pipefail
+          zig build ${{ matrix.flags }} -Dstatic -Doptimize=safe --prefix out
+          mkdir -p "image/${{ matrix.arch }}"
+          cp out/bin/zoxy "image/${{ matrix.arch }}/"
+          docker build -f Dockerfile -t zoxy:ci image
+          docker run --rm --read-only --cap-drop ALL zoxy:ci --version
+
+      # The profile's other use, as the Dockerfile's comment gives it.
+      - name: Check the seccomp profile under Docker
+        run: |
+          set -euo pipefail
+          check() {
+            docker run --rm --read-only --cap-drop ALL -v "$PWD/config:/etc/zoxy:ro" "$@" \
+              zoxy:ci --check /etc/zoxy/example.json > check.log 2>&1 && echo 0 || echo $?
+          }
+          code=$(check); [ "$code" = 2 ] || { cat check.log; echo "::error::Docker's default profile: exit $code, not 2"; exit 1; }
+          code=$(check --security-opt seccomp=examples/kubernetes/node/zoxy-seccomp.json)
+          [ "$code" = 0 ] || { cat check.log; echo "::error::zoxy's profile: exit $code, not 0"; exit 1; }
+
+      - name: Run the example on kind
+        run: scripts/kubernetes-smoke.sh zoxy:ci
+
   coverage:
     name: coverage
     # kcov is Linux-only; the merged report is the unit tests plus a
