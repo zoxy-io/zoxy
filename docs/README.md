@@ -35,8 +35,11 @@ zoxy --version
 
 Without Homebrew, each [release](https://github.com/zoxy-io/zoxy/releases)
 carries a tarball per platform (`x86_64` and `aarch64`, Linux and macOS)
-holding the one binary: unpack it and put `zoxy` on your `PATH`. To build
-from source, see the repository's [README](../README.md#development).
+holding the one binary: unpack it and put `zoxy` on your `PATH`. The
+container image, `ghcr.io/zoxy-io/zoxy`, holds the Linux one; it needs a
+seccomp profile that allows `io_uring`, which
+[Running on Kubernetes](#running-on-kubernetes) explains. To build from
+source, see the repository's [README](../README.md#development).
 
 Production means Linux 6.1 or newer, where zoxy runs on `io_uring`; an
 older kernel is refused at startup (`KernelTooOld`). The macOS build is
@@ -2241,9 +2244,9 @@ zoxy --help                # usage summary (-h)
 zoxy --version             # print the version (-V)
 ```
 
-A release build prints its bare version, `zoxy 2.2.0`. A build from source
+A release build prints its bare version, `zoxy 2.3.0`. A build from source
 after a release adds a suffix that identifies it,
-`zoxy 2.2.0 (v2.2.0-5-gabc1234)`, plus `-dirty` if the tree had uncommitted
+`zoxy 2.3.0 (v2.3.0-5-gabc1234)`, plus `-dirty` if the tree had uncommitted
 changes, so the version in a bug report names the exact build. Packagers
 can name a build with `zig build -Dbuild-id=…`. The startup banner opens
 with the same line.
@@ -2284,7 +2287,7 @@ ring. Then it gives everything back and exits:
 
 ```console
 $ zoxy --check config.json
-zoxy 2.2.0
+zoxy 2.3.0
 budgets (DESIGN.md §5/§8; closed-form except where marked):
   memory  total 48004 KiB = conn slots 1386 x 624 B + stream slots 1386 x 1936 B
           + relay buffers 1386 x 32808 B

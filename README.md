@@ -19,7 +19,8 @@ processes behind `SO_REUSEPORT`, never threads sharing memory.
 - **Origins** — HTTP/1.1, HTTPS, h2c and h2 over pooled connections, gRPC
   included; addressed by IP, `unix:` socket or DNS name, which a cluster
   may follow while it serves
-- **TLS 1.3** — terminated and originated, mutual TLS included
+- **TLS 1.3** — terminated and originated, mutual TLS included; a renewed
+  certificate is taken without a restart
 - **Balancing** — power-of-two-choices, round-robin or rendezvous hashing,
   with weights and standby tiers
 - **Health** — active TCP, HTTP and gRPC checks, and passive ejection
@@ -38,7 +39,8 @@ brew install zoxy-io/tap/zoxy   # macOS and Linux
 
 Each [release](https://github.com/zoxy-io/zoxy/releases) also carries a
 tarball per platform (`x86_64` and `aarch64`, Linux and macOS) holding the
-one binary. Production means **Linux 6.1 or newer**, where zoxy runs on
+one binary, and there is a container image, `ghcr.io/zoxy-io/zoxy`, with
+[manifests for Kubernetes](examples/kubernetes). Production means **Linux 6.1 or newer**, where zoxy runs on
 `io_uring`; an older kernel is refused at startup. The macOS build is for
 development.
 
