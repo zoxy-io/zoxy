@@ -131,9 +131,9 @@ const health_shape = "a health check the sweep never states — an HTTP check na
 const log_sink = "an access-log file sink, reopened on a signal or failing to write: the sweep " ++
     "logs to stdout through the seam, where a write may land in part and is resumed but never " ++
     "fails; access_log's tests drive it";
-const signal = "the signal handler, which the sweep never enters: it drains by calling " ++
-    "`beginDrain` itself and sends no signal; server_test.zig's drains arrive as a SIGTERM " ++
-    "through it, and the live gate sends a real one";
+const signal = "the signal handler's SIGTERM, which the sweep never sends: it drains by calling " ++
+    "`beginDrain` itself, and its one signal is a SIGHUP (#538); server_test.zig's drains " ++
+    "arrive as a SIGTERM through it, and the live gate sends a real one";
 const tunnel_drain = "a drain stated with no deadline that meets an upgraded tunnel still open: " ++
     "no seed of 1..65536 combines the two; server_test.zig's drain scenarios drive the tunnel's " ++
     "own deadline";
@@ -427,7 +427,7 @@ pub const exemptions = [_]Exemption{
     .{ .path = "shed.zig", .owner = "pageStatusIndex", .lines = 1, .reason = config_shape },
     .{ .path = "shed.zig", .owner = "proxyStatusCauseFor", .lines = 8, .reason = comptime_only },
     .{ .path = "shed.zig", .owner = "staticStatusIndex", .lines = 1, .reason = config_shape },
-    .{ .path = "tls/Credentials.zig", .owner = "expectKeyOfLeaf", .lines = 1, .reason = kcov_line_x86 },
+    .{ .path = "tls/CertificateStore.zig", .owner = "bytesFor", .lines = 4, .reason = startup },
     .{ .path = "tls/Credentials.zig", .owner = "load", .lines = 3, .reason = tls_shape },
     .{ .path = "tls/Credentials.zig", .owner = "rsaPairing", .lines = 2, .reason = tls_shape },
     .{ .path = "tls/Engine.zig", .owner = "feed", .lines = 10, .reason = tls_shape },
@@ -443,6 +443,7 @@ pub const exemptions = [_]Exemption{
     .{ .path = "tls/Tickets.zig", .owner = "open", .lines = 2, .reason = tls_shape_part },
     .{ .path = "tls/Tickets.zig", .owner = "slotFor", .lines = 1, .reason = tls_shape },
     .{ .path = "tls/alpn.zig", .owner = "fromToken", .lines = 2, .reason = config_shape },
+    .{ .path = "tls/certificate_refresh.zig", .owner = "bytesFor", .lines = 2, .reason = startup },
     .{ .path = "tls/group.zig", .owner = "fromToken", .lines = 4, .reason = config_shape },
     .{ .path = "tls/group.zig", .owner = "fromWire", .lines = 1, .reason = asserted },
     .{ .path = "tls/group.zig", .owner = "token", .lines = 5, .reason = config_shape },

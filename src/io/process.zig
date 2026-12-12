@@ -102,6 +102,64 @@ pub fn closeLogSink(fd: posix.fd_t) void {
     closeFd(fd);
 }
 
+/// Which file `path` names now, links followed, or null when there is
+/// none to be had (#538). `statx` on Linux for `fileTypeAt`'s reason.
+pub fn fileIdentity(path: []const u8) ?Io.FileIdentity {
+    assert(path.len >= 1);
+    const path_z = posix.toPosixPath(path) catch return null;
+    if (comptime builtin.os.tag == .linux) {
+        var info: linux.Statx = undefined;
+        const rc = linux.statx(posix.AT.FDCWD, &path_z, 0, linux.STATX.BASIC_STATS, &info);
+        if (linux.errno(rc) != .SUCCESS) return null;
+        return .{
+            .device = @as(u64, info.dev_major) << 32 | info.dev_minor,
+            .inode = info.ino,
+            .bytes = info.size,
+            .modified_ns = @as(i128, info.mtime.sec) * std.time.ns_per_s + info.mtime.nsec,
+            .changed_ns = @as(i128, info.ctime.sec) * std.time.ns_per_s + info.ctime.nsec,
+        };
+    }
+    var info: posix.Stat = undefined;
+    if (posix.errno(posix.system.fstatat(posix.AT.FDCWD, &path_z, &info, 0)) != .SUCCESS) return null;
+    const modified = info.mtime();
+    const changed = info.ctime();
+    return .{
+        .device = @intCast(info.dev),
+        .inode = @intCast(info.ino),
+        .bytes = @intCast(info.size),
+        .modified_ns = @as(i128, modified.sec) * std.time.ns_per_s + modified.nsec,
+        .changed_ns = @as(i128, changed.sec) * std.time.ns_per_s + changed.nsec,
+    };
+}
+
+/// Read the whole of the regular file at `path` into `buffer`, which must
+/// be longer than the file may be (#538).
+///
+/// Synchronous, on the loop, as `openLogSink`'s reopen is: a certificate
+/// is a few kilobytes on a local filesystem, and a Kubernetes Secret is a
+/// tmpfs. `NONBLOCK` so a path that names a pipe is refused and not
+/// waited on; it changes nothing for a regular file.
+pub fn fileRead(path: []const u8, buffer: []u8) Io.FileReadError![]const u8 {
+    assert(path.len >= 1);
+    assert(buffer.len >= 1);
+    const fd = posix.openat(posix.AT.FDCWD, path, .{
+        .ACCMODE = .RDONLY,
+        .CLOEXEC = true,
+        .NONBLOCK = true,
+    }, 0) catch return error.Unreadable;
+    defer closeFd(fd);
+    var length: usize = 0;
+    // Bounded: every pass but the last reads at least one octet of room
+    // that only shrinks.
+    while (length < buffer.len) {
+        const count = posix.read(fd, buffer[length..]) catch return error.Unreadable;
+        if (count == 0) return buffer[0..length];
+        length += count;
+    }
+    assert(length == buffer.len);
+    return error.TooLarge;
+}
+
 /// The exit code the alarm handler will use, and whether
 /// `installProcessSignals` has installed the handler that reads it.
 /// Module-level because a signal handler takes no arguments: the whole

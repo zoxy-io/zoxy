@@ -103,6 +103,19 @@ pub const Trace = struct {
     }
 };
 
+/// A file a scenario scripts (#538): what its path holds, from each
+/// phase's instant on. The first phase begins at zero, the run's start.
+pub const ScriptedFile = struct {
+    path: []const u8,
+    phases: []const Phase,
+
+    pub const Phase = struct {
+        from_ns: u64,
+        /// Null while there is no file to read there.
+        contents: ?[]const u8,
+    };
+};
+
 pub fn SimProcess(comptime Loop: type) type {
     comptime {
         // A path's length is a `u8` in the table.
@@ -129,6 +142,8 @@ pub fn SimProcess(comptime Loop: type) type {
         paths: [paths_max]PathEntry = undefined,
         paths_count: u8 = 0,
         dump_on_abort: bool = true,
+        /// The files the process may read again while it serves (#538).
+        files: []const ScriptedFile = &.{},
         trace: Trace = .{},
         /// The kinds `strandNext` waits for, and the kind it took once it has.
         strand_next: std.EnumSet(OpKind) = .empty,
@@ -192,6 +207,44 @@ pub fn SimProcess(comptime Loop: type) type {
                 return entry.path[0..entry.len];
             }
         };
+
+        /// What the files of `files` hold at this instant: the last phase
+        /// begun. A path no script names is a file that is not there.
+        fn scripted(process: *const Self, path: []const u8) ?struct { phase: usize, contents: []const u8 } {
+            assert(path.len >= 1);
+            const elapsed_ns = process.loop.now() - process.monotonic_start_ns;
+            const file = for (process.files) |*file| {
+                if (std.mem.eql(u8, file.path, path)) break file;
+            } else return null;
+            assert(file.phases.len >= 1);
+            var current: usize = 0;
+            for (file.phases, 0..) |*phase, index| {
+                if (phase.from_ns <= elapsed_ns) current = index;
+            }
+            const contents = file.phases[current].contents orelse return null;
+            return .{ .phase = current, .contents = contents };
+        }
+
+        /// Each phase is another file put in the path's place, so it has an
+        /// inode of its own.
+        pub fn fileIdentity(process: *const Self, path: []const u8) ?Io.FileIdentity {
+            const found = process.scripted(path) orelse return null;
+            return .{
+                .device = 1,
+                .inode = found.phase + 1,
+                .bytes = found.contents.len,
+                .modified_ns = 0,
+                .changed_ns = 0,
+            };
+        }
+
+        pub fn fileRead(process: *const Self, path: []const u8, buffer: []u8) Io.FileReadError![]const u8 {
+            assert(buffer.len >= 1);
+            const found = process.scripted(path) orelse return error.Unreadable;
+            if (found.contents.len >= buffer.len) return error.TooLarge;
+            @memcpy(buffer[0..found.contents.len], found.contents);
+            return buffer[0..found.contents.len];
+        }
 
         /// After the loop's own init: the sink is one of the simulator's
         /// files — so its `files_max` must leave one for it — and the key

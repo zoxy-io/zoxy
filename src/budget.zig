@@ -92,6 +92,7 @@ pub fn Budget(comptime runtime: Runtime) type {
                     config.limits.h2_origin_connections,
                     ServerType.quicListenerCount(config),
                     config.dnsSockets(),
+                    @intFromBool(config.renewableCertificates() >= 1),
                 ),
                 .cq_entries = constants.completionQueueDepthFor(
                     config.limits.conn_slots,
@@ -146,12 +147,10 @@ pub fn Budget(comptime runtime: Runtime) type {
                 .endpoint_table_bytes = ServerType.endpointTableBytes(config),
                 .metrics_bytes = ServerType.metricsBytes(config),
                 .answer_bytes = ServerType.AnswerTable.bytes,
-                .policy_edit_bytes = ServerType.PolicyEdits.tableBytes(
-                    config,
-                    constants.streamSlotsFor(limits.conn_slots, limits.stream_slots),
-                ),
+                .policy_edit_bytes = ServerType.PolicyEdits.tableBytes(config, constants.streamSlotsFor(limits.conn_slots, limits.stream_slots)),
                 .consult_bytes = ServerType.consultBytes(config),
                 .resolver_bytes = ServerType.resolverBytes(config),
+                .certificate_bytes = ServerType.certificateBytes(config),
                 .head_buffers = limits.head_buffers,
                 .head_buffer_bytes = limits.head_buffer_bytes,
                 .upstream_head_buffers = limits.upstream_head_buffers,
@@ -503,7 +502,7 @@ pub fn Budget(comptime runtime: Runtime) type {
                 sizes.tls_plaintext_bytes,
                 sizes.libcrypto_heap_bytes / 1024,
             });
-            try emitH2Banner(sink, sizes, config.dnsQueries(), config_arena_bytes);
+            try emitH2Banner(sink, sizes, config, config_arena_bytes);
         }
 
         /// Apart from the memory block only because one format call takes
@@ -515,20 +514,24 @@ pub fn Budget(comptime runtime: Runtime) type {
         fn emitH2Banner(
             sink: Sink,
             sizes: *const constants.PoolSizes,
-            /// What the resolver's term is sized for (#481).
-            resolver_queries: u32,
+            /// What the resolver's term is sized for (#481), and the
+            /// certificates' (#538).
+            config: *const config_module.Config,
             config_arena_bytes: u64,
         ) std.Io.Writer.Error!void {
             assert(sizes.h2_connections == 0 or sizes.h2_session_bytes > 0);
             assert(sizes.h2_origin_connections == 0 or sizes.h2_origin_bytes > 0);
             assert(sizes.upstream_tls_sessions == 0 or sizes.upstream_tls_session_bytes > 0);
+            const resolver_queries = config.dnsQueries();
             assert((resolver_queries == 0) == (sizes.resolver_bytes == 0));
+            assert((config.certificateCount() == 0) == (sizes.certificate_bytes == 0));
             try emit(sink,
                 \\          + h2 sessions {d} x {d} B + stream heads {d} x {d} B
                 \\          + h3 connections {d} x {d} B + quic endpoints {d} x {d} B + h3 scratch {d} B
                 \\          + h2 origins {d} x {d} B + origin streams {d} x {d} B
                 \\          + https origin sessions {d} x {d} B
                 \\          + dns resolver {d} B ({d} queries, for clusters that follow names)
+                \\          + certificates {d} B ({d} held, {d} renewed from their files)
                 \\          + config arena {d} KiB (measured, not closed-form)
                 \\
             , .{
@@ -549,6 +552,9 @@ pub fn Budget(comptime runtime: Runtime) type {
                 sizes.upstream_tls_session_bytes,
                 sizes.resolver_bytes,
                 resolver_queries,
+                sizes.certificate_bytes,
+                config.certificateCount(),
+                config.renewableCertificates(),
                 config_arena_bytes / 1024,
             });
         }

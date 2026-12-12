@@ -17,7 +17,7 @@ const Server = @import("../../Server.zig").Server;
 const simulated = @import("../../io/simulated.zig");
 const SimIo = simulated.Io;
 const Io = @import("../../io/io.zig");
-const Credentials = @import("../../tls/Credentials.zig");
+const CertificateStore = @import("../../tls/CertificateStore.zig");
 const defaults = @import("../../defaults.zig");
 const TestClient = @import("TestClient.zig");
 const QuicClient = @import("../../tls/QuicClient.zig");
@@ -214,7 +214,7 @@ const Bed = struct {
     sim_io: SimIo,
     config: config_module.Config,
     server: ServerType,
-    credentials: [1]?Credentials,
+    certificates: CertificateStore,
     origin: Origin,
     client: Client,
     /// A second client, started when the first is done — while its
@@ -254,16 +254,16 @@ const Bed = struct {
         });
         try bed.server.init(arena, &bed.sim_io, &bed.config, limits);
         try bed.server.bindExtensions(&.{ .arena = arena });
-        bed.credentials = .{try Credentials.load(arena, cert_pem, key_pem, .{ .deterministic_nonce = true })};
+        try bed.certificates.init(arena, &bed.config, .{ .deterministic_nonce = true });
         bed.late_first = 0;
-        bed.server.setTlsCredentials(&bed.credentials);
+        bed.server.setCertificates(&bed.certificates);
         try bed.origin.start(&bed.sim_io);
         try bed.server.start();
         return bed;
     }
 
     fn destroy(bed: *Bed) void {
-        if (bed.credentials[0]) |*credentials| credentials.deinit();
+        bed.certificates.deinit();
         bed.arena_state.deinit();
         std.testing.allocator.destroy(bed);
     }

@@ -31,10 +31,8 @@ const extension = @import("extension.zig");
 const Budget = @import("budget.zig").Budget;
 const Server = @import("Server.zig").Server;
 const ProductionIo = @import("io/production.zig").Io;
-const Credentials = @import("tls/Credentials.zig");
-const certificate_set = @import("tls/certificate_set.zig");
+const CertificateStore = @import("tls/CertificateStore.zig");
 const libcrypto_heap = @import("tls/libcrypto_heap.zig");
-const trust = @import("tls/trust.zig");
 
 const Config = config_module.Config;
 const Options = @import("Options.zig");
@@ -277,10 +275,7 @@ pub fn App(comptime extensions: extension.Extensions) type {
             var server: ServerType = undefined;
             try server.init(arena, &global_io, config, config.limits);
             try server.bindExtensions(&.{ .arena = arena });
-            if (resources.tls_credentials.len > 0) {
-                server.setTlsCredentials(resources.tls_credentials);
-                server.setTlsCertificateSets(resources.tls_certificate_sets);
-            }
+            if (resources.certificates) |certificates| server.setCertificates(certificates);
             global_io.installProcessSignals();
             try server.start();
             try global_io.run();
@@ -407,17 +402,13 @@ pub fn App(comptime extensions: extension.Extensions) type {
             // Certificates parsed before the loop: a pair that will not
             // parse stops the process here, where the error can still
             // name it, rather than surfacing as a broken connection (§4).
-            const tls_credentials = try loadTlsCredentials(arena, config);
-            assert(tls_credentials.len == 0 or tls_credentials.len == config.listeners.len);
-            const tls_certificate_sets = try loadTlsCertificateSets(arena, config, tls_credentials);
-            assert(tls_certificate_sets.len == tls_credentials.len);
+            const certificates = try loadCertificates(arena, config);
             // Last, so what a config gets wrong is named before what the
             // box refuses it.
             try openLoop(io, arena, config, demands, log_sink_fd);
             return .{
                 .log_sink_fd = log_sink_fd,
-                .tls_credentials = tls_credentials,
-                .tls_certificate_sets = tls_certificate_sets,
+                .certificates = certificates,
             };
         }
 
@@ -472,13 +463,8 @@ var libcrypto_heap_storage: [constants.libcrypto_heap_bytes]u8 align(16) = undef
 const StartupResources = struct {
     /// The fd `ProductionIo` writes access-log bytes to (§8).
     log_sink_fd: @TypeOf(ProductionIo.log_sink_stdout),
-    /// One slot per listener, null where the listener is plaintext —
-    /// empty when nothing terminates TLS.
-    tls_credentials: []const ?Credentials,
-    /// #297: per listener, the certificates a server name chooses among
-    /// (the default first), empty where it holds one. One slot per
-    /// listener whenever `tls_credentials` has any, empty otherwise.
-    tls_certificate_sets: []const []const certificate_set.Choice,
+    /// The listeners' certificates, or null when nothing uses TLS.
+    certificates: ?*CertificateStore,
 };
 
 /// What a check run prints beside the budget: what it was asked about,
@@ -576,17 +562,17 @@ fn openLogSinkFd(config: *const Config) !@TypeOf(ProductionIo.log_sink_stdout) {
     }
 }
 
-/// Every listener's default certificate pair, parsed from the bytes the
-/// config carries (§4, #417): one slot per listener, null where the
-/// listener is plaintext. This is where a bad certificate stops the
-/// proxy, rather than on the first handshake, where it would read as a
-/// failed connection instead of a wrong config.
-fn loadTlsCredentials(arena: std.mem.Allocator, config: *const Config) ![]const ?Credentials {
+/// Every certificate the listeners hold (§4, #417), loaded from the bytes
+/// the config carries, or null when nothing terminates TLS. This is where
+/// a bad certificate stops the proxy, rather than on the first handshake,
+/// where it would read as a failed connection instead of a wrong config.
+fn loadCertificates(arena: std.mem.Allocator, config: *const Config) !?*CertificateStore {
     assert(config.listeners.len >= 1);
     if (config.limits.tls_engines == 0 and !config_module.originTls(config.clusters)) {
         // No listener terminates TLS and no origin is reached over it:
         // nothing to load, and no libcrypto heap to reserve either.
-        return &.{};
+        assert(config.certificateCount() == 0);
+        return null;
     }
     // Before any credential: `Credentials.load` calls libcrypto, and the
     // allocator swap is refused once anything has allocated. If it fails
@@ -600,97 +586,10 @@ fn loadTlsCredentials(arena: std.mem.Allocator, config: *const Config) ![]const 
         );
         return error.LibcryptoHeapUnavailable;
     }
-    const credentials = try arena.alloc(?Credentials, config.listeners.len);
-    for (config.listeners, credentials, 0..) |listener, *slot, index| {
-        const tls = listener.tls orelse {
-            slot.* = null;
-            continue;
-        };
-        slot.* = Credentials.load(arena, tls.cert_pem, tls.key_pem, .{}) catch |err| {
-            std.debug.print("zoxy: listener {d} cannot use {s}: {t}\n", .{ index, tls.label, err });
-            return err;
-        };
-    }
-    // One slot per listener, in listener order: `Server` indexes this by
-    // listener index.
-    assert(credentials.len == config.listeners.len);
-    return credentials;
-}
-
-/// Every listener's further certificates (#297), parsed beside its
-/// default and named by the DNS names each leaf covers. A further
-/// certificate that names no DNS host could never be chosen, so it stops
-/// startup rather than sit in the table as a typo nobody notices.
-fn loadTlsCertificateSets(
-    arena: std.mem.Allocator,
-    config: *const Config,
-    credentials: []const ?Credentials,
-) ![]const []const certificate_set.Choice {
-    if (credentials.len == 0) return &.{};
-    assert(credentials.len == config.listeners.len);
-    const sets = try arena.alloc([]const certificate_set.Choice, credentials.len);
-    for (config.listeners, credentials, sets, 0..) |listener, *default_credentials, *set, index| {
-        set.* = &.{};
-        const tls = listener.tls orelse continue;
-        if (tls.certificates.len == 0) continue;
-        set.* = try loadCertificateSet(arena, &tls, &default_credentials.*.?, index);
-    }
-    assert(sets.len == credentials.len);
-    return sets;
-}
-
-/// One listener's set: its default first, then each further pair in
-/// config order.
-fn loadCertificateSet(
-    arena: std.mem.Allocator,
-    tls: *const Config.Listener.Tls,
-    default_credentials: *const Credentials,
-    index: usize,
-) ![]const certificate_set.Choice {
-    assert(tls.certificates.len >= 1);
-    const choices = try arena.alloc(certificate_set.Choice, 1 + tls.certificates.len);
-    choices[0] = .{
-        .credentials = default_credentials,
-        .names = try leafNames(arena, default_credentials, tls.label, index),
-        .schemes = default_credentials.schemes(),
-    };
-    const loaded = try arena.alloc(Credentials, tls.certificates.len);
-    for (tls.certificates, loaded, choices[1..]) |certificate, *credentials, *choice| {
-        credentials.* = Credentials.load(arena, certificate.cert_pem, certificate.key_pem, .{}) catch |err| {
-            std.debug.print("zoxy: listener {d} cannot use {s}: {t}\n", .{ index, certificate.label, err });
-            return err;
-        };
-        choice.* = .{
-            .credentials = credentials,
-            .names = try leafNames(arena, credentials, certificate.label, index),
-            .schemes = credentials.schemes(),
-        };
-        if (choice.names.len == 0) {
-            std.debug.print(
-                "zoxy: listener {d}: {s} names no DNS host, so no server name could choose it\n",
-                .{ index, certificate.label },
-            );
-            return error.CertificateNamesNoHost;
-        }
-    }
-    assert(choices[0].credentials == default_credentials);
-    return choices;
-}
-
-/// The DNS names a loaded certificate's leaf covers, or a startup error
-/// naming the pair by its label.
-fn leafNames(
-    arena: std.mem.Allocator,
-    credentials: *const Credentials,
-    label: []const u8,
-    index: usize,
-) ![]const []const u8 {
-    assert(credentials.chain.len >= 1);
-    assert(label.len >= 1);
-    return trust.dnsNames(arena, credentials.chain[0]) catch |err| {
-        std.debug.print("zoxy: listener {d}: cannot read the names in {s}: {t}\n", .{ index, label, err });
-        return err;
-    };
+    const store = try arena.create(CertificateStore);
+    try store.init(arena, config, .{});
+    assert(store.listeners.len == config.listeners.len);
+    return store;
 }
 
 test "checkExitFor: the box's refusals are told from the config's" {

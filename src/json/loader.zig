@@ -77,8 +77,6 @@ pub const SpellingError = error{
     ListenerTlsClientVerifyUnknown,
     ListenerTlsClientCaUnreadable,
     RouteHeaderMatchKind,
-    ListenerTlsCertPathEmpty,
-    ListenerTlsKeyPathEmpty,
     /// A listener's certificate or key file that the file seam could not
     /// read, or that is past `tls_pem_bytes_max` (#417).
     ListenerTlsFileUnreadable,
@@ -897,6 +895,7 @@ fn tlsOf(
         .cert_pem = pair.cert_pem,
         .key_pem = pair.key_pem,
         .label = pair.label,
+        .source = pair.source,
         .alpn = try alpnOf(arena, tls.alpn),
         .groups = groupsOf(arena, tls.groups) catch |err| switch (err) {
             error.GroupUnknown => return error.ListenerTlsGroupsUnknown,
@@ -1391,6 +1390,7 @@ fn timeoutsOf(timeouts_json: *const TimeoutsJson) Options.Timeouts {
         .max_lifetime_ms = timeouts_json.max_lifetime_ms,
         .drain_deadline_ms = timeouts_json.drain_deadline_ms,
         .loop_watchdog_ms = timeouts_json.loop_watchdog_ms,
+        .certificate_refresh_ms = timeouts_json.certificate_refresh_ms,
     };
     // A stated budget always wins over the derived one, and the derived
     // one fills only an absent key.
@@ -1455,6 +1455,8 @@ fn readCertificatePair(
         .cert_pem = try readListenerPem(arena, files, cert_path),
         .key_pem = try readListenerPem(arena, files, key_path),
         .label = try std.fmt.allocPrint(arena, "'{s}' + '{s}'", .{ cert_path, key_path }),
+        // Read again by the running process when they change (#538).
+        .source = .{ .cert_path = cert_path, .key_path = key_path },
     };
     assert(pair.label.len > cert_path.len + key_path.len);
     return pair;
@@ -3493,6 +3495,9 @@ pub const TimeoutsJson = struct {
     /// default. Unlike the two caps above, zero is rejected: probing is
     /// switched per cluster (`check`), never by zeroing its interval.
     health_interval_ms: u32 = defaults.timeouts.health_interval_ms,
+    /// Optional #538 pacing; absent means a minute. Zero is a choice and
+    /// not a mistake: the files are then looked at only on a SIGHUP.
+    certificate_refresh_ms: u32 = defaults.timeouts.certificate_refresh_ms,
 
     pub const schema_doc = "Connection lifecycle deadlines, in milliseconds.";
     pub const schema_fields = .{
@@ -3545,6 +3550,13 @@ pub const TimeoutsJson = struct {
         .health_interval_ms = .{
             .desc = "Pause between health-probe sweeps over checked clusters.",
             .minimum = 1,
+            .maximum = constants.timeout_ms_max,
+        },
+        .certificate_refresh_ms = .{
+            .desc = "How often each listener certificate's files are checked for a " ++
+                "renewal, which then serves new handshakes without a restart. " ++
+                "0 checks only on SIGHUP.",
+            .minimum = 0,
             .maximum = constants.timeout_ms_max,
         },
     };
@@ -3970,6 +3982,24 @@ test "config: request_ms is optional, defaults off, and shares the timeout ceili
         defer std.testing.allocator.free(json);
         try expectParseError(error.TimeoutOverLimit, json);
     }
+}
+
+test "config: certificate_refresh_ms may be zero, and has the shared ceiling (#538)" {
+    const head = "{\"listeners\":[{\"bind\":\"127.0.0.1:1\",\"l4\":{\"cluster\":\"a\"}}]," ++
+        "\"clusters\":{\"a\":{\"endpoints\":[\"127.0.0.1:2\"]}},\"timeouts\":{\"certificate_refresh_ms\":";
+    for ([_]u32{ 0, 1, constants.timeout_ms_max }) |refresh_ms| {
+        const json = try std.fmt.allocPrint(std.testing.allocator, "{s}{d}}}}}", .{ head, refresh_ms });
+        defer std.testing.allocator.free(json);
+        var arena_state: std.heap.ArenaAllocator = undefined;
+        defer arena_state.deinit();
+        const parsed = try expectParseOk(&arena_state, json);
+        try std.testing.expectEqual(refresh_ms, parsed.certificate_refresh_ms);
+        // No listener terminates TLS, so there is nothing to look at.
+        try std.testing.expectEqual(0, parsed.renewableCertificates());
+    }
+    const over = try std.fmt.allocPrint(std.testing.allocator, "{s}{d}}}}}", .{ head, @as(u64, constants.timeout_ms_max) + 1 });
+    defer std.testing.allocator.free(over);
+    try expectParseError(error.TimeoutOverLimit, over);
 }
 
 test "config: the whole timeouts block is optional, and every default is usable" {
@@ -8181,6 +8211,12 @@ test "config: the tls block resolves paths, and only shape-checks them" {
         try std.testing.expectEqualStrings(zoxy.tls.testdata.cert_pem, tls.cert_pem);
         try std.testing.expectEqualStrings(zoxy.tls.testdata.cert_pem, tls.key_pem);
         try std.testing.expectEqualStrings("'/c.pem' + '/k.pem'", tls.label);
+        // And remembers where from, for the running process to read it
+        // again (#538).
+        try std.testing.expectEqualStrings("/c.pem", tls.source.?.cert_path);
+        try std.testing.expectEqualStrings("/k.pem", tls.source.?.key_path);
+        try std.testing.expectEqual(1, parsed.renewableCertificates());
+        try std.testing.expectEqual(constants.certificate_refresh_ms_default, parsed.certificate_refresh_ms);
     }
     // A path the file seam cannot read stops the load: the loader reads
     // through it, and nothing downstream touches a filesystem (#417).

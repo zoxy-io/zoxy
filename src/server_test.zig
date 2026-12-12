@@ -11,7 +11,7 @@ const std = @import("std");
 const config_module = @import("config.zig");
 const zoxy_trust = @import("tls/trust.zig");
 const constants = @import("constants.zig");
-const Credentials = @import("tls/Credentials.zig");
+const CertificateStore = @import("tls/CertificateStore.zig");
 const router = @import("http/router.zig");
 const sni_router = @import("net/sni_router.zig");
 const client_hello = @import("net/client_hello.zig");
@@ -44,6 +44,9 @@ const Origin = origin_mod.Origin(SimIo);
 // is exactly what does not exist.
 const fixture_cert_pem = @embedFile("tls/testdata/cert.pem");
 const fixture_key_pem = @embedFile("tls/testdata/key.pem");
+/// What that pair's files hold once it is renewed (#538).
+const renewed_cert_pem = @embedFile("tls/testdata/renewed-cert.pem");
+const renewed_key_pem = @embedFile("tls/testdata/renewed-key.pem");
 /// The fixture certificate's SAN. A client that offered any other name
 /// would fail verification for a reason unrelated to what is under test.
 const fixture_host_name = "spike.zoxy.test";
@@ -297,10 +300,9 @@ pub const TestBed = struct {
     config: config_module.Config,
     server: ServerSim,
     scenario: Scenario,
-    /// One slot, matching the one listener. Held by the bed rather than
-    /// by the server because a `Credentials` owns a libcrypto key with a
-    /// single `deinit`, and the server borrows what it is handed.
-    tls_credentials: [1]?Credentials,
+    /// Held by the bed rather than by the server because it owns libcrypto
+    /// keys, freed once, and the server borrows what it is handed.
+    certificates: ?CertificateStore,
 
     pub const SetUpOptions = struct {
         server: ServerSim.InitOptions = .{ .conn_slots = 4, .relay_buffers = 2 },
@@ -353,6 +355,11 @@ pub const TestBed = struct {
         /// Set `server.tls_engines` alongside; the two are checked against
         /// each other the way a real config's are.
         tls: bool = false,
+        /// What the TLS listener's certificate files hold over the run
+        /// (#538), under `certificate_source`'s paths and looked at every
+        /// `certificate_refresh_ms`; none leaves the pair as it started.
+        certificate_files: []const simulated.ScriptedFile = &.{},
+        certificate_refresh_ms: u32 = 100,
         /// #304: the TLS listener's client CA, when `tls` is set.
         tls_client_ca: ?config_module.Config.Listener.ClientCa = null,
         /// The origin on a socket path instead of an IP port (#303): the
@@ -370,6 +377,10 @@ pub const TestBed = struct {
     };
 
     const origin_socket_path = "/run/zoxy-test/l4-origin.sock";
+    const certificate_source: config_module.Config.Listener.CertificateSource = .{
+        .cert_path = "/tls/tls.crt",
+        .key_path = "/tls/tls.key",
+    };
 
     pub fn bindAddress() std.Io.net.IpAddress {
         return std.Io.net.IpAddress.parseLiteral("127.0.0.1:8080") catch unreachable;
@@ -444,6 +455,21 @@ pub const TestBed = struct {
         }
     }
 
+    /// The one listener's `tls` block, which `loadCredentials` loads the
+    /// certificates from, or null for a plaintext scenario.
+    fn tlsStated(options: *const SetUpOptions) ?config_module.Config.Listener.Tls {
+        if (!options.tls) return null;
+        return .{
+            .cert_pem = fixture_cert_pem,
+            .key_pem = fixture_key_pem,
+            .label = "the bed's fixture",
+            .source = if (options.certificate_files.len == 0) null else certificate_source,
+            .alpn = &.{},
+            .groups = config_module.group.default_offer,
+            .client_ca = options.tls_client_ca,
+        };
+    }
+
     /// The bed's TLS credentials, loaded apart from `setUp` for the
     /// length limit — and it is the half worth naming, since the
     /// deterministic-nonce option below is a §9 property (a seeded run
@@ -454,19 +480,16 @@ pub const TestBed = struct {
         options: SetUpOptions,
         server_options: ServerSim.InitOptions,
     ) !void {
-        bed.tls_credentials = .{null};
+        bed.certificates = null;
+        bed.sim_io.simProcess().files = options.certificate_files;
         if (options.tls) {
             assert(server_options.tls_engines >= 1);
-            bed.tls_credentials[0] = try Credentials.load(
-                arena,
-                fixture_cert_pem,
-                fixture_key_pem,
-                // Deterministic signatures, so a seeded run replays a
-                // byte-exact handshake — the §9 property the whole
-                // simulation rests on. Never set in production.
-                .{ .deterministic_nonce = true },
-            );
-            bed.server.setTlsCredentials(&bed.tls_credentials);
+            bed.certificates = @as(CertificateStore, undefined);
+            // Deterministic signatures, so a seeded run replays a
+            // byte-exact handshake — the §9 property the whole
+            // simulation rests on. Never set in production.
+            try bed.certificates.?.init(arena, &bed.config, .{ .deterministic_nonce = true });
+            bed.server.setCertificates(&bed.certificates.?);
         }
     }
 
@@ -532,20 +555,7 @@ pub const TestBed = struct {
             .protocol = .l4,
             .proxy_protocol = options.proxy_protocol,
             .connection_policies = bed.connectionPolicies(options.connection_policy),
-            // The bed loads its credentials itself from these same bytes,
-            // so what this states is only that the listener terminates —
-            // which is what `Server.start` checks its credentials against.
-            .tls = if (options.tls)
-                .{
-                    .cert_pem = fixture_cert_pem,
-                    .key_pem = fixture_key_pem,
-                    .label = "the bed's fixture",
-                    .alpn = &.{},
-                    .groups = config_module.group.default_offer,
-                    .client_ca = options.tls_client_ca,
-                }
-            else
-                null,
+            .tls = tlsStated(&options),
         }};
         bed.config = .{
             .listeners = &bed.listeners,
@@ -562,6 +572,7 @@ pub const TestBed = struct {
             .tunnel_timeout_ms = constants.tunnel_ms_default,
             .access_log_sink = if (options.access_log) .stdout else null,
             .health_interval_ms = options.health_interval_ms,
+            .certificate_refresh_ms = options.certificate_refresh_ms,
         };
         var server_options = options.server;
         server_options.access_log_buffer_bytes = if (options.access_log)
@@ -599,9 +610,7 @@ pub const TestBed = struct {
     }
 
     pub fn tearDown(bed: *TestBed) void {
-        if (bed.tls_credentials[0]) |*credentials| {
-            credentials.deinit();
-        }
+        if (bed.certificates) |*certificates| certificates.deinit();
         bed.arena_state.deinit();
     }
 
@@ -2315,7 +2324,7 @@ test "tls: the engine pool hands out what the config provisioned, and no more" {
     });
     defer bed.tearDown();
 
-    const credentials = &bed.tls_credentials[0].?;
+    const credentials = bed.certificates.?.credentialsFor(0).?;
     const first = try bed.server.acquireTlsEngine(credentials, &.{}, &.{}, config_module.group.default_offer, null);
     const second = try bed.server.acquireTlsEngine(credentials, &.{}, &.{}, config_module.group.default_offer, null);
     try std.testing.expect(first != second);
@@ -2361,7 +2370,7 @@ test "tls: two engines from one seed produce one handshake, replayed" {
         });
         defer bed.tearDown();
 
-        const engine = try bed.server.acquireTlsEngine(&bed.tls_credentials[0].?, &.{}, &.{}, config_module.group.default_offer, null);
+        const engine = try bed.server.acquireTlsEngine(bed.certificates.?.credentialsFor(0).?, &.{}, &.{}, config_module.group.default_offer, null);
         // The ServerHello random is the engine's seeded input made
         // visible: it goes on the wire verbatim, so comparing it compares
         // what the peer would see.
@@ -2596,6 +2605,137 @@ test "tls: an L4 listener terminates, and relays the plaintext both ways" {
         client.app_received[0..client.app_received_len],
     );
     try std.testing.expect(bed.server.reconcile());
+    try bed.expectDrained();
+}
+
+/// TLS clients started one at a time at set instants, the drain begun once
+/// the last of them is done: what a listener shows over a run (#538).
+const TimedClients = struct {
+    wind_down: TlsWindDown,
+    clients: [4]TlsClient = undefined,
+    starts_ms: []const u64,
+    started: u8 = 0,
+    timer: SimIo.Completion = .{},
+    /// Beside the client that starts then.
+    hangup_at: ?u8 = null,
+
+    fn begin(timed: *TimedClients, bed: *TestBed) void {
+        assert(timed.starts_ms.len >= 1);
+        assert(timed.starts_ms.len <= timed.clients.len);
+        timed.wind_down = .{ .bed = bed, .expected = @intCast(timed.starts_ms.len) };
+        timed.armNext(0);
+    }
+
+    fn armNext(timed: *TimedClients, after_ms: u64) void {
+        const delay_ms = timed.starts_ms[timed.started] - after_ms;
+        timed.wind_down.bed.sim_io.timerStart(&timed.timer, delay_ms * std.time.ns_per_ms, TimedClients, timed, onStart);
+    }
+
+    fn onStart(timed: *TimedClients, result: Io.TimerError!void) void {
+        result catch unreachable; // Nothing cancels it.
+        const bed = timed.wind_down.bed;
+        const index = timed.started;
+        if (timed.hangup_at == index) {
+            bed.sim_io.simProcess().scheduleSignal(.hangup, bed.sim_io.nowNs());
+        }
+        timed.clients[index].start(&bed.sim_io, TestBed.bindAddress(), .{
+            .host_name = fixture_host_name,
+            .app_data = echo_token,
+            .close_after_echo = true,
+        }) catch unreachable; // A dial is an op, and the address is the bed's.
+        timed.wind_down.attach(&timed.clients[index]);
+        timed.started += 1;
+        if (timed.started < timed.starts_ms.len) timed.armNext(timed.starts_ms[index]);
+    }
+
+    /// Whether the leaf client `index` was shown is `cert_pem`'s.
+    fn expectShown(timed: *const TimedClients, index: usize, cert_pem: []const u8) !void {
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const anchors = try zoxy_trust.parseAnchors(arena_state.allocator(), cert_pem);
+        const leaf: std.crypto.Certificate = .{ .buffer = anchors[0], .index = 0 };
+        const parsed = try leaf.parse();
+        try std.testing.expectEqualSlices(u8, parsed.pubKey(), timed.clients[index].serverPublicKey().?);
+    }
+};
+
+const ms = std.time.ns_per_ms;
+
+test "tls: a certificate renewed on disk is shown to the next client (#538)" {
+    // Each file's life: the key is written first, so for 200 ms the pair is
+    // two halves of different ones; later the certificate is gone, then
+    // there but empty, and none of it may cost a client its handshake.
+    const files = [_]simulated.ScriptedFile{
+        .{ .path = "/tls/tls.crt", .phases = &.{
+            .{ .from_ns = 0, .contents = fixture_cert_pem },
+            .{ .from_ns = 500 * ms, .contents = renewed_cert_pem },
+            .{ .from_ns = 1_000 * ms, .contents = null },
+            .{ .from_ns = 1_500 * ms, .contents = "" },
+        } },
+        .{ .path = "/tls/tls.key", .phases = &.{
+            .{ .from_ns = 0, .contents = fixture_key_pem },
+            .{ .from_ns = 300 * ms, .contents = renewed_key_pem },
+        } },
+    };
+    var bed: TestBed = undefined;
+    try bed.setUp(std.testing.allocator, .{
+        .sim = .{ .seed = 538, .faults = simulated.short_transfers, .dump_on_abort = false },
+        .server = .{ .conn_slots = 4, .relay_buffers = 2, .tls_engines = 2 },
+        .tls = true,
+        .certificate_files = &files,
+    });
+    defer bed.tearDown();
+    var timed: TimedClients = .{ .wind_down = undefined, .starts_ms = &.{ 10, 450, 800, 1_900 } };
+    timed.begin(&bed);
+    try bed.sim_io.run();
+
+    try timed.expectShown(0, fixture_cert_pem);
+    try timed.expectShown(1, fixture_cert_pem); // The half written pair.
+    try timed.expectShown(2, renewed_cert_pem);
+    try timed.expectShown(3, renewed_cert_pem); // Neither gone nor empty.
+    const counters = &bed.server.counters;
+    try std.testing.expectEqual(@as(u64, 4), counters.get("tls_handshakes_completed"));
+    try std.testing.expectEqual(@as(u64, 0), counters.get("tls_handshake_failed"));
+    try std.testing.expectEqual(@as(u64, 1), counters.get("tls_certificates_renewed"));
+    // Once for the two halves and once for the empty file, however often
+    // they were looked at; at every look for the one that was gone, which
+    // may be this process's trouble rather than the file's.
+    try std.testing.expect(counters.get("tls_certificate_renewals_refused") >= 4);
+    try std.testing.expect(counters.get("tls_certificate_renewals_refused") <= 2 + 5);
+    try bed.expectDrained();
+}
+
+test "tls: with no refresh, a certificate waits for SIGHUP (#538)" {
+    const files = [_]simulated.ScriptedFile{
+        .{ .path = "/tls/tls.crt", .phases = &.{
+            .{ .from_ns = 0, .contents = fixture_cert_pem },
+            .{ .from_ns = 100 * ms, .contents = renewed_cert_pem },
+        } },
+        .{ .path = "/tls/tls.key", .phases = &.{
+            .{ .from_ns = 0, .contents = fixture_key_pem },
+            .{ .from_ns = 100 * ms, .contents = renewed_key_pem },
+        } },
+    };
+    var bed: TestBed = undefined;
+    try bed.setUp(std.testing.allocator, .{
+        .sim = .{ .seed = 539, .faults = simulated.short_transfers, .dump_on_abort = false },
+        .server = .{ .conn_slots = 4, .relay_buffers = 2, .tls_engines = 2 },
+        .tls = true,
+        .certificate_files = &files,
+        .certificate_refresh_ms = 0,
+    });
+    defer bed.tearDown();
+    // The signal comes with the second client, and is acted on within a
+    // tick: after that handshake, and before the third.
+    var timed: TimedClients = .{ .wind_down = undefined, .starts_ms = &.{ 10, 5_500, 7_000 }, .hangup_at = 1 };
+    timed.begin(&bed);
+    try bed.sim_io.run();
+
+    try timed.expectShown(0, fixture_cert_pem);
+    try timed.expectShown(1, fixture_cert_pem);
+    try timed.expectShown(2, renewed_cert_pem);
+    try std.testing.expectEqual(@as(u64, 1), bed.server.counters.get("tls_certificates_renewed"));
+    try std.testing.expectEqual(@as(u64, 0), bed.server.counters.get("tls_certificate_renewals_refused"));
     try bed.expectDrained();
 }
 

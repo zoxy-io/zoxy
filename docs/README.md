@@ -1110,17 +1110,51 @@ the rest. A step with nothing the client can verify passes to the next.
 When no step has anything, the client is shown the best name match and the
 handshake fails for want of a common signature scheme.
 
-Every file is read once at startup. A pair in the list whose certificate
-names no DNS host could never be chosen, so it stops startup instead. One
-process loads at most 256 certificates across all its listeners, each
-listener's default included, because every key is held in the fixed
-libcrypto heap; the loader refuses more. A new certificate takes a
-restart, like any other config change.
+A pair in the list whose certificate names no DNS host could never be
+chosen, so it stops startup instead. One process loads at most 256
+certificates across all its listeners, each listener's default included,
+because every key is held in the fixed libcrypto heap; the loader refuses
+more. Adding a pair to the list takes a restart, like any other config
+change. Replacing what its files hold [does not](#renewing-a-certificate).
 
 zoxy does not check that a route's `host` is covered by some certificate.
 A route host can be an IP address, and the default certificate is what a
 client that asked for an uncovered name is shown; a verifying client then
 refuses the handshake itself.
+
+#### Renewing a certificate
+
+Write the renewed certificate and key to the files the config names. zoxy
+finds them within a minute and shows new handshakes the new certificate,
+with no restart and no connection closed.
+
+```console
+zoxy: listener 0 serves the renewed '/etc/zoxy/cert.pem' + '/etc/zoxy/key.pem'
+```
+
+- **When it looks.** Every `timeouts.certificate_refresh_ms`, 60000 by
+  default, and within a second of a `SIGHUP`, which is what to send from an
+  ACME client's deploy hook. `0` leaves it to the signal. A look compares
+  the files' identity and times, and reads only a pair that changed.
+- **What it checks.** Everything a start does: that both files parse, that
+  the key is the certificate's, and, for a pair in `certificates`, that it
+  names a DNS host. The names may change, and so may the kind of key. A
+  certificate's dates are not checked, at a start either.
+- **When it refuses.** The old certificate keeps serving, the reason goes
+  to stderr once, and `zoxy_tls_certificate_renewals_refused` counts it.
+  Files written one after the other are refused in between and taken once
+  both are there, so one refusal beside a renewal is normal. Alert on
+  refusals that no `zoxy_tls_certificates_renewed` follows: the old
+  certificate serves until it expires.
+- **Open connections** keep the certificate they were shown. One still in
+  its handshake finishes with the one it began with.
+- **Permissions.** The running process reads the files again, as its own
+  user. Files that only root could read at startup cannot be renewed.
+
+This covers every listener's `cert`, `key` and `certificates`, over TCP and
+QUIC. Every other file is read once: a `client_ca` bundle and the `ca` of a
+cluster's `tls` still take a restart, and so does everything in the config
+itself, the paths included.
 
 #### Session resumption
 
@@ -2229,7 +2263,7 @@ never serves, so its report can use stdout.
 | signal | effect |
 |---|---|
 | `SIGTERM`, `SIGINT` | drain in-flight connections, then exit 0 |
-| `SIGHUP` | reopen the access log's `file` sink for rotation; nothing else |
+| `SIGHUP` | reopen the access log's `file` sink for rotation, and look at the listeners' certificate files for a [renewal](#renewing-a-certificate) |
 | `SIGUSR1` | ignored |
 
 A completed drain prints the counters once on its way out. A stuck drain
@@ -2269,9 +2303,10 @@ budgets (DESIGN.md §5/§8; closed-form except where marked):
           + h2 origins 0 x 0 B + origin streams 0 x 0 B
           + https origin sessions 0 x 0 B
           + dns resolver 0 B (0 queries, for clusters that follow names)
+          + certificates 0 B (0 held, 0 renewed from their files)
           + config arena 9 KiB (measured, not closed-form)
   fds     4093 required (asserted against RLIMIT_NOFILE)
-  ring    4096 entries, completion queue 8192, in-flight ops <= 5559
+  ring    4096 entries, completion queue 8192, in-flight ops <= 5560
   config  1 listener(s), 1 cluster(s), 0 error page(s), access log off
   rlimit  RLIMIT_NOFILE 1024 soft, 524288 hard (a start raises the soft limit to the fd budget)
   check   config.json: valid, and this box can start it
@@ -2311,10 +2346,11 @@ sink if it is absent, as a start does.
 
 ### Replacing a running instance
 
-There is no reload. The pools, the ring and every table are sized from the
-config at startup and never grow, so nothing re-reads the file. `SIGHUP`
-only rotates the log, and hot restart is a non-goal
-([DESIGN.md](DESIGN.md) §1).
+There is no config reload. The pools, the ring and every table are sized
+from the config at startup and never grow, so nothing re-reads the file,
+`SIGHUP` included, and hot restart is a non-goal
+([DESIGN.md](DESIGN.md) §1). A [renewed certificate](#renewing-a-certificate)
+needs none of this: zoxy takes it while it serves.
 
 Instead, every listener is bound with `SO_REUSEPORT`, so a second process
 can hold the same port as the first. Replacing a config takes two commands,
@@ -2455,10 +2491,26 @@ flight. Two settings make a rollout clean:
 hook, so it must cover both and some room. `preStop.sleep` needs Kubernetes
 1.30 or newer; the image has no shell for an `exec` hook.
 
+#### Certificates
+
+Mount the Secret as a volume and name its files in the listener's `tls`
+block. When cert-manager renews it, the kubelet updates the volume, usually
+within a minute or two, and zoxy
+[takes the new pair](#renewing-a-certificate) without a rollout. Do not
+mount single files with `subPath`: Kubernetes never updates those.
+
+```json
+"tls": { "cert": "/etc/zoxy/tls/tls.crt", "key": "/etc/zoxy/tls/tls.key" }
+```
+
+A Secret's files belong to root and are readable by every user unless you
+set `defaultMode`. If you tighten it to `0440`, set the pod's `fsGroup` to
+zoxy's group, 65532, so zoxy can still read the key.
+
 #### Changing the config
 
-There is [no reload](#replacing-a-running-instance): a ConfigMap edited in
-place changes nothing until the pods restart. Make every change a rollout
+There is [no config reload](#replacing-a-running-instance): a ConfigMap
+edited in place changes nothing until the pods restart. Make every change a rollout
 by putting a hash of the config in the ConfigMap's name, as kustomize's
 `configMapGenerator` does, or in a pod annotation.
 
@@ -2497,7 +2549,8 @@ in it are optional; these are the defaults:
     "max_lifetime_ms": 0,
     "request_ms": 0,
     "tunnel_ms": 3600000,
-    "health_interval_ms": 2000
+    "health_interval_ms": 2000,
+    "certificate_refresh_ms": 60000
 }
 ```
 
@@ -2527,6 +2580,7 @@ policy.
 | `request_ms` | `0` | cap on one L7 exchange, **not** refreshed by activity. Bounds a slow request; `idle_ms` only bounds a stalled one. `0` disables. A gRPC call's own `grpc-timeout` caps it too, when earlier |
 | `tunnel_ms` | `3600000` | whole life of a [tunnelled upgrade](#websocket); replaces the three above once one is established. 1 s to 1 day; `0` is **not** allowed |
 | `health_interval_ms` | `2000` | pause between health-probe sweeps |
+| `certificate_refresh_ms` | `60000` | how often listener certificates' files are checked for a [renewal](#renewing-a-certificate); `0` checks only on `SIGHUP` |
 | `loop_watchdog_ms` | absent | kill the process if its event loop completes nothing for this long. Off when absent; 2 s minimum |
 
 `loop_watchdog_ms` is the only deadline here that is not about a
@@ -2855,7 +2909,7 @@ writes, never during one, so every line accepted after the signal lands in
 the new file. `zoxy_access_log_reopened` counts successful rotations. A
 successful reopen also repairs a sink that had broken, since what broke was
 the fd the rotation just replaced. On a `stdout` sink, or with no log
-configured, `SIGHUP` does nothing.
+configured, `SIGHUP` does nothing to it.
 
 ### Proxy-Status
 

@@ -35,6 +35,9 @@ chain: []const []const u8,
 /// The engine's view. Held by value and handed to `zssl.ServerHandshake`
 /// by pointer, so a loaded Credentials must not be copied.
 inner: zssl.Credentials,
+/// Handshakes reading these credentials now (#538). Apart from the struct,
+/// since every engine shares them through a const pointer.
+pins: *u32,
 
 pub const LoadError = error{
     NoCertificates,
@@ -84,6 +87,8 @@ pub fn load(
     // breaks. An oversized chain is a startup error naming the limit,
     // not a `stage` assertion on the first client to arrive.
     comptime assert(zssl.Credentials.chain_bytes_max == constants.tls_cert_chain_bytes_max);
+    const pins = try arena.create(u32);
+    pins.* = 0;
     const storage = try arena.alloc(u8, zssl.Credentials.chain_bytes_max);
     var inner = zssl.Credentials.load(cert_pem, key_pem, storage, options.deterministic_nonce) catch |err| switch (err) {
         // zssl reports "no usable chain" for both an empty PEM and one
@@ -126,7 +131,27 @@ pub fn load(
     // struct being moved into the server's credentials array.
     const chain = try arena.alloc([]const u8, decoded.len);
     @memcpy(chain, decoded);
-    return .{ .chain = chain, .inner = inner };
+    return .{ .chain = chain, .inner = inner, .pins = pins };
+}
+
+/// A handshake takes these credentials up (#538): they must not be freed
+/// until it lets go.
+pub fn pin(credentials: *const Credentials) void {
+    assert(credentials.chain.len >= 1);
+    assert(credentials.pins.* < constants.tls_engines_max);
+    credentials.pins.* += 1;
+}
+
+pub fn unpin(credentials: *const Credentials) void {
+    assert(credentials.chain.len >= 1);
+    assert(credentials.pins.* >= 1);
+    credentials.pins.* -= 1;
+}
+
+/// How many handshakes hold them.
+pub fn pinned(credentials: *const Credentials) u32 {
+    assert(credentials.chain.len >= 1);
+    return credentials.pins.*;
 }
 
 /// What `load` signs to learn whether the key is the leaf's. Any bytes
@@ -248,6 +273,7 @@ fn rsaPairing(
 
 pub fn deinit(credentials: *Credentials) void {
     assert(credentials.chain.len >= 1); // Never deinit an unloaded value.
+    assert(credentials.pins.* == 0); // Nor one a handshake still reads.
     credentials.inner.deinit();
     credentials.* = undefined;
 }

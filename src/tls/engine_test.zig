@@ -866,8 +866,76 @@ fn chooseAndConnect(
             engine.outboundSent(staged.len);
         }
         try client.feed(to_client.take(), &to_server);
+        // One certificate is held while the handshake runs, whichever it
+        // settled on, so a renewal frees no other (#538)…
+        var pins: u32 = 0;
+        for (choices) |*choice| pins += choice.credentials.pinned();
+        try std.testing.expectEqual(@as(u32, @intFromBool(!engine.isConnected())), pins);
     }
+    // …and none by a session that has begun, however long it lives.
+    for (choices) |*choice| try std.testing.expectEqual(0, choice.credentials.pinned());
     return .{ .chosen = engine.chosenCertificate(), .rsa = engine.signedWithRsa() };
+}
+
+test "engine: a default renewed before the hello arrives is the one shown (#538)" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var old = try Credentials.load(arena, cert_pem, key_pem, .{});
+    defer old.deinit();
+    var new = try Credentials.load(arena, rsa_cert_pem, rsa_key_pem, .{});
+    defer new.deinit();
+    var further = try Credentials.load(arena, origin_cert_pem, origin_key_pem, .{});
+    defer further.deinit();
+    var choices: [2]certificate_set.Choice = undefined;
+    for (&choices, [_]*const Credentials{ &old, &further }) |*choice, credentials| choice.* = .{
+        .credentials = credentials,
+        .names = try trust.dnsNames(arena, credentials.chain[0]),
+        .schemes = credentials.schemes(),
+    };
+    var engine: Engine = undefined;
+    var plaintext: [Engine.plaintext_bytes_min]u8 = undefined;
+    var body_plaintext: [Engine.plaintext_bytes_min]u8 = undefined;
+    engine.bindPlaintext(&plaintext, &body_plaintext, constants.head_buffer_bytes_default);
+    try engine.init(&.{
+        .key_share_seed = @splat(0x42),
+        .random = @splat(0x43),
+        .credentials = choices[0].credentials,
+        .certificates = &choices,
+    });
+    defer engine.deinit();
+    var client: Client = undefined;
+    // A client that verifies RSA alone: no handshake under the old default,
+    // an ECDSA one, could have served it.
+    try client.initFull(null, "spike.zoxy.test", null, &.{.rsa_pss_rsae_sha256}, group.classical_offer);
+    defer client.hs.deinit();
+    var to_server: Peer = .{};
+    var to_client: Peer = .{};
+    try client.hello(&to_server);
+    const hello = to_server.take();
+    try engine.feed(hello[0 .. hello.len / 2], &to_client.sink());
+    try std.testing.expectEqual(1, old.pinned());
+    // What the store does in place when the default is renewed.
+    choices[0] = .{ .credentials = &new, .names = try trust.dnsNames(arena, new.chain[0]), .schemes = new.schemes() };
+    try engine.feed(hello[hello.len / 2 ..], &to_client.sink());
+    try std.testing.expectEqual(0, engine.chosenCertificate());
+    try std.testing.expectEqual(0, old.pinned());
+    try std.testing.expectEqual(1, new.pinned());
+}
+
+test "engine: a handshake given up on lets its certificate go (#538)" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var credentials = try Credentials.load(arena_state.allocator(), cert_pem, key_pem, .{});
+    defer credentials.deinit();
+    var engine: Engine = undefined;
+    var plaintext: [Engine.plaintext_bytes_min]u8 = undefined;
+    var body_plaintext: [Engine.plaintext_bytes_min]u8 = undefined;
+    engine.bindPlaintext(&plaintext, &body_plaintext, constants.head_buffer_bytes_default);
+    try engine.init(&.{ .key_share_seed = @splat(0x42), .random = @splat(0x43), .credentials = &credentials });
+    try std.testing.expectEqual(1, credentials.pinned());
+    engine.deinit();
+    try std.testing.expectEqual(0, credentials.pinned());
 }
 
 /// The server's leaf as a client was shown it (#297), captured by zssl's

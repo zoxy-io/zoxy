@@ -419,7 +419,23 @@ tls_h2_prng: std.Random.DefaultPrng,
 tls_h2_clients: [tls_client_slots]H2Client,
 /// Streams the HTTP/2 TLS slots heard answered whole, for the census.
 tls_h2_streams: u32,
-tls_credentials: [3]?zoxy.tls.Credentials,
+/// The terminating listener's certificates, or null on a seed with no TLS
+/// clients. Held here, as `App` holds it, because it owns libcrypto keys
+/// that `tearDown` must free.
+certificates: ?zoxy.tls.CertificateStore,
+/// #538: on a seed that draws it, the default certificate's files are
+/// renewed while the clients handshake (`drawRenewal`).
+tls_renewal: bool,
+tls_renewal_refresh_ms: u32,
+/// When a SIGHUP asks for a look of its own, or 0 for never.
+tls_renewal_asked_at_ns: u64,
+tls_renewal_cert: [3]simulated.ScriptedFile.Phase,
+tls_renewal_key: [2]simulated.ScriptedFile.Phase,
+tls_renewal_files: [2]simulated.ScriptedFile,
+/// The default certificate's public key, before its renewal and after it,
+/// and how many handshakes were shown each.
+tls_default_keys: [2][]const u8,
+tls_default_shown: [2]u32,
 /// #297: on a seed that draws it, the terminating listener holds two more
 /// certificates beside its default — a P-384 one and a second P-256 one —
 /// and each TLS slot names one of them, the default's, an unknown name, or
@@ -444,9 +460,6 @@ tls_scheme_offers: [tls_client_slots]zoxy.tls.SchemeOffer,
 tls_group_offers: [tls_client_slots]l7.GroupOffer,
 /// #297 over QUIC: the name each HTTP/3 client's hello asks for.
 h3_names: [h3_clients_max][]const u8,
-tls_sni_credentials: [sni_certificates.len]?zoxy.tls.Credentials,
-tls_certificate_choices: [sni_choices_count]zoxy.tls.certificate_set.Choice,
-tls_certificate_sets: [3][]const zoxy.tls.certificate_set.Choice,
 /// #304: on a seed that draws it, the terminating listener asks every
 /// client for a certificate chaining to the client CA — optionally or
 /// requiring one — and each TLS slot presents nothing, the leaf that CA
@@ -824,6 +837,7 @@ pub fn setUp(harness: *Harness, arena: std.mem.Allocator, seed: u64) !void {
     if (!harness.clean) harness.io.simProcess().shortSinkWrites(500_000);
     harness.drain_at_ns = deriveDrainAt(harness.clean, random);
     harness.drawSni(seed);
+    try harness.drawRenewal(arena, seed);
     harness.drawTlsGroups(seed);
     harness.drawTlsCorruptions(seed);
     harness.drawL4Sni(seed);
@@ -833,6 +847,13 @@ pub fn setUp(harness: *Harness, arena: std.mem.Allocator, seed: u64) !void {
     harness.deriveTopology(random);
     try harness.drawAdmin(arena, seed);
     try harness.startServerAndOrigins(arena, random);
+    // At some moment of the renewal: over a sweep under way, or between
+    // two. Not on a seed with HTTP/3 clients, whose rarest rungs a handful
+    // of schedules reach, and an extra wake would move every one.
+    if (harness.certificates != null and harness.tls_renewal and !harness.quic_http) {
+        const at_ns = harness.tls_renewal_asked_at_ns;
+        if (at_ns != 0) harness.io.simProcess().scheduleSignal(.hangup, harness.io.nowNs() + at_ns);
+    }
     harness.injectOneShotFaults(random);
     harness.populateClients(random);
 
@@ -1917,6 +1938,8 @@ fn deriveServerConfig(
             .request_ms = request_ms,
             .max_lifetime_ms = max_lifetime_ms,
             .drain_deadline_ms = drain_deadline_ms,
+            // Read only where a certificate names its files (#538).
+            .certificate_refresh_ms = harness.tls_renewal_refresh_ms,
             // #311's serving watchdog is off for the whole sweep: a tick
             // every second of virtual time would shift all 4096 schedules,
             // and the seeds that strand `.timer` reach the drain watchdog
@@ -2604,15 +2627,11 @@ fn wireListeners(harness: *Harness, forwarded: ?zoxy.config.Config.Listener.Forw
 /// the L4 relay's transform hooks against the L7 head-fill source and
 /// client-write channel.
 fn terminatingListener(harness: *Harness) zoxy.Options.Listener {
-    // The harness loads its credentials itself from these same bytes, so
-    // what this states is only that the listener terminates — which is
-    // what `Server.start` checks its credentials table against.
     const tls: ?zoxy.Options.Listener.Tls = if (harness.tls_clients >= 1) .{
         .cert_pem = zoxy.tls.testdata.cert_pem,
         .key_pem = zoxy.tls.testdata.key_pem,
         .label = "the harness's fixture",
-        // #297: stated so the config prices them; the harness loads the
-        // set itself, as it loads the default (`loadCertificateSet`).
+        .source = if (harness.tls_renewal) renewal_source else null,
         .certificates = if (harness.tls_sni) &sni_certificates else &.{},
         .client_ca = if (harness.tls_client_verify) |client_verify|
             .{ .ca_pem = zoxy.tls.testdata.client_ca_pem, .verify = client_verify }
@@ -3411,10 +3430,8 @@ fn drawSni(harness: *Harness, seed: u64) void {
     var sni_prng = std.Random.DefaultPrng.init(seed ^ 0x0297_0297_0297_0297);
     const random = sni_prng.random();
     harness.tls_sni = random.boolean();
-    harness.tls_sni_credentials = @splat(null);
     harness.tls_choices_shown = @splat(0);
     harness.tls_scheme_refusals = 0;
-    harness.tls_certificate_sets = .{ &.{}, &.{}, &.{} };
     for (&harness.tls_names, &harness.tls_scheme_offers) |*name, *offer| {
         name.* = if (harness.tls_sni) sni_names[random.uintLessThan(u8, sni_names.len)] else zoxy.tls.testdata.host_name;
         // #411: half of a #297 seed's slots narrow their offer — to ECDSA,
@@ -3571,32 +3588,6 @@ pub fn handshakeFailuresOwed(harness: *const Harness) u64 {
     return owed + payload - @min(payload, relay_failed);
 }
 
-/// The terminating listener's choices, as `App` builds them: the default
-/// first, then each further certificate with the names its leaf covers.
-fn loadCertificateSet(harness: *Harness, arena: std.mem.Allocator) !void {
-    assert(harness.tls_sni);
-    const default = &harness.tls_credentials[2].?;
-    harness.tls_certificate_choices[0] = .{
-        .credentials = default,
-        .names = try zoxy.tls.trust.dnsNames(arena, default.chain[0]),
-        .schemes = default.schemes(),
-    };
-    for (sni_certificates, sni_certificate_rsa, &harness.tls_sni_credentials, harness.tls_certificate_choices[1..]) |certificate, rsa, *slot, *choice| {
-        // An ECDSA key signs deterministically, as the default's does, and
-        // an RSA key cannot (`sni_certificate_rsa`).
-        slot.* = try zoxy.tls.Credentials.load(arena, certificate.cert_pem, certificate.key_pem, .{ .deterministic_nonce = !rsa });
-        const credentials = &slot.*.?;
-        choice.* = .{
-            .credentials = credentials,
-            .names = try zoxy.tls.trust.dnsNames(arena, credentials.chain[0]),
-            .schemes = credentials.schemes(),
-        };
-        assert(choice.names.len >= 1);
-    }
-    harness.tls_certificate_sets[2] = &harness.tls_certificate_choices;
-    harness.server.setTlsCertificateSets(harness.tls_certificate_sets[0..harness.listeners_count]);
-}
-
 /// Which of the listener's certificates a hello must be shown (#297,
 /// #411), or null for one it must be refused. Written out per name from
 /// `certificate_set.select`'s contract rather than computed by the same
@@ -3661,16 +3652,80 @@ fn slotShownRsa(harness: *const Harness, index: usize) bool {
     return sni_certificate_rsa[choice - 1];
 }
 
-/// The credentials behind choice `choice` of a #297 listener.
+/// #538's draw: half of seeds renew the terminating listener's default
+/// certificate while its clients handshake. The key is written first, so a
+/// look between the two finds halves of different pairs; then the
+/// certificate, which makes the pair whole; and last something that is no
+/// certificate, which must cost nobody theirs. A stream of its own.
+fn drawRenewal(harness: *Harness, arena: std.mem.Allocator, seed: u64) !void {
+    var renewal_prng = std.Random.DefaultPrng.init(seed ^ 0x0538_0538_0538_0538);
+    const random = renewal_prng.random();
+    harness.tls_renewal = random.boolean();
+    harness.tls_renewal_refresh_ms = 1 + random.uintAtMost(u32, 3);
+    const testdata = zoxy.tls.testdata;
+    const ms = std.time.ns_per_ms;
+    const key_at_ns = random.uintAtMost(u64, 8 * ms);
+    const cert_at_ns = key_at_ns + random.uintAtMost(u64, 8 * ms);
+    harness.tls_renewal_key = .{
+        .{ .from_ns = 0, .contents = testdata.key_pem },
+        .{ .from_ns = key_at_ns, .contents = testdata.renewed_key_pem },
+    };
+    harness.tls_renewal_cert = .{
+        .{ .from_ns = 0, .contents = testdata.cert_pem },
+        .{ .from_ns = cert_at_ns, .contents = testdata.renewed_cert_pem },
+        .{ .from_ns = cert_at_ns + 50 * ms, .contents = if (random.boolean()) null else "no certificate" },
+    };
+    harness.tls_renewal_files = .{
+        .{ .path = renewal_source.cert_path, .phases = &harness.tls_renewal_cert },
+        .{ .path = renewal_source.key_path, .phases = &harness.tls_renewal_key },
+    };
+    harness.io.simProcess().files = &harness.tls_renewal_files;
+    harness.tls_renewal_asked_at_ns = if (random.boolean()) 1 + random.uintAtMost(u64, 24 * ms) else 0;
+    harness.tls_default_shown = @splat(0);
+    for (&harness.tls_default_keys, [_][]const u8{ testdata.cert_pem, testdata.renewed_cert_pem }) |*key, pem| {
+        const leaf = try zoxy.tls.trust.parseAnchors(arena, pem);
+        key.* = try derPublicKey(leaf[0]);
+    }
+    assert(!std.mem.eql(u8, harness.tls_default_keys[0], harness.tls_default_keys[1]));
+}
+
+const renewal_source: zoxy.Options.Listener.CertificateSource = .{
+    .cert_path = "/tls/tls.crt",
+    .key_path = "/tls/tls.key",
+};
+
+/// #538: the default certificate was renewed once or not at all, and what
+/// is live is the pair that says.
+fn verifyRenewal(harness: *const Harness) !void {
+    const renewed = harness.server.counters.get("tls_certificates_renewed");
+    const refused = harness.server.counters.get("tls_certificate_renewals_refused");
+    if (!harness.tls_renewal or harness.certificates == null) {
+        if (renewed != 0 or refused != 0) return error.TlsRenewalUnowed;
+        return;
+    }
+    if (renewed > 1) return error.TlsRenewedTwice;
+    const live = try leafPublicKey(harness.choiceCredentials(0));
+    if (!std.mem.eql(u8, live, harness.tls_default_keys[@intCast(renewed)])) return error.TlsRenewalNotLive;
+    if (renewed == 0 and harness.tls_default_shown[1] != 0) return error.TlsShownWrongCertificate;
+}
+
+/// The credentials behind choice `choice` of the terminating listener, the
+/// store's one listener with any.
 fn choiceCredentials(harness: *const Harness, choice: usize) *const zoxy.tls.Credentials {
     assert(choice < sni_choices_count);
-    if (choice == 0) return &harness.tls_credentials[2].?;
-    return &harness.tls_sni_credentials[choice - 1].?;
+    return &harness.certificates.?.pairs[choice].current().credentials;
 }
 
 /// A leaf a client was shown is choice `choice`'s, octet for octet.
 fn verifyShown(harness: *Harness, shown: []const u8, choice: usize) !void {
-    if (!std.mem.eql(u8, shown, try leafPublicKey(harness.choiceCredentials(choice)))) {
+    // The default may be either side of its renewal (#538): a handshake
+    // keeps the certificate it began with.
+    if (choice == 0) {
+        const side = for (harness.tls_default_keys, 0..) |key, side| {
+            if (std.mem.eql(u8, shown, key)) break side;
+        } else return error.TlsShownWrongCertificate;
+        harness.tls_default_shown[side] += 1;
+    } else if (!std.mem.eql(u8, shown, try leafPublicKey(harness.choiceCredentials(choice)))) {
         return error.TlsShownWrongCertificate;
     }
     harness.tls_choices_shown[choice] += 1;
@@ -3681,7 +3736,11 @@ fn verifyShown(harness: *Harness, shown: []const u8, choice: usize) !void {
 /// leaf it is shown, so the two compare octet for octet.
 fn leafPublicKey(credentials: *const zoxy.tls.Credentials) ![]const u8 {
     assert(credentials.chain.len >= 1);
-    const leaf: std.crypto.Certificate = .{ .buffer = credentials.chain[0], .index = 0 };
+    return derPublicKey(credentials.chain[0]);
+}
+
+fn derPublicKey(leaf_der: []const u8) ![]const u8 {
+    const leaf: std.crypto.Certificate = .{ .buffer = leaf_der, .index = 0 };
     const parsed = try leaf.parse();
     const key = parsed.pubKey();
     assert(key.len >= 65);
@@ -3698,23 +3757,14 @@ fn startServerAndOrigins(harness: *Harness, arena: std.mem.Allocator, random: st
         options.h2_origin_connections == 1;
     try harness.server.init(arena, &harness.io, &harness.config, options);
     try harness.server.bindExtensions(&.{ .arena = arena });
-    harness.tls_credentials = .{ null, null, null };
+    harness.certificates = null;
     if (harness.tls_clients >= 1) {
-        // Index 2: the terminating listener is the third.
-        harness.tls_credentials[2] = try zoxy.tls.Credentials.load(
-            arena,
-            zoxy.tls.testdata.cert_pem,
-            zoxy.tls.testdata.key_pem,
-            // The deterministic nonce is not optional here: without it the
-            // CertificateVerify's DER length varies run to run, and with
-            // it the trace this gate's verdict is that a seed replays.
-            .{ .deterministic_nonce = true },
-        );
-        // One slot per listener, non-null exactly at the terminating one.
-        harness.server.setTlsCredentials(
-            harness.tls_credentials[0..harness.listeners_count],
-        );
-        if (harness.tls_sni) try harness.loadCertificateSet(arena);
+        harness.certificates = @as(zoxy.tls.CertificateStore, undefined);
+        // The deterministic nonce is not optional here: without it the
+        // CertificateVerify's DER length varies run to run, and with
+        // it the trace this gate's verdict is that a seed replays.
+        try harness.certificates.?.init(arena, &harness.config, .{ .deterministic_nonce = true });
+        harness.server.setCertificates(&harness.certificates.?);
     }
     if (harness.admin_scrapers.len > 0) harness.server.setAdminBind(admin_address);
     if (harness.dns_l4) try harness.startNameservers();
@@ -4923,18 +4973,18 @@ pub fn tearDown(harness: *Harness) void {
             slot.* = null;
         }
     }
-    for (&harness.tls_sni_credentials) |*slot| {
-        if (slot.*) |*credentials| {
-            credentials.deinit();
-            slot.* = null;
+    if (harness.certificates) |*certificates| {
+        // `isIdle` judged the pins of every run that ended. One that
+        // stranded an op ends with its handshakes open, and nothing will
+        // run them again.
+        for (certificates.pairs) |*pair| {
+            for (pair.generations) |*generation| {
+                if (generation.loaded) generation.credentials.pins.* = 0;
+            }
         }
+        certificates.deinit();
     }
-    for (&harness.tls_credentials) |*slot| {
-        if (slot.*) |*credentials| {
-            credentials.deinit();
-            slot.* = null;
-        }
-    }
+    harness.certificates = null;
     for (harness.tls_clients_storage[0..harness.tls_clients_live]) |*client| {
         client.deinit();
     }
@@ -5048,6 +5098,7 @@ pub fn verify(harness: *Harness) !void {
     for (harness.admin_scrapers) |*scraper| try scraper.verify(&harness.server.counters);
     try harness.verifyTlsSessions();
     try harness.verifyClientRefusalCount();
+    try harness.verifyRenewal();
     try harness.verifySniCounters();
     try harness.verifyDnsSet();
     try harness.verifyGrpcHealth();

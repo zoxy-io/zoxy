@@ -58,6 +58,9 @@
 //!   peerAddress(io, socket) IpAddress                   (sync; who connected)
 //!   localAddress(io, socket) IpAddress                  (sync; this end —
 //!       what the peer connected *to*, §6's send-header destination)
+//!   fileIdentity(io, path) ?FileIdentity, fileRead(io, path, buffer)
+//!       FileReadError![]const u8                        (sync; a small local
+//!       file the process reads again while it serves, #538)
 //!   fillRandom(io, buffer) void                         (sync; key material —
 //!       the OS CSPRNG in production, the scenario's seeded stream in the
 //!       simulator, which is what makes a handshake replayable at all)
@@ -115,11 +118,12 @@ pub const ZevIo = @import("production.zig").Io;
 /// simulator can inject drain as just another scheduled event (§4).
 pub const Signal = enum(u8) {
     terminate,
-    /// SIGHUP: reopen the access log's file sink (§8 rotation). This is
-    /// the *only* meaning SIGHUP carries — zoxy does not reload config
-    /// (§1 non-goal: the §5 pools are startup-fixed, so a config change
-    /// is a restart), and claiming the signal for the log says so.
-    reopen_log,
+    /// SIGHUP: take up again the files the process holds — the access
+    /// log's sink, which a rotation moved (§8), and the certificates,
+    /// which a renewal replaced (§4, #538). Not the config: zoxy does not
+    /// reload it (§1 non-goal: the §5 pools are startup-fixed, so a config
+    /// change is a restart).
+    hangup,
 };
 
 /// Which watchdog armed the alarm, and so which line the handler writes
@@ -360,6 +364,26 @@ pub const LogWriteError = error{
 /// `file` sink; the backends assert that, they do not error on it.
 pub const LogReopenError = error{
     Unexpected,
+};
+
+/// Which file a path names and what it held, as much as tells two looks
+/// apart (#538): a file replaced has another inode, and one written in
+/// place another size or time. Never compared across processes.
+pub const FileIdentity = struct {
+    device: u64,
+    inode: u64,
+    bytes: u64,
+    /// When its contents, and when anything about it, last changed.
+    modified_ns: i128,
+    changed_ns: i128,
+};
+
+/// A whole file not read (#538). Told apart because the operator's next
+/// move differs; every other reason is the first.
+pub const FileReadError = error{
+    /// It is not there, not a regular file, or not this process's to read.
+    Unreadable,
+    TooLarge,
 };
 
 pub const SetOptionError = error{

@@ -57,6 +57,11 @@ const watchdog_log_path = work_directory ++ "/watchdog.log";
 /// answers for, so its config and its output are its own.
 const dns_config_path = work_directory ++ "/dns.json";
 const dns_log_path = work_directory ++ "/dns.log";
+/// The renewal leg's (#538): its config, its log, and the directory its
+/// certificate is mounted at, as a Kubernetes Secret is.
+const renewal_config_path = work_directory ++ "/renewal.json";
+const renewal_log_path = work_directory ++ "/renewal.log";
+const renewal_directory = work_directory ++ "/renewal";
 
 /// The #159 bodies this run configures. `robots_body` goes through the
 /// **file** arm — written here, read by the real binary at startup — so
@@ -652,6 +657,7 @@ const Stage = enum {
     h3_leg,
     watchdog_leg,
     dns_leg,
+    renewal_leg,
     drain,
     verdicts,
 
@@ -673,6 +679,7 @@ const Stage = enum {
             .https_handshake => "the https handshake",
             .watchdog_leg => "the loop-watchdog leg (#311)",
             .dns_leg => "the dns leg (#481)",
+            .renewal_leg => "the certificate renewal leg (#538)",
             .https_request => "an https request",
             .https_close_notify => "the https close_notify",
             .https_scrape => "the https leg's scrape",
@@ -809,6 +816,8 @@ fn run(arena: std.mem.Allocator, io: Io, flags: *const Flags) !u8 {
     // Its own proxy too, against the same origin.
     enterStage(.dns_leg);
     const dns_ok = try dnsLegPassed(arena, io, flags.zoxy_path);
+    enterStage(.renewal_leg);
+    const renewal_ok = try renewalLegPassed(arena, io, flags.zoxy_path);
 
     enterStage(.drain);
     const drained_cleanly = try drain(io, &child, &running);
@@ -821,7 +830,7 @@ fn run(arena: std.mem.Allocator, io: Io, flags: *const Flags) !u8 {
     const drain_ok = drainPassed(drained_cleanly);
     const passed = log_ok and counters.passed and sticky_ok and bodies_ok and
         allowlist_ok and h2c_ok and origin_legs_ok and tls_ok and h3_ok and memory_ok and
-        drain_ok and check_ok and watchdog_ok and dns_ok;
+        drain_ok and check_ok and watchdog_ok and dns_ok and renewal_ok;
     return report(io, &lines, &counters, &memory, passed);
 }
 
@@ -2727,6 +2736,114 @@ fn watchdogLogMentions(arena: std.mem.Allocator, io: Io, needle: []const u8) !bo
     ) catch return false;
     return std.mem.indexOf(u8, text, needle) != null;
 }
+
+/// How long the leg waits for the renewed certificate: twenty refreshes of
+/// its config, a handshake every 25 ms.
+const renewal_attempts_max: u32 = 80;
+
+/// #538's leg: a proxy whose certificate is renewed under it, the way a
+/// Kubernetes Secret is — the files are reached through a link, and the
+/// link is swapped for one to a directory holding the new pair. A client
+/// that trusts only the new certificate's CA is refused before the swap
+/// and served after it, by the process that was started with the old one.
+fn renewalLegPassed(arena: std.mem.Allocator, io: Io, zoxy_path: []const u8) !bool {
+    const cwd = Io.Dir.cwd();
+    try cwd.deleteTree(io, renewal_directory);
+    for ([_][]const u8{ "/old", "/new" }) |name| {
+        try cwd.createDirPath(io, try std.mem.concat(arena, u8, &.{ renewal_directory, name }));
+    }
+    try cwd.copyFile(tls_cert_path, cwd, renewal_directory ++ "/old/tls.crt", io, .{});
+    try cwd.copyFile(tls_key_path, cwd, renewal_directory ++ "/old/tls.key", io, .{});
+    try cwd.writeFile(io, .{ .sub_path = renewal_directory ++ "/new/tls.crt", .data = tls_sni_cert_pem });
+    try cwd.writeFile(io, .{ .sub_path = renewal_directory ++ "/new/tls.key", .data = tls_sni_key_pem });
+    try cwd.symLinkAtomic(io, "old", renewal_directory ++ "/current", .{});
+
+    const listen_port = try harness_module.reservePort(io);
+    const admin_port = try harness_module.reservePort(io);
+    const config_json = try std.fmt.allocPrint(arena, renewal_config_template, .{ listen_port, origin.port, admin_port });
+    try cwd.writeFile(io, .{ .sub_path = renewal_config_path, .data = config_json });
+    var child = try spawnLegZoxy(io, zoxy_path, renewal_config_path, renewal_log_path);
+    var running = true;
+    defer if (running) child.kill(io);
+    try awaitListening(io, listen_port);
+
+    var passed = true;
+    if (try renewedCertificateShown(arena, io, listen_port)) {
+        std.debug.print("FAIL: the renewed certificate was shown before it was renewed\n", .{});
+        passed = false;
+    }
+    try cwd.symLinkAtomic(io, "new", renewal_directory ++ "/current", .{});
+    if (!try awaitRenewed(arena, io, listen_port)) {
+        std.debug.print("FAIL: the renewed certificate was never shown (#538)\n", .{});
+        passed = false;
+    }
+    const scrape = try scrape_module.parse(try scrape_module.fetch(arena, io, admin_port));
+    for ([_]struct { []const u8, u64 }{
+        .{ "tls_certificates_renewed", 1 },
+        .{ "tls_certificate_renewals_refused", 0 },
+    }) |entry| {
+        const value = counterOf(&scrape, entry[0]) orelse return false;
+        if (value == entry[1]) continue;
+        std.debug.print("FAIL: renewal leg: {s} is {d}, not {d}\n", .{ entry[0], value, entry[1] });
+        passed = false;
+    }
+    if (!try drain(io, &child, &running)) {
+        std.debug.print("FAIL: the renewal leg's proxy did not drain cleanly\n", .{});
+        passed = false;
+    }
+    if (!try legLogMentions(arena, io, renewal_log_path, "zoxy: listener 0 serves the renewed")) {
+        std.debug.print("FAIL: the renewal leg's proxy did not say it renewed\n", .{});
+        passed = false;
+    }
+    return passed;
+}
+
+fn awaitRenewed(arena: std.mem.Allocator, io: Io, port: u16) !bool {
+    const retry_delay = Io.Duration.fromNanoseconds(25 * std.time.ns_per_ms);
+    for (0..renewal_attempts_max) |_| {
+        if (try renewedCertificateShown(arena, io, port)) return true;
+        // Pacing, not correctness: the attempt cap bounds the wait.
+        io.sleep(retry_delay, .awake) catch {};
+    }
+    return false;
+}
+
+/// Whether a client naming `tls_sni_name`, and trusting only the CA that
+/// issued its certificate, completes a handshake.
+fn renewedCertificateShown(arena: std.mem.Allocator, io: Io, port: u16) !bool {
+    assert(port != 0);
+    var bundle: std.crypto.Certificate.Bundle = .empty;
+    defer bundle.deinit(arena);
+    try bundle.addCertsFromFilePath(arena, io, .now(io, .real), Io.Dir.cwd(), tls_sni_ca_path);
+    var lock: Io.RwLock = .init;
+    single_client.connectTlsVerifying(io, port, .{ .explicit = tls_sni_name }, .{ .bundle = .{
+        .gpa = arena,
+        .io = io,
+        .lock = &lock,
+        .bundle = &bundle,
+    } }) catch return false;
+    defer single_client.close();
+    try single_client.endTls();
+    return true;
+}
+
+const renewal_config_template =
+    \\{{
+    \\    "listeners": [
+    \\        {{ "bind": "127.0.0.1:{d}", "http": {{
+    \\          "routes": [{{ "prefix": "/", "cluster": "origin" }}] }},
+    \\          "tls": {{ "cert": "
+++ renewal_directory ++
+    \\/current/tls.crt",
+    \\                   "key": "
+++ renewal_directory ++
+    \\/current/tls.key" }} }}
+    \\    ],
+    \\    "clusters": {{ "origin": {{ "endpoints": ["127.0.0.1:{d}"] }} }},
+    \\    "timeouts": {{ "certificate_refresh_ms": 100 }},
+    \\    "admin": {{ "bind": "127.0.0.1:{d}" }}
+    \\}}
+;
 
 /// The smallest config that serves: one http listener, one cluster, and
 /// the watchdog this leg is about. Deliberately not the main template —
