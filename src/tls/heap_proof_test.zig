@@ -13,6 +13,7 @@ const std = @import("std");
 const constants = @import("../constants.zig");
 
 const Credentials = @import("Credentials.zig");
+const client_offer = @import("client_offer.zig");
 const heap_mod = @import("libcrypto_heap.zig");
 const zssl = @import("zssl");
 
@@ -140,7 +141,9 @@ fn handshake(credentials: *const Credentials) !void {
     var client_reassembly: [16 * 1024]u8 = undefined;
     var client: zssl.ClientHandshake = .init(&.{
         .client_random = @splat(0x52),
-        .x25519_private = @splat(0x51),
+        .key_share_private = client_offer.keySharePrivate(&@as([32]u8, @splat(0x51))),
+        .groups = &client_offer.groups,
+        .key_shares = &client_offer.key_shares,
         .server_name = "spike.zoxy.test",
         .certificate_policy = .insecure_no_verification,
         .reassembly = &client_reassembly,

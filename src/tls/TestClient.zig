@@ -14,6 +14,7 @@ const std = @import("std");
 const constants = @import("../constants.zig");
 const parser = @import("../http/parser.zig");
 const zssl = @import("zssl");
+const client_offer = @import("client_offer.zig");
 
 const assert = std.debug.assert;
 
@@ -343,12 +344,14 @@ pub fn TestClient(comptime IoType: type) type {
         ) !void {
             checkOptions(&options);
             client.io = io;
-            // The seed *is* the x25519 scalar, and zssl offers that group
-            // alone — so there is no second keyshare to generate and no
-            // fallible keygen on this path.
+            // The seed *is* the x25519 scalar, and the offer shares that
+            // group alone (`client_offer.zig`) — so there is no second
+            // keyshare to generate and no fallible keygen on this path.
             client.hs = .init(&.{
                 .client_random = options.random,
-                .x25519_private = options.x25519_seed,
+                .key_share_private = client_offer.keySharePrivate(&options.x25519_seed),
+                .groups = &client_offer.groups,
+                .key_shares = &client_offer.key_shares,
                 // Empty names nothing: a hello with no `server_name` at all.
                 .server_name = if (options.host_name.len == 0) null else options.host_name,
                 // The fixtures are self-signed, so no chain or name is
