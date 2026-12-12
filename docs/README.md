@@ -2369,6 +2369,120 @@ five seconds if none is set. `zoxy_tunnels_drained` counts the ones cut.
 The same two commands add capacity: start N processes on the same port and
 signal none of them. That is the supported way to use more than one core.
 
+### Running on Kubernetes
+
+The stock binary runs on Kubernetes as it is: a Deployment, its config in a
+ConfigMap, and a headless Service it follows by DNS. There is no sidecar
+and no controller, and zoxy never talks to the Kubernetes API.
+[`examples/kubernetes`](../examples/kubernetes) is a working set of
+manifests, which CI runs on a real cluster. This page is what they have to
+get right.
+
+The image is `ghcr.io/zoxy-io/zoxy`, for `amd64` and `arm64`. It holds the
+static binary alone, runs as user 65532, and reads
+`/etc/zoxy/config.json` unless given another path.
+
+#### The io_uring profile
+
+zoxy has no event loop on Linux but `io_uring`, and the seccomp profile
+`RuntimeDefault` selects denies it from containerd 2.0 on. Under it a pod
+fails at once, and
+[says so](#checking-a-config-without-running-it). It needs a profile of
+its own:
+
+```yaml
+securityContext:
+  seccompProfile:
+    type: Localhost
+    localhostProfile: zoxy/zoxy-seccomp.json
+```
+
+[`zoxy-seccomp.json`](../examples/kubernetes/node/zoxy-seccomp.json) is
+containerd's default for a container with no capabilities, plus the three
+`io_uring` calls. The kubelet reads it from
+`/var/lib/kubelet/seccomp/zoxy/` on the node and does not put it there:
+the example's DaemonSet does, or whatever provisions your nodes.
+
+- **The Pod Security Standards** allow a `Localhost` profile, `restricted`
+  included. They refuse `Unconfined`.
+- **What it opens.** Seccomp sees the `io_uring` calls, not the operations
+  submitted through the ring. Allowing them is a decision about this one
+  binary, so name the profile in zoxy's pods and nowhere else.
+- **The nodes** need Linux 6.1 or newer, and `kernel.io_uring_disabled` at
+  `0` where the setting exists. GKE Autopilot refuses custom profiles, so
+  zoxy cannot run there.
+
+#### Following pods
+
+A ClusterIP Service gives zoxy one address and balances connections behind
+it, which keep-alive then pins to whichever pod each one reached. Name a
+headless Service (`clusterIP: None`) in a cluster with a
+[`dns` block](#following-a-name-while-serving) instead, and every ready pod
+is an endpoint: balancing, health checks and ejection see each one.
+
+```json
+"endpoints": ["origin.shop.svc.cluster.local:8080"],
+"dns": { "refresh_max_ms": 5000, "addresses_max": 64 }
+```
+
+- **Write the name in full.** zoxy asks for it as written, without the
+  search domains a pod's `resolv.conf` lists.
+- **Set `addresses_max`** for the most pods you will run. The default is
+  16, and 64 is the most. A start that leaves some out says so on stderr;
+  afterwards only `dns_answers_truncated` does. Past 64 pods, name a
+  ClusterIP Service without `dns`.
+- **The name must resolve at startup.** With no ready origin pod it has no
+  address, so zoxy exits and Kubernetes restarts it until there is one.
+- **Let origin pods linger.** A pod leaves DNS the moment it starts to
+  terminate, and zoxy hears of it at its next refresh: within
+  `refresh_max_ms` and a tenth, plus up to 30 s where the cluster's DNS
+  caches its own names. Give origins a `preStop` sleep longer than that, or
+  requests reach a pod that has gone.
+
+#### Rolling without dropping requests
+
+On `SIGTERM` zoxy closes its listeners at once and finishes what is in
+flight. Two settings make a rollout clean:
+
+- **A `preStop` sleep**, 10 s in the example. Nodes take a moment to stop
+  sending to a pod that is leaving, and a connection that arrives after
+  `SIGTERM` is refused.
+- **`timeouts.drain_deadline_ms`.** Without it a drain waits for its last
+  connection, and one idle keep-alive connection can hold it for `idle_ms`,
+  60 s by default. Kubernetes kills the pod after 30.
+
+`terminationGracePeriodSeconds` counts from the start of the `preStop`
+hook, so it must cover both and some room. `preStop.sleep` needs Kubernetes
+1.30 or newer; the image has no shell for an `exec` hook.
+
+#### Changing the config
+
+There is [no reload](#replacing-a-running-instance): a ConfigMap edited in
+place changes nothing until the pods restart. Make every change a rollout
+by putting a hash of the config in the ConfigMap's name, as kustomize's
+`configMapGenerator` does, or in a pod annotation.
+
+With `maxUnavailable: 0`, a config zoxy refuses never takes over. The new
+pod exits `1` and never becomes ready, and the old ones keep serving. With
+`terminationMessagePolicy: FallbackToLogsOnError`, `kubectl describe pod`
+shows the reason.
+
+#### Probes, size and the client's address
+
+- **Probes** go to the [admin listener](#metrics), which answers `200` and
+  closes as a drain begins. Bind it to `0.0.0.0` for the kubelet to reach,
+  and leave its port out of the Service.
+- **Memory.** zoxy reserves everything at startup, so set the request from
+  the total `--check` prints. Put the limit well above it: the kernel
+  charges socket buffers to the pod, and they grow with connections.
+- **CPU.** One process is one thread, so more than one CPU is wasted on a
+  pod. Scale with replicas, and leave the CPU limit out: throttling stops
+  the event loop, and every connection with it.
+- **The client's address.** A LoadBalancer Service may hide it behind a
+  node's; `externalTrafficPolicy: Local` keeps it. An `l4` listener can
+  instead take it from a balancer that sends
+  [PROXY protocol](#receiving-proxy-protocol); an `http` listener cannot.
+
 ### Timeouts
 
 `timeouts` holds every deadline zoxy enforces. The block and every field
