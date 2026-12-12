@@ -1250,6 +1250,38 @@ must reach the `ca` bundle, and the leaf must carry `server_name` in its
 subjectAltName. ALPN offers `http/1.1`. An origin may select it or
 nothing. One that insists on something else is refused.
 
+#### Key exchange to the origin
+
+The ClientHello offers four groups, in this order: `X25519MLKEM768`,
+`x25519`, `secp256r1` and `secp384r1`. It carries key shares for the first
+two. What the origin gets depends on what it accepts:
+- **The post-quantum hybrid** (as OpenSSL 3.5 and later accept by
+  default): the session uses it.
+- **Not the hybrid:** the origin answers on the `x25519` share, with no
+  extra round trip.
+- **Only P-256 or P-384:** the origin asks for that group with a
+  HelloRetryRequest, which costs one round trip.
+
+`tls.groups` replaces the list, most preferred first. It uses the names in
+IANA's TLS Supported Groups registry, the same block for `h2` and HTTPS
+clusters:
+
+```json
+"tls": { "server_name": "billing.internal", "ca": { "path": "/etc/zoxy/internal-ca.pem" },
+         "groups": ["x25519"] }
+```
+
+The hello carries a key share for the first group, and also for the
+second when the first is `X25519MLKEM768`. Any other group in the list
+is reached with a retry. The loader refuses an unknown name, an empty
+list or a repeated name.
+
+The hybrid costs CPU on every handshake, and it makes the ClientHello
+about 1.2 KB longer. A pooled connection pays that once, not per request.
+`["x25519", "secp256r1", "secp384r1"]` gives the hello zoxy sent before
+2.2.0. Use it, for example, for an origin behind a middlebox that drops a
+hello too long for one packet.
+
 A connection is verified once and then pooled like any other. It is
 parked between requests, and the next request to the same endpoint of the
 same cluster reuses it without a second handshake. A connection carries
@@ -1264,7 +1296,7 @@ instead of parked.
 - **A slow handshake:** it gets `connect_ms` from its start.
 - **A reused connection the origin had closed:** it costs the request the
   usual free replay.
-- **Sessions:** each pooled connection holds one session of about 110 KiB.
+- **Sessions:** each pooled connection holds one session of about 117 KiB.
   `limits.upstream_tls_sessions` bounds them. The default is 16 per HTTPS
   endpoint, within `upstream_slots` and within the libcrypto heap that the
   listeners' `tls_engines` and the `h2` origins' connections also draw
@@ -1463,7 +1495,8 @@ The bundle is read once at load, so a missing or empty file stops the
 config, not the first request. A handshake that fails is a `502` for the
 requests waiting on it, counted in `zoxy_h2_origin_tls_failed`. The same
 `tls` block on a cluster that speaks HTTP/1.1 makes its origins
-[HTTPS origins](#https-origins).
+[HTTPS origins](#https-origins). Its `groups` key sets the key exchange,
+as [there](#key-exchange-to-the-origin).
 
 #### Pools and failures
 

@@ -33,6 +33,8 @@ const validator = @import("validator.zig");
 /// The ALPN vocabulary (#271). Public so the schema emitter states the
 /// same closed set the loader enforces.
 pub const alpn = config_module.alpn;
+/// The key-exchange vocabulary, public for the same reason.
+pub const group = config_module.group;
 const unix_address_prefix = config_module.unix_address_prefix;
 const resolve = config_module.resolve;
 const h2OriginTls = config_module.h2OriginTls;
@@ -82,6 +84,7 @@ pub const SpellingError = error{
     ListenerTlsFileUnreadable,
     ListenerTlsCertificatesEmpty,
     ListenerTlsAlpnUnknown,
+    ClusterTlsGroupsUnknown,
     ClusterProxyProtocolSendUnknown,
     ClusterProtocolUnknown,
     FilterHeaderMatchKind,
@@ -666,7 +669,30 @@ fn clusterTlsOf(
     };
     assert(pem.len <= constants.origin_ca_bytes_max);
     assert(tls.ca.path.len >= 1);
-    return .{ .server_name = tls.server_name, .ca_pem = pem };
+    return .{
+        .server_name = tls.server_name,
+        .ca_pem = pem,
+        .groups = groupsOf(arena, tls.groups) catch |err| switch (err) {
+            error.GroupUnknown => return error.ClusterTlsGroupsUnknown,
+            error.OutOfMemory => return error.OutOfMemory,
+        },
+    };
+}
+
+/// A key-exchange list's names, parsed against the closed vocabulary
+/// (§4): a group this proxy cannot complete is refused at load rather
+/// than offered to a peer that might pick it.
+fn groupsOf(
+    arena: std.mem.Allocator,
+    groups_json: ?[]const []const u8,
+) error{ GroupUnknown, OutOfMemory }!?[]const group.Group {
+    const tokens = groups_json orelse return null;
+    const named = try arena.alloc(group.Group, tokens.len);
+    for (tokens, named) |token, *one| {
+        one.* = group.Group.fromToken(token) orelse return error.GroupUnknown;
+    }
+    assert(named.len == tokens.len);
+    return named;
 }
 
 /// The JSON front-end's #159 bodies: exactly one source arm per body —
@@ -2796,6 +2822,7 @@ pub const DnsJson = struct {
 pub const ClusterTlsJson = struct {
     server_name: []const u8,
     ca: ClusterTlsCaJson,
+    groups: ?[]const []const u8 = null,
 
     pub const schema_doc = "TLS to a cluster's origins: every chain is verified, never skipped.";
     pub const schema_fields = .{
@@ -2807,6 +2834,17 @@ pub const ClusterTlsJson = struct {
             .max_length = constants.host_bytes_max,
         },
         .ca = .{ .desc = "The trust anchors an origin's chain must reach." },
+        .groups = .{
+            .desc = "Key-exchange groups to offer origins, most preferred first. " ++
+                "Absent offers `X25519MLKEM768`, `x25519`, `secp256r1`, " ++
+                "`secp384r1`. The ClientHello carries a share for the first, and " ++
+                "for the second too when the first is `X25519MLKEM768`; an origin " ++
+                "that wants another listed group asks for it with a " ++
+                "HelloRetryRequest, which costs a round trip.",
+            .min_items = 1,
+            .max_items = group.groups_max,
+            .items = SchemaItems.key_exchange_group,
+        },
     };
 };
 
@@ -3556,8 +3594,10 @@ pub const ClustersJson = struct {
 /// enum. #180's upgrade set used to be the second member; it is a flag
 /// object now (#305), so the schema states its vocabulary as fields and
 /// needs no item marker. `alpn_protocol` is #271's closed ALPN vocabulary,
-/// emitted as its wire tokens rather than its Zig names.
-pub const SchemaItems = enum { http_method, alpn_protocol };
+/// emitted as its wire tokens rather than its Zig names, and
+/// `key_exchange_group` is the `tls/group.zig` vocabulary, emitted as its
+/// registry names.
+pub const SchemaItems = enum { http_method, alpn_protocol, key_exchange_group };
 
 /// One arm of a discriminated block: the value of the deciding field,
 /// and what that value makes required or impossible (#305).
@@ -5779,6 +5819,7 @@ const schema_gaps = [_]SchemaGapEntry{
     .{ .name = "ClusterTlsServerNameInvalid", .gap = .literal_syntax },
     .{ .name = "ClusterTlsCaUnreadable", .gap = .filesystem },
     .{ .name = "ClusterTlsCaInvalid", .gap = .filesystem },
+    .{ .name = "ClusterTlsGroupsDuplicate", .gap = .duplicate },
     .{ .name = "ListenerTlsClientCaUnreadable", .gap = .filesystem },
     .{ .name = "ListenerTlsFileUnreadable", .gap = .filesystem },
     .{ .name = "ListenerTlsClientCaInvalid", .gap = .filesystem },
@@ -8439,6 +8480,45 @@ test "config: an h2 cluster names the server its origins prove and the CA they r
     try expectParseError(error.LimitUpstreamH2TlsOverEngines, head ++ "\"protocol\":\"h2\"," ++ tls ++
         "}},\"limits\":{\"upstream_h2_connections\":4096}," ++
         "\"timeouts\":{\"connect_ms\":1,\"idle_ms\":2,\"drain_deadline_ms\":1}}");
+}
+
+test "config: a cluster's tls.groups is its offer, the hybrid first where it names none" {
+    const head = "{\"listeners\":[{\"bind\":\"127.0.0.1:1\",\"http\":{\"cluster\":\"a\"}}]," ++
+        "\"clusters\":{\"a\":{\"endpoints\":[\"127.0.0.1:2\"]," ++
+        "\"tls\":{\"server_name\":\"origin.zoxy.test\",\"ca\":{\"path\":\"/ca.pem\"}";
+    const tail = "}}},\"timeouts\":{\"connect_ms\":1,\"idle_ms\":2,\"drain_deadline_ms\":1}}";
+    {
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const parsed = try parseWithFiles(arena_state.allocator(), head ++ tail, TestCaFiles.source);
+        try std.testing.expectEqualSlices(u16, group.default_offer, parsed.clusters[0].tls.?.groups);
+        try std.testing.expectEqual(group.Group.x25519_mlkem768.wire(), parsed.clusters[0].tls.?.groups[0]);
+    }
+    // Spelled out, it is the hello's order exactly.
+    {
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const parsed = try parseWithFiles(
+            arena_state.allocator(),
+            head ++ ",\"groups\":[\"secp384r1\",\"x25519\"]" ++ tail,
+            TestCaFiles.source,
+        );
+        try std.testing.expectEqualSlices(
+            u16,
+            &.{ group.Group.secp384r1.wire(), group.Group.x25519.wire() },
+            parsed.clusters[0].tls.?.groups,
+        );
+    }
+    // The registry's spellings and nothing else: not OpenSSL's aliases,
+    // not another case.
+    try expectParseError(error.ClusterTlsGroupsUnknown, head ++ ",\"groups\":[\"X25519\"]" ++ tail);
+    try expectParseError(error.ClusterTlsGroupsUnknown, head ++ ",\"groups\":[\"P-256\"]" ++ tail);
+    try expectParseError(error.ClusterTlsGroupsUnknown, head ++ ",\"groups\":[\"secp521r1\"]" ++ tail);
+    try expectParseError(error.ClusterTlsGroupsEmpty, head ++ ",\"groups\":[]" ++ tail);
+    try expectParseError(
+        error.ClusterTlsGroupsDuplicate,
+        head ++ ",\"groups\":[\"x25519\",\"secp256r1\",\"x25519\"]" ++ tail,
+    );
 }
 
 test "config: an HTTPS cluster verifies its origins over HTTP/1.1, sized and refused where TLS cannot go (#296)" {

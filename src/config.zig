@@ -28,6 +28,8 @@ const dns_endpoints = @import("dns/endpoints.zig");
 /// The ALPN vocabulary (#271). Public so the schema emitter states the
 /// same closed set the loader enforces.
 pub const alpn = @import("tls/alpn.zig");
+/// The key-exchange vocabulary. Public for the same reason.
+pub const group = @import("tls/group.zig");
 
 const assert = std.debug.assert;
 const repeat = @import("testing/bytes.zig").repeat;
@@ -842,6 +844,12 @@ pub const Config = struct {
         pub const Tls = struct {
             server_name: []const u8,
             anchors: []const []const u8,
+            /// What the ClientHello offers in `supported_groups`, most
+            /// preferred first, as wire code points: `group.default_offer`
+            /// unless the cluster names its own. The first group is
+            /// shared, and the second too when the first is the hybrid
+            /// (`tls/key_exchange.zig`); any other is reached by a retry.
+            groups: []const u16,
         };
 
         pub const Pick = union(enum) {
@@ -1304,6 +1312,8 @@ pub const ValidationError = error{
     ClusterTlsServerNameInvalid,
     /// The bundle holds no certificate, or a block that is not one.
     ClusterTlsCaInvalid,
+    ClusterTlsGroupsEmpty,
+    ClusterTlsGroupsDuplicate,
     /// The libcrypto heap is reserved for `tls_engines_max` sessions, and
     /// the origin connections a TLS cluster may open count against it.
     LimitUpstreamH2TlsOverEngines,
@@ -4726,7 +4736,39 @@ fn resolveClusterTls(
     };
     assert(anchors.len >= 1);
     assert(stated.server_name.len >= 1);
-    return .{ .server_name = stated.server_name, .anchors = anchors };
+    const groups = resolveGroups(arena, stated.groups) catch |err| switch (err) {
+        error.GroupsEmpty => return error.ClusterTlsGroupsEmpty,
+        error.GroupsDuplicate => return error.ClusterTlsGroupsDuplicate,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    return .{ .server_name = stated.server_name, .anchors = anchors, .groups = groups };
+}
+
+/// A cluster's key-exchange list (§4), as wire code points: absent is
+/// `group.default_offer`. Each name is the front-end's
+/// to parse (`groupsOf`), and the vocabulary is closed, so what is left
+/// to refuse here is a list that names nothing — a TLS 1.3 handshake
+/// needs a group — or one naming a group twice, which §4.2.7 does not
+/// forbid but which says nothing the first mention did not.
+fn resolveGroups(
+    arena: std.mem.Allocator,
+    offer: ?[]const group.Group,
+) error{ GroupsEmpty, GroupsDuplicate, OutOfMemory }![]const u16 {
+    const asked = offer orelse return group.default_offer;
+    if (asked.len == 0) return error.GroupsEmpty;
+    // Bounded by the input, and every pass either refuses or marks one
+    // vocabulary entry seen — so past `groups_max` passes the next one is
+    // a repeat, and the list is refused there.
+    var seen: [group.groups_max]bool = @splat(false);
+    for (asked) |named| {
+        if (seen[@backingInt(named)]) return error.GroupsDuplicate;
+        seen[@backingInt(named)] = true;
+    }
+    assert(asked.len >= 1);
+    assert(asked.len <= group.groups_max);
+    const codes = try arena.alloc(u16, asked.len);
+    for (asked, codes) |named, *code| code.* = named.wire();
+    return codes;
 }
 
 /// A DNS name a certificate can carry: labels of letters, digits and

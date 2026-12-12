@@ -25,7 +25,8 @@ const std = @import("std");
 const zssl = @import("zssl");
 
 const trust = @import("trust.zig");
-const client_offer = @import("client_offer.zig");
+const group = @import("group.zig");
+const key_exchange = @import("key_exchange.zig");
 const constants = @import("../constants.zig");
 
 const assert = std.debug.assert;
@@ -90,8 +91,15 @@ pub const Start = struct {
     protocol: Protocol = .h2,
     server_name: []const u8,
     anchors: []const []const u8,
+    /// The cluster's key-exchange offer (`tls.groups`), most preferred
+    /// first, as wire code points. Borrowed for the handshake: the
+    /// config's, which lives for the process.
+    groups: []const u16,
     client_random: [32]u8,
-    x25519_private: [32]u8,
+    /// What every key-exchange secret is stretched from
+    /// (`key_exchange.clientOffer`). Both are the caller's draw through
+    /// the Io seam, so a simulator's seed decides the handshake (§9).
+    key_exchange_seed: [32]u8,
     now_sec: i64,
 };
 
@@ -107,11 +115,14 @@ pub fn start(client: *OriginClient, options: *const Start) void {
     client.plaintext_len = 0;
     client.connected = false;
     client.closed = false;
+    var offer = key_exchange.clientOffer(options.groups, &options.key_exchange_seed);
+    defer key_exchange.wipe(&offer);
     client.handshake = zssl.ClientHandshake.init(&.{
         .client_random = options.client_random,
-        .key_share_private = client_offer.keySharePrivate(&options.x25519_private),
-        .groups = &client_offer.groups,
-        .key_shares = &client_offer.key_shares,
+        .key_share_private = offer.key_share_private,
+        .retry_key_share_private = offer.retry_key_share_private,
+        .groups = offer.groups,
+        .key_shares = offer.key_shares,
         .server_name = options.server_name,
         .alpn_protocols = switch (options.protocol) {
             .h2 => &alpn_h2,
@@ -322,8 +333,12 @@ const Peer = struct {
     records: zssl.record_buffer.RecordBuffer,
     storage: [zssl.record.wire_record_bytes_max]u8,
     alpn: []const []const u8,
+    /// What the origin accepts: zssl's server default, the classical
+    /// groups, unless a test names its own. Set before `initServing`.
+    groups: []const u16,
 
     fn init(peer: *Peer, alpn: []const []const u8) !void {
+        peer.groups = &zssl.client_hello.server_groups_default;
         return peer.initServing(
             alpn,
             @embedFile("testdata/origin-cert.pem"),
@@ -352,6 +367,7 @@ const Peer = struct {
             .credentials = &peer.credentials,
             .server_random = @splat(0x6d),
             .key_share_private = @splat(0x42),
+            .groups = peer.groups,
             .alpn_protocols = peer.alpn,
             .reassembly = &peer.reassembly,
             .flight = &peer.flight,
@@ -415,14 +431,81 @@ fn flushTo(client: *OriginClient, peer: *Peer) !void {
 const now_2030: i64 = 1_893_456_000;
 
 fn testClient(client: *OriginClient, anchors: []const []const u8, server_name: []const u8) void {
+    testClientOffering(client, anchors, server_name, group.default_offer);
+}
+
+fn testClientOffering(
+    client: *OriginClient,
+    anchors: []const []const u8,
+    server_name: []const u8,
+    groups: []const u16,
+) void {
     client.started = false;
     client.start(&.{
         .server_name = server_name,
         .anchors = anchors,
+        .groups = groups,
         .client_random = @splat(0x1a),
-        .x25519_private = @splat(0x07),
+        .key_exchange_seed = @splat(0x07),
         .now_sec = now_2030,
     });
+}
+
+/// One handshake of a cluster offering `offered` with an origin taking
+/// `taken`: the group it settled on, or the error that ended it.
+fn settle(anchors: []const []const u8, offered: []const u16, taken: []const u16) !u16 {
+    const peer = try testing.allocator.create(Peer);
+    defer testing.allocator.destroy(peer);
+    peer.groups = taken;
+    try peer.initServing(
+        &.{"h2"},
+        @embedFile("testdata/origin-cert.pem"),
+        @embedFile("testdata/origin-key.pem"),
+        true,
+    );
+    defer peer.deinit();
+    const client = try testing.allocator.create(OriginClient);
+    defer testing.allocator.destroy(client);
+    testClientOffering(client, anchors, "origin.zoxy.test", offered);
+    defer client.finish();
+    try flushTo(client, peer);
+    try testing.expect(client.connected);
+    return client.handshake.negotiated().?.group;
+}
+
+test "origin client: the default offer takes the hybrid where an origin does, and x25519 where not" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const anchors = try trust.parseAnchors(arena_state.allocator(), @embedFile("testdata/origin-ca.pem"));
+    const hybrid = group.Group.x25519_mlkem768.wire();
+    const x25519 = group.Group.x25519.wire();
+    try testing.expectEqual(hybrid, try settle(anchors, group.default_offer, &.{ hybrid, x25519 }));
+    // zssl's own server default leaves the hybrid out, as most origins
+    // still do: the second share answers, with no retry.
+    try testing.expectEqual(x25519, try settle(anchors, group.default_offer, &zssl.client_hello.server_groups_default));
+}
+
+test "origin client: an origin that takes only P-256 or P-384 retries the offer into it" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const anchors = try trust.parseAnchors(arena_state.allocator(), @embedFile("testdata/origin-ca.pem"));
+    for ([_]group.Group{ .secp256r1, .secp384r1 }) |only| {
+        try testing.expectEqual(only.wire(), try settle(anchors, group.default_offer, &.{only.wire()}));
+    }
+}
+
+test "origin client: a cluster's own list is all the hello offers" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const anchors = try trust.parseAnchors(arena_state.allocator(), @embedFile("testdata/origin-ca.pem"));
+    const hybrid = group.Group.x25519_mlkem768.wire();
+    const x25519 = group.Group.x25519.wire();
+    const p256 = group.Group.secp256r1.wire();
+    try testing.expectEqual(x25519, try settle(anchors, &.{x25519}, &.{ hybrid, x25519 }));
+    try testing.expectEqual(hybrid, try settle(anchors, &.{hybrid}, &.{ p256, hybrid }));
+    // Nothing in common: the origin refuses the hello (§4.1.1's
+    // handshake_failure), and the client never connects.
+    try testing.expectError(error.HandshakeFailure, settle(anchors, &.{x25519}, &.{hybrid}));
 }
 
 test "origin client: a verified handshake selects h2, and application data crosses both ways" {
@@ -483,6 +566,7 @@ test "origin client: an origin key of 8k+1 bits fails the handshake, not the pro
     const anchors = try trust.parseAnchors(arena_state.allocator(), anchors_pem);
     const peer = try testing.allocator.create(Peer);
     defer testing.allocator.destroy(peer);
+    peer.groups = &zssl.client_hello.server_groups_default;
     try peer.initServing(
         &.{"h2"},
         @embedFile("testdata/rsa3065-issued-cert.pem"),

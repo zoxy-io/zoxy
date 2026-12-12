@@ -960,6 +960,7 @@ const Http1Bed = struct {
         bed.clusters[0].tls = .{
             .server_name = options.origin_tls_name,
             .anchors = try trust.parseAnchors(arena, @embedFile("tls/testdata/origin-ca.pem")),
+            .groups = config_module.group.default_offer,
         };
     }
 
@@ -3690,8 +3691,7 @@ test "h2: a listener offering h2 alone sheds at accept when no session is free" 
             .host_name = fixture_host_name,
             .app_data = h2_preface ++ h2_settings ++ h2_get,
             .alpn = &.{"h2"},
-            .x25519_seed = @splat(seed),
-            .p256_seed = @splat(seed + 1),
+            .key_exchange_seed = @splat(seed),
             .random = @splat(seed + 2),
         });
         wind_down.attach(client);
@@ -3939,8 +3939,7 @@ test "h2: with no session free, a client offering h2 is offered HTTP/1.1 in the 
             .app_data = "GET /x HTTP/1.1\r\nHost: o\r\nConnection: close\r\n\r\n",
             .alpn = h2_offer,
             .exchange_end = .http_response,
-            .x25519_seed = @splat(seed),
-            .p256_seed = @splat(seed + 1),
+            .key_exchange_seed = @splat(seed),
             .random = @splat(seed + 2),
         });
         wind_down.attach(client);
@@ -8593,8 +8592,7 @@ const TlsResumeAfter = struct {
             // Different seeds: a resumed handshake still runs its own
             // ephemeral key exchange (psk_dhe_ke), so reusing the first
             // session's would prove less than it appears to.
-            .x25519_seed = @splat(0x71),
-            .p256_seed = @splat(0x72),
+            .key_exchange_seed = @splat(0x71),
             .random = @splat(0x73),
             .resume_with = &self.first.ticket,
         }) catch unreachable; // Seeded keypairs; the inputs are ours.

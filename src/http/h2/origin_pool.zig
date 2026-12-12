@@ -1212,14 +1212,12 @@ pub fn Mux(comptime runtime: Runtime) type {
             const client = slot.tls.?;
             var entropy: [64]u8 = undefined;
             server.io.fillRandom(&entropy);
-            // A scalar of zeros is the one x25519 refuses; the stream is
-            // random, so this never moves anything a peer could see.
-            entropy[32] |= 1;
             client.start(&.{
                 .server_name = tls.server_name,
                 .anchors = tls.anchors,
+                .groups = tls.groups,
                 .client_random = entropy[0..32].*,
-                .x25519_private = entropy[32..64].*,
+                .key_exchange_seed = entropy[32..64].*,
                 .now_sec = nowSec(server),
             });
             slot.tls_active = true;
