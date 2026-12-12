@@ -1035,6 +1035,41 @@ counts it. Unknown names, an empty list and a repeated name are refused
 at load. An `l4` listener never parses the bytes it relays, so it offers
 nothing and refuses the `alpn` key.
 
+#### Key exchange
+
+A listener accepts four key-exchange groups. In order of preference they
+are `X25519MLKEM768`, `x25519`, `secp256r1` and `secp384r1`. The first is
+the post-quantum hybrid, which Chrome, Firefox and OpenSSL 3.5 send a key
+share for first. Such a client gets it with no extra round trip.
+
+A client gets the most preferred group it sent a key share for:
+- **The hybrid** (browsers and OpenSSL 3.5 or later), or, for a client
+  without it, **its x25519 share.**
+- **A client offering only P-256 or P-384**, such as a FIPS-configured
+  stack, gets that curve. Before 2.2.0, a listener refused these clients.
+- **A client that sent no share the listener accepts**, but supports one,
+  is asked for it with a HelloRetryRequest. That costs one round trip.
+- **A client that supports none of them** is refused, and the failure is
+  counted in `zoxy_tls_handshake_failed`.
+
+`tls.groups` replaces the list and its order. It uses the names in IANA's
+TLS Supported Groups registry:
+
+```json
+"tls": { "cert": "/etc/zoxy/site.crt", "key": "/etc/zoxy/site.key",
+         "groups": ["x25519", "secp256r1", "secp384r1"] }
+```
+
+That list is what a listener accepted before 2.2.0, plus P-256 and P-384.
+The loader refuses an unknown name, an empty list or a repeated name. The
+setting applies to TCP and QUIC alike.
+
+**What the hybrid costs.** A client that offers it costs the listener
+about 28 µs more CPU per handshake. Measured on one core, a connection
+with a fresh handshake and one request cost 129 µs of zoxy's CPU with the
+hybrid, against 101 µs with x25519. The ServerHello is also 1088 bytes
+longer.
+
 #### Several certificates on one listener
 
 One `:443` listener can serve several hosts, each with its own
@@ -1122,6 +1157,8 @@ It is the largest single line in the startup banner's memory budget; see
 
 On a `Connection: close` workload, with a fresh handshake per request, a
 terminated hop measures a p50 of 158–161 µs against HAProxy's 429–607 µs.
+Those runs negotiated x25519; a client offering the hybrid costs about
+28 µs more (see [Key exchange](#key-exchange)).
 On steady keep-alive traffic the two are at parity: about 20k req/s, with
 p50s within a few µs of each other. zoxy trails only on bulk transfer, by a
 third to two-fifths: 507–542 µs against 383–385 µs at the same 100 MiB/s.

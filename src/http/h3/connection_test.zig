@@ -151,7 +151,7 @@ const Bed = struct {
             .peer = .{ .ip4 = .loopback(4433) },
         });
         try bed.engine.init(&.{
-            .x25519_seed = @splat(0x42),
+            .key_share_seed = @splat(0x42),
             .random = @splat(0x43),
             .credentials = &bed.credentials,
             .now_unix = 1_900_000_000,

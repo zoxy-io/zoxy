@@ -99,6 +99,9 @@ pub const Listener = struct {
         /// protocol's own — HTTP/1.1 on an http listener, nothing on an
         /// l4 one, which takes no offer.
         alpn: ?[]const Alpn = null,
+        /// The key-exchange groups to accept, most preferred first; null
+        /// accepts `group.default_offer`, the hybrid first.
+        groups: ?[]const Group = null,
         /// Mutual TLS (#304), or null to ask no client for a certificate.
         client_ca: ?ClientCa = null,
         /// Further pairs, chosen by the server name a client asks for
@@ -107,6 +110,7 @@ pub const Listener = struct {
     };
 
     pub const Alpn = alpn.Protocol;
+    pub const Group = group.Group;
     pub const ClientVerify = config.Config.Listener.ClientVerify;
     pub const Certificate = config.Config.Listener.Certificate;
 

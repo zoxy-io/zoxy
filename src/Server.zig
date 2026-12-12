@@ -621,6 +621,10 @@ pub fn Server(comptime runtime: Runtime) type {
             /// `alpn_protocols` names `h2`, so admission reserves a session
             /// before it offers it (`acquireTlsAdmission`).
             alpn_h2: bool,
+            /// The key-exchange groups this listener accepts, most
+            /// preferred first (`tls.groups`), borrowed from the config.
+            /// Empty on a plaintext socket.
+            key_exchange_groups: []const u16,
             /// The listener's #304 client CA, borrowed from the config, or
             /// null when it asks no client for a certificate.
             client_ca: ?*const config_module.Config.Listener.ClientCa,
@@ -1893,6 +1897,7 @@ pub fn Server(comptime runtime: Runtime) type {
                     .alpn_protocols = offer,
                     .alpn_fallback = config_module.alpn.withoutH2(offer),
                     .alpn_h2 = config_module.alpn.namesH2(offer),
+                    .key_exchange_groups = if (server.config.listeners[index].tls) |*tls| tls.groups else &.{},
                     // Through the config's own element, never the loop's
                     // copy: the state outlives this iteration, and a
                     // pointer into `listener_config` would dangle.
@@ -2807,7 +2812,7 @@ pub fn Server(comptime runtime: Runtime) type {
             }
             const offer = if (h2 != null) state.alpn_protocols else state.alpn_fallback;
             assert(offer.len <= config_module.alpn.protocols_max);
-            const engine = server.acquireTlsEngine(credentials, state.certificates, offer, state.client_ca) catch |err| {
+            const engine = server.acquireTlsEngine(credentials, state.certificates, offer, state.key_exchange_groups, state.client_ca) catch |err| {
                 // The two causes want opposite answers from an operator —
                 // provision more engines, or size the libcrypto heap — so
                 // they keep separate rungs (§8). These are the first rungs
@@ -3332,9 +3337,10 @@ pub fn Server(comptime runtime: Runtime) type {
             credentials: *const Credentials,
             certificates: []const CertificateChoice,
             alpn_protocols: []const []const u8,
+            groups: []const u16,
             client_ca: ?*const config_module.Config.Listener.ClientCa,
         ) AcquireEngineError!*TlsEngine {
-            return server.acquireEngine(credentials, certificates, alpn_protocols, client_ca, null);
+            return server.acquireEngine(credentials, certificates, alpn_protocols, groups, client_ca, null);
         }
 
         /// A QUIC connection's engine (#449): its listener's credentials,
@@ -3351,6 +3357,7 @@ pub fn Server(comptime runtime: Runtime) type {
                 listener.credentials.?,
                 listener.certificates,
                 &.{},
+                listener.key_exchange_groups,
                 listener.client_ca,
                 .{ .transport_parameters = transport_parameters },
             );
@@ -3361,18 +3368,26 @@ pub fn Server(comptime runtime: Runtime) type {
             credentials: *const Credentials,
             certificates: []const CertificateChoice,
             alpn_protocols: []const []const u8,
+            groups: []const u16,
             client_ca: ?*const config_module.Config.Listener.ClientCa,
             quic: ?TlsEngine.Quic,
         ) AcquireEngineError!*TlsEngine {
             assert(credentials.chain.len >= 1);
+            assert(groups.len >= 1);
             if (certificates.len > 0) assert(certificates[0].credentials == credentials);
             const engine = server.tls_engines.acquire() orelse
                 return error.EnginesExhausted;
-            var seeds: [64]u8 = undefined;
+            // The key-exchange secret, then the ServerHello random: 96
+            // bytes, one draw (§4).
+            const random_bytes = @typeInfo(@FieldType(TlsEngine.Config, "random")).array.len;
+            var seeds: [TlsEngine.key_share_seed_bytes + random_bytes]u8 = undefined;
+            comptime assert(seeds.len == 96);
             server.io.fillRandom(&seeds);
+            defer std.crypto.secureZero(u8, &seeds);
             engine.init(&.{
-                .x25519_seed = seeds[0..32].*,
-                .random = seeds[32..64].*,
+                .key_share_seed = seeds[0..TlsEngine.key_share_seed_bytes].*,
+                .random = seeds[TlsEngine.key_share_seed_bytes..][0..random_bytes].*,
+                .groups = groups,
                 .credentials = credentials,
                 .certificates = certificates,
                 // Only once a key is installed: before that the engine

@@ -109,6 +109,9 @@ pub const tls = struct {
     /// What a client captures from one session to offer on the next. Named
     /// here so a gate can hold one without naming zssl itself (§4).
     pub const SessionTicket = @import("tls/TestClient.zig").SessionTicket;
+    /// The key-exchange vocabulary (§4): what a gate's clients offer, by
+    /// the names and code points `tls.groups` takes.
+    pub const group = @import("tls/group.zig");
     /// The throwaway self-signed fixtures (`tls/testdata/README.md`),
     /// re-exported because `@embedFile` cannot escape its module root and
     /// the §9 simulator is its own module. Test material, never a

@@ -631,6 +631,13 @@ pub const Config = struct {
             /// code has to say which, rather than inherit a silence the
             /// loader never produces.
             alpn: []const []const u8,
+            /// The key-exchange groups this listener accepts, in its
+            /// order of preference, as wire code points:
+            /// `group.default_offer` unless the block names its own. The
+            /// most preferred group the client sent a share for wins; with
+            /// none shared, a HelloRetryRequest asks for the most
+            /// preferred one it supports (zssl's choice, RFC 8446 §4.1.4).
+            groups: []const u16,
             /// #304: the CAs a client's certificate must chain to, and
             /// whether presenting one is required. Null asks no client
             /// for a certificate — the handshake every listener had.
@@ -1154,6 +1161,8 @@ pub const ValidationError = error{
     ListenerTlsAlpnEmpty,
     ListenerTlsAlpnDuplicate,
     ListenerTlsAlpnOnL4,
+    ListenerTlsGroupsEmpty,
+    ListenerTlsGroupsDuplicate,
     ClusterProxyProtocolOnHttpListener,
     ClusterProxyProtocolOnTlsListener,
     FilterMethodEmpty,
@@ -4500,6 +4509,11 @@ fn resolveTls(
         .key_pem = stated.key_pem,
         .label = stated.label,
         .alpn = try resolveAlpn(arena, stated.alpn, protocol),
+        .groups = resolveGroups(arena, stated.groups) catch |err| switch (err) {
+            error.GroupsEmpty => return error.ListenerTlsGroupsEmpty,
+            error.GroupsDuplicate => return error.ListenerTlsGroupsDuplicate,
+            error.OutOfMemory => return error.OutOfMemory,
+        },
         .client_ca = try resolveClientCa(arena, &stated.client_ca),
         .certificates = try resolveCertificates(stated.certificates),
     };
@@ -4744,8 +4758,8 @@ fn resolveClusterTls(
     return .{ .server_name = stated.server_name, .anchors = anchors, .groups = groups };
 }
 
-/// A cluster's key-exchange list (§4), as wire code points: absent is
-/// `group.default_offer`. Each name is the front-end's
+/// A key-exchange list, listener's or cluster's (§4), as wire code
+/// points: absent is `group.default_offer`. Each name is the front-end's
 /// to parse (`groupsOf`), and the vocabulary is closed, so what is left
 /// to refuse here is a list that names nothing — a TLS 1.3 handshake
 /// needs a group — or one naming a group twice, which §4.2.7 does not

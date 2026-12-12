@@ -23,5 +23,6 @@ pub const h2_body_frames_max = @import("l7/h2_client.zig").body_frames_max;
 pub const H3Client = @import("l7/h3_client.zig").Client;
 pub const H3Violation = @import("l7/h3_client.zig").Violation;
 pub const H3SuiteOffer = @import("l7/h3_client.zig").SuiteOffer;
+pub const GroupOffer = @import("l7/group_offer.zig").GroupOffer;
 pub const VersionProbe = @import("l7/version_probe.zig").VersionProbe;
 pub const h3_body_bytes_max = @import("l7/h3_client.zig").body_bytes_max;

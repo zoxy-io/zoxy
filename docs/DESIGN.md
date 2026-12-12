@@ -356,6 +356,29 @@ verify before trying. One width, a modulus of 8k+1 bits such as 3065,
 used to reach an assertion there and stop the process
 (zoxy-io/zssl#23); now it is a failed handshake like any other.
 
+#### Key exchange
+
+`tls.groups` is the listener's preference order, from the closed
+vocabulary in `tls/group.zig`. The default is `X25519MLKEM768`, `x25519`,
+`secp256r1`, `secp384r1`. zssl takes the most preferred group the
+ClientHello sent a share for. With none shared, it retries the client
+into the most preferred group it supports (RFC 8446 §4.1.4). With none
+supported, it refuses with `handshake_failure`. The engine closes such
+a connection without an alert, as it does every refusal except the few
+that send one: ALPN's, mutual TLS's, and a bad record MAC.
+
+Each engine draws 96 bytes through the Io seam: the 32-byte ServerHello
+random and a 64-byte secret, which zssl reads whichever prefix of
+the settled group needs (the hybrid's encapsulation randomness and X25519
+scalar, or one curve's scalar). `key_exchange.fitSecret` makes every
+prefix one zssl takes as drawn, so a P-256 or P-384 scalar is never zero
+nor at or past the order. There is still no keygen to fail: #222's
+livelock lived in one.
+
+ML-KEM runs inside libcrypto, on the fixed heap, and its key objects live
+for one call. `tls/heap_proof_test.zig` holds hybrid handshakes to the
+same plateau as classical ones, inside `libcrypto_heap_base_bytes`.
+
 #### ALPN
 
 `tls.alpn` is a closed list of the protocols this proxy speaks,

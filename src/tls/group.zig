@@ -1,6 +1,6 @@
-//! The key-exchange vocabulary (RFC 8446 §4.2.7): the groups a cluster
-//! may offer its origins, by their names in IANA's "TLS Supported Groups"
-//! registry. Closed, like `alpn.zig`: every name here is a group zssl
+//! The key-exchange vocabulary (RFC 8446 §4.2.7): the groups a listener
+//! may accept and a cluster may offer its origins, by their names in
+//! IANA's "TLS Supported Groups" registry. Closed, like `alpn.zig`: every name here is a group zssl
 //! completes on both machines, which `key_exchange.zig` asserts against
 //! zssl's own table at comptime.
 //!
@@ -66,10 +66,11 @@ pub const groups_max: u8 = std.enums.values(Group).len;
 /// The longest name, `X25519MLKEM768`.
 pub const token_bytes_max: u8 = 14;
 
-/// What a cluster offers when its `tls` block names no list, most
-/// preferred first: the hybrid, then the three classical groups. Wire
-/// code points, which is what the config resolves to and what zssl takes.
-/// Static, so every cluster can borrow it for the process.
+/// What a listener accepts and a cluster offers when its `tls` block names
+/// no list, most preferred first: the hybrid, then the three classical
+/// groups. Wire code points, which is what the config resolves to and
+/// what zssl takes. Static, so every listener and cluster can borrow it
+/// for the process.
 pub const default_offer: []const u16 = &.{
     Group.x25519_mlkem768.wire(),
     Group.x25519.wire(),

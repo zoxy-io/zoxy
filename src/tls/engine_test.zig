@@ -112,29 +112,31 @@ const Client = struct {
     /// `credentials` is what the client answers a CertificateRequest
     /// with (#304); null answers with an empty certificate list.
     fn initPresenting(client: *Client, credentials: ?*const zssl.Credentials) !void {
-        return client.initFull(credentials, "spike.zoxy.test", null, &zssl.client_messages.signature_schemes_default);
+        return client.initFull(credentials, "spike.zoxy.test", null, &zssl.client_messages.signature_schemes_default, group.classical_offer);
     }
 
     /// The full form: what to present, which server to name (#297),
     /// optionally a verifier shown the server's chain — the one way to see
-    /// which certificate the server actually sent — and which signature
+    /// which certificate the server actually sent — which signature
     /// schemes to offer (#411), which is how a test plays a client that
-    /// cannot verify one key type.
+    /// cannot verify one key type, and which key-exchange groups.
     fn initFull(
         client: *Client,
         credentials: ?*const zssl.Credentials,
         server_name: []const u8,
         chain_verifier: ?zssl.certificate_list.ChainVerifier,
         verify_schemes: []const zssl.backend.SignatureScheme,
+        groups: []const u16,
     ) !void {
         assert(verify_schemes.len >= 1);
-        const classical = key_exchange.clientOffer(group.classical_offer, &@as([32]u8, @splat(0x51)));
+        assert(groups.len >= 1);
+        const offer = key_exchange.clientOffer(groups, &@as([32]u8, @splat(0x51)));
         client.hs = .init(&.{
             .client_random = @splat(0x52),
-            .key_share_private = classical.key_share_private,
-            .retry_key_share_private = classical.retry_key_share_private,
-            .groups = classical.groups,
-            .key_shares = classical.key_shares,
+            .key_share_private = offer.key_share_private,
+            .retry_key_share_private = offer.retry_key_share_private,
+            .groups = offer.groups,
+            .key_shares = offer.key_shares,
             .server_name = server_name,
             // The fixture is self-signed and what these tests exercise is
             // zoxy's engine, not this client's trust decisions — except
@@ -231,7 +233,7 @@ const Bed = struct {
             constants.head_buffer_bytes_default,
         );
         try bed.engine.init(&.{
-            .x25519_seed = @splat(0x42),
+            .key_share_seed = @splat(0x42),
             .random = @splat(0x43),
             .credentials = &bed.credentials,
         });
@@ -266,7 +268,7 @@ const Bed = struct {
             null;
         bed.engine.bindPlaintext(&bed.plaintext, &bed.body_plaintext, constants.head_buffer_bytes_default);
         try bed.engine.init(&.{
-            .x25519_seed = @splat(0x42),
+            .key_share_seed = @splat(0x42),
             .random = @splat(0x43),
             .credentials = &bed.credentials,
             .now_unix = 1_893_456_000,
@@ -305,6 +307,26 @@ const Bed = struct {
         assert(bed.engine.outbound().len == 0);
     }
 
+    /// A listener accepting `accepted` and a client offering `offered`
+    /// (`tls.groups` on each side), the bed otherwise `init`'s.
+    fn initKeyExchange(bed: *Bed, accepted: []const u16, offered: []const u16) !void {
+        assert(accepted.len >= 1);
+        assert(offered.len >= 1);
+        bed.client_credentials = null;
+        bed.arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        bed.credentials = try Credentials.load(bed.arena_state.allocator(), cert_pem, key_pem, .{});
+        bed.engine.bindPlaintext(&bed.plaintext, &bed.body_plaintext, constants.head_buffer_bytes_default);
+        try bed.engine.init(&.{
+            .key_share_seed = @splat(0x42),
+            .random = @splat(0x43),
+            .credentials = &bed.credentials,
+            .groups = accepted,
+        });
+        try bed.client.initFull(null, "spike.zoxy.test", null, &zssl.client_messages.signature_schemes_default, offered);
+        bed.to_server = .{};
+        bed.to_client = .{};
+    }
+
     /// Pump both directions until the handshake settles.
     fn handshake(bed: *Bed) !void {
         try bed.client.hello(&bed.to_server);
@@ -339,6 +361,58 @@ test "engine: a handshake completes and carries application data both ways" {
     bed.drainOutbound();
     try bed.client.feed(bed.to_client.take(), &bed.to_server);
     try std.testing.expectEqualStrings("hello-from-zoxy", bed.client.app[0..bed.client.app_len]);
+}
+
+/// One handshake of a listener accepting `accepted` with a client offering
+/// `offered`: the group the client saw it settle on.
+fn settle(accepted: []const u16, offered: []const u16) !u16 {
+    var bed: Bed = undefined;
+    try bed.initKeyExchange(accepted, offered);
+    defer bed.deinit();
+    try bed.handshake();
+    // Application data still crosses under the keys the group gave.
+    try bed.client.send("ping", &bed.to_server);
+    try bed.driveServer();
+    try std.testing.expectEqualStrings("ping", bed.to_client.app[0..bed.to_client.app_len]);
+    return bed.client.hs.negotiated().?.group;
+}
+
+test "engine: the default listener takes the hybrid from a client sharing it, and each classical group from one that shares only that" {
+    const hybrid = group.Group.x25519_mlkem768.wire();
+    const x25519 = group.Group.x25519.wire();
+    const p256 = group.Group.secp256r1.wire();
+    const p384 = group.Group.secp384r1.wire();
+    // What browsers send: the hybrid and x25519 shared.
+    try std.testing.expectEqual(hybrid, try settle(group.default_offer, group.default_offer));
+    // What zoxy's own clients sent before 2.2.0: x25519 shared.
+    try std.testing.expectEqual(x25519, try settle(group.default_offer, group.classical_offer));
+    // A client that offers one NIST curve alone — a FIPS-configured
+    // stack, say — which the listener refused before 2.2.0.
+    try std.testing.expectEqual(p256, try settle(group.default_offer, &.{p256}));
+    try std.testing.expectEqual(p384, try settle(group.default_offer, &.{p384}));
+}
+
+test "engine: a listener's own groups win over the client's order, and a retry reaches one it shared none of" {
+    const hybrid = group.Group.x25519_mlkem768.wire();
+    const x25519 = group.Group.x25519.wire();
+    const p384 = group.Group.secp384r1.wire();
+    // Both shares arrive; the listener's preference picks between them.
+    try std.testing.expectEqual(x25519, try settle(&.{ x25519, hybrid }, group.default_offer));
+    // The client shared the hybrid and x25519 and advertised P-384: a
+    // P-384-only listener sends a HelloRetryRequest and is answered.
+    try std.testing.expectEqual(p384, try settle(&.{p384}, group.default_offer));
+}
+
+test "engine: a client sharing no group the listener accepts, and supporting none, is refused" {
+    var bed: Bed = undefined;
+    const x25519 = group.Group.x25519.wire();
+    try bed.initKeyExchange(&.{group.Group.x25519_mlkem768.wire()}, &.{x25519});
+    defer bed.deinit();
+    try bed.client.hello(&bed.to_server);
+    // Nothing in common: the engine refuses at the hello, with
+    // handshake_failure, and never connects.
+    try std.testing.expectError(error.HandshakeFailure, bed.driveServer());
+    try std.testing.expect(!bed.engine.isConnected());
 }
 
 test "engine: an orderly close is observable from both ends" {
@@ -764,14 +838,14 @@ fn chooseAndConnect(
     var body_plaintext: [Engine.plaintext_bytes_min]u8 = undefined;
     engine.bindPlaintext(&plaintext, &body_plaintext, constants.head_buffer_bytes_default);
     try engine.init(&.{
-        .x25519_seed = @splat(0x42),
+        .key_share_seed = @splat(0x42),
         .random = @splat(0x43),
         .credentials = choices[0].credentials,
         .certificates = if (choices.len == 1) &.{} else choices,
     });
     defer engine.deinit();
     var client: Client = undefined;
-    try client.initFull(null, name, .{ .context = shown, .verify = ShownLeaf.record }, offers);
+    try client.initFull(null, name, .{ .context = shown, .verify = ShownLeaf.record }, offers, group.classical_offer);
     defer client.hs.deinit();
     var to_server: Peer = .{};
     var to_client: Peer = .{};
@@ -939,7 +1013,7 @@ const QuicBed = struct {
         bed.credentials = try Credentials.load(bed.arena_state.allocator(), cert_pem, key_pem, .{});
         bed.engine.bindPlaintext(&bed.plaintext, &bed.body_plaintext, constants.head_buffer_bytes_default);
         try bed.engine.init(&.{
-            .x25519_seed = @splat(0x42),
+            .key_share_seed = @splat(0x42),
             .random = @splat(0x43),
             .credentials = if (certificates.len > 0) certificates[0].credentials else &bed.credentials,
             .certificates = certificates,

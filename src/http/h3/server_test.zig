@@ -20,6 +20,7 @@ const Io = @import("../../io/io.zig");
 const Credentials = @import("../../tls/Credentials.zig");
 const defaults = @import("../../defaults.zig");
 const TestClient = @import("TestClient.zig");
+const QuicClient = @import("../../tls/QuicClient.zig");
 
 const assert = std.debug.assert;
 
@@ -440,6 +441,37 @@ test "h3 server: a request over QUIC reaches the origin, and its answer comes ba
     try std.testing.expectEqualStrings("hello", answer.bodyBytes());
     try std.testing.expectEqual(@as(u32, 1), bed.origin.answered);
     try std.testing.expectEqual(@as(u64, 1), bed.server.counters.get("h3_admitted"));
+    try std.testing.expectEqual(@as(u64, 1), bed.server.counters.get("h3_handshakes"));
+}
+
+test "h3 server: a hello offering X25519MLKEM768 spans two Initial datagrams, and the session keys under it" {
+    const bed = try Bed.create(1);
+    defer bed.destroy();
+    var seed: [64]u8 = undefined;
+    for (&seed, 0..) |*octet, index| octet.* = @intCast(index + 1);
+    // The hybrid's 1216-byte share makes a 1430-byte ClientHello, past
+    // what one 1452-byte Initial datagram carries once its header and
+    // tag are paid, so the server reassembles the hello from two. Its
+    // ServerHello carries the 1120-byte answer back.
+    try bed.client.startOffering(
+        &bed.sim_io,
+        loopback(listen_port),
+        &.{.{ .path = "/hello" }},
+        seed,
+        "localhost",
+        QuicClient.offer_default,
+        QuicClient.groups_default,
+        Bed.onClientDone,
+        bed,
+    );
+    try bed.sim_io.run();
+    try std.testing.expect(bed.client.done);
+    try std.testing.expect(bed.server.isIdle());
+    try std.testing.expect(bed.server.reconcile());
+    const answer = &bed.client.answers[0];
+    try std.testing.expectEqual(@as(u16, 200), answer.status);
+    try std.testing.expectEqualStrings("hello", answer.bodyBytes());
+    try std.testing.expectEqual(@as(?u16, 0x11ec), bed.client.negotiatedGroup());
     try std.testing.expectEqual(@as(u64, 1), bed.server.counters.get("h3_handshakes"));
 }
 
