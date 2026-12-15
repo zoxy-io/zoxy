@@ -763,7 +763,7 @@ pub const Balancer = struct {
     }
 
     /// The routable, untried endpoints the health mask holds healthy,
-    /// with no fallback — the first pass of a tiered pick (#396).
+    /// before capacity or any panic or fail-open fallback.
     fn healthyCandidates(
         keys: upstream.EndpointKeys,
         cluster_index: u16,
@@ -854,26 +854,20 @@ pub const Balancer = struct {
         assert(cluster.endpoints.len >= 1);
         assert(cluster.endpoints.len <= eligible.len);
         assert(steers or cluster.panic_threshold_percent != null);
-        var count: u16 = 0;
         if (steers) {
-            for (0..cluster.endpoints.len) |endpoint_index| {
-                const index: u16 = @intCast(endpoint_index);
-                if (weightOf(cluster, index) == 0) continue;
-                if (alreadyTried(tried, index)) continue;
-                if (healthy[keys.key(cluster_index, index)]) {
-                    eligible[count] = index;
-                    count += 1;
-                }
-            }
+            const count = healthyCandidates(keys, cluster_index, cluster, healthy, tried, eligible);
+            if (count >= 1) return count;
         }
-        if (count == 0) {
-            for (0..cluster.endpoints.len) |endpoint_index| {
-                const index: u16 = @intCast(endpoint_index);
-                if (weightOf(cluster, index) == 0) continue;
-                if (alreadyTried(tried, index)) continue;
-                eligible[count] = index;
-                count += 1;
-            }
+        // The cluster is in panic or has no healthy candidate. Check
+        // capacity only after this choice: a full healthy set must not
+        // trigger the fallback.
+        var count: u16 = 0;
+        for (0..cluster.endpoints.len) |endpoint_index| {
+            const index: u16 = @intCast(endpoint_index);
+            if (weightOf(cluster, index) == 0) continue;
+            if (alreadyTried(tried, index)) continue;
+            eligible[count] = index;
+            count += 1;
         }
         assert(count >= 1 or tried.len >= 1);
         assert(count <= cluster.endpoints.len);
