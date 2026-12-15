@@ -1437,10 +1437,12 @@ draw on the same pool.
 
 A request body reaches its upstream through the stream's relay buffer
 (`limits.relay_buffer_bytes`). A DATA frame that does not fit is held until
-the stream's own send makes room. Meanwhile the connection reads nothing
-else, so its other streams wait. `zoxy_h2_frames_held` counts each held
-frame once. A client that sends before applying the server's window can
-cause this. So can a full 16 KiB frame of a body without a
+the stream's own send makes room. A body frame (even an empty end or
+trailing HEADERS) that arrives during a policy consult waits for the
+decision. In either case the connection reads nothing else, so its
+other streams wait. `zoxy_h2_frames_held` counts each held frame once.
+A client that sends before applying the server's window can cause this.
+So can a full 16 KiB frame of a body without a
 `content-length`, which overruns the default buffer by the octets its chunk
 framing adds: 38 for the first frame, up to 58 behind one still in flight.
 

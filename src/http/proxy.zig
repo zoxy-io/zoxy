@@ -1322,6 +1322,11 @@ pub fn Proxy(comptime runtime: Runtime) type {
             }
             // The deadline the consult narrowed, back to the exchange's.
             server.storeExchangeDeadline(stream, server.idleTimeoutMs());
+            // Offer any held request frame once dispatch has given back
+            // both scratches. It may also have given back the stream.
+            const conn = stream.conn;
+            const h2 = stream.mux == .h2;
+            defer if (h2) H2Driver.kick(server, conn);
             const storage = server.borrowHeaderScratch();
             defer server.returnHeaderScratch();
             const request = reparsedHead(server, stream, storage);

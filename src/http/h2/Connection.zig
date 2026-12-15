@@ -81,11 +81,10 @@ pub const Slot = struct {
     /// A DATA frame's octets its exchange had no room for yet (#275): the
     /// session's, borrowed until its next step — so the session is neither
     /// stepped nor read into until the exchange has taken them all, which
-    /// is a stream's backpressure on its whole connection. Only before the
-    /// client applies this side's window can a stream be sent more than its
-    /// buffer holds (RFC 9113 §6.9.2), so in steady state this stays null.
-    /// While it is not, nothing else on the connection is read — the
-    /// exchange's next send, bounded by its deadline, is what frees it.
+    /// is a stream's backpressure on its whole connection. A stream whose
+    /// policy is consulting has nowhere to put a body yet, not even its
+    /// end. Its consult's completion or the next body send makes room;
+    /// both are bounded by the exchange's deadline.
     held: ?Session.Step.Data,
 
     /// Back to the state a fresh connection finds it in. The carve stays:
@@ -340,15 +339,14 @@ pub fn Driver(comptime runtime: Runtime) type {
                     .request => |request| ExchangeType.open(server, conn, &request),
                     .response => unreachable, // A server session raises none.
                     .data => |data| {
-                        slot.held = data;
-                        if (!offerHeld(server, conn, slot)) {
-                            // Counted as it is first held: the offers
-                            // that drain it later are the same frame.
-                            server.counters.increment("h2_frames_held");
-                            return flush(server, conn, slot);
-                        }
+                        if (!offerFrame(server, conn, slot, &data)) return flush(server, conn, slot);
                     },
-                    .trailers => |trailers| ExchangeType.onTrailers(server, conn, &trailers),
+                    .trailers => |trailers| {
+                        // Request trailers carry only END_STREAM upstream
+                        // (#275). Hold it just like an empty final DATA.
+                        const end: Session.Step.Data = .{ .stream = trailers.stream, .bytes = &.{}, .end_stream = true };
+                        if (!offerFrame(server, conn, slot, &end)) return flush(server, conn, slot);
+                    },
                     .reset => |reset| ExchangeType.onReset(server, conn, &reset),
                     .writable => |writable| ExchangeType.onWritable(server, conn, writable.stream),
                 }
@@ -356,6 +354,16 @@ pub fn Driver(comptime runtime: Runtime) type {
                 // connection: an exchange resets, and the session goes on.
                 assert(!conn.isTearingDown());
             }
+        }
+
+        /// Count a frame only on its first offer, not on each retry.
+        fn offerFrame(server: *ServerType, conn: *ConnType, slot: *Slot, data: *const Session.Step.Data) bool {
+            assert(slot.driving);
+            assert(slot.held == null);
+            slot.held = data.*;
+            if (offerHeld(server, conn, slot)) return true;
+            server.counters.increment("h2_frames_held");
+            return false;
         }
 
         /// Hand the held frame's octets to their exchange, as many as it has
@@ -379,7 +387,7 @@ pub fn Driver(comptime runtime: Runtime) type {
                 slot.held = null;
                 return true;
             }
-            const taken = ExchangeType.onData(server, conn, &held);
+            const taken = ExchangeType.onData(server, conn, &held) orelse return false;
             assert(taken <= held.bytes.len);
             if (taken == held.bytes.len) {
                 slot.held = null;
