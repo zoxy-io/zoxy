@@ -1114,7 +1114,9 @@ rule. A rewrite changes only what is forwarded; it never changes which
 route the request takes.
 
 A response filter matches on statuses, a status class, and headers. Its
-actions are the three header verbs.
+actions are the three header verbs. In both directions a later `set` or
+`remove` supersedes every earlier edit of the same name (ignoring case),
+including across rules; a later `add` appends another value.
 
 Edits are bounded. `header_edits_max` (16) sizes the render's fixed edit
 buffer, which has one more slot for the sticky cookie. A head that grows

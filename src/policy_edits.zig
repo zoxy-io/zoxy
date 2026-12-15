@@ -347,27 +347,23 @@ fn copyInto(bytes: []u8, used: *u32, source: []const u8) []const u8 {
     return copy;
 }
 
-/// The request's edits in the order their deciders ran — the listener's
-/// policies', the filters', the route's policies' — with each later `set`
-/// or `remove` of a name dropping every earlier edit of that name, so the
-/// render's suppress-and-append writes exactly what the last word said.
-/// Laid out in `out`, which holds all three. Only a request a policy
-/// edited comes through here, so only on one do two filter rules that
-/// `set` one name collapse to the later; a request no policy edited keeps
-/// the filters' edits exactly as they were collected.
+/// The caller collected the filters in place between the two policy
+/// lists: listener then route on requests, route then listener on
+/// responses. A later set or remove cancels every earlier edit of the
+/// name, even when both edits came from filters alone.
 pub fn compose(
-    listener: []const AppliedHeaderEdit,
+    before: []const AppliedHeaderEdit,
     filters: []const AppliedHeaderEdit,
-    route: []const AppliedHeaderEdit,
+    after: []const AppliedHeaderEdit,
     out: []AppliedHeaderEdit,
 ) []const AppliedHeaderEdit {
-    const total = listener.len + filters.len + route.len;
+    const total = before.len + filters.len + after.len;
     assert(total <= out.len);
     assert(out.len <= @max(constants.request_edits_max, constants.response_render_edits_max));
-    // `filters` may already sit at its place in `out`; move it first.
-    std.mem.copyBackwards(AppliedHeaderEdit, out[listener.len..][0..filters.len], filters);
-    @memcpy(out[0..listener.len], listener);
-    @memcpy(out[listener.len + filters.len ..][0..route.len], route);
+    if (total == 0) return &.{};
+    if (filters.len > 0) assert(filters.ptr == out[before.len..].ptr);
+    @memcpy(out[0..before.len], before);
+    @memcpy(out[before.len + filters.len .. total], after);
     // Walk back from the last word, keeping an edit only while no later
     // `set` or `remove` has settled its name.
     var kept: usize = total;
@@ -379,6 +375,7 @@ pub fn compose(
         kept -= 1;
         out[kept] = edit;
     }
+    if (kept == 0) return out[0..total];
     std.mem.copyForwards(AppliedHeaderEdit, out[0 .. total - kept], out[kept..total]);
     return out[0 .. total - kept];
 }

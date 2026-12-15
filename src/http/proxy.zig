@@ -1016,10 +1016,9 @@ pub fn Proxy(comptime runtime: Runtime) type {
                 conn.server.policy_edits.editsOf(conn.server.streamIndex(stream))
             else
                 ServerType.PolicyEdits.Edits{};
-            const policy_edits = policy.listener.len + policy.route.len;
             if (conn.request_filters.len == 0) {
-                if (policy_edits == 0) return .{ .target = base, .edits = &.{} };
-                return .{ .target = base, .edits = policy_edits_module.compose(policy.listener, &.{}, policy.route, edit_buffer) };
+                const edits = policy_edits_module.compose(policy.listener, &.{}, policy.route, edit_buffer);
+                return .{ .target = base, .edits = edits };
             }
             // The canonical *host* is still recomputed here, unlike the
             // target views above. It is not threaded from the route phase
@@ -1054,7 +1053,6 @@ pub fn Proxy(comptime runtime: Runtime) type {
                     target.path = try filter.rewritePath(rewrite, base.path, rewrite_scratch);
                 }
             }
-            if (policy_edits == 0) return .{ .target = target, .edits = forward.edits };
             const edits = policy_edits_module.compose(policy.listener, forward.edits, policy.route, edit_buffer);
             return .{ .target = target, .edits = edits };
         }
@@ -3373,8 +3371,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
 
         /// This render's full edit set: the route's #424 response
         /// policies' edits, the #175 filter edits and the listener's
-        /// policies' edits — in the order they run on the way out, and
-        /// composed (`policy_edits.compose`) where any policy edited —
+        /// policies' edits, composed in the order they run on the way out,
         /// plus, when the verdict owes the client an announcement, the
         /// #178 stamp in the one buffer slot reserved past all of them.
         /// The stamp is an `add`, so an origin's own Set-Cookie lines
@@ -3396,10 +3393,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
             const filter_room = buffer[policy.route.len..][0..constants.header_edits_max];
             const filtered = responseEdits(stream, response, filter_room);
             assert(filtered.len <= constants.header_edits_max);
-            const edits = if (policy.route.len + policy.listener.len == 0)
-                filtered
-            else
-                policy_edits_module.compose(policy.route, filtered, policy.listener, buffer[0 .. buffer.len - 1]);
+            const edits = policy_edits_module.compose(policy.route, filtered, policy.listener, buffer[0 .. buffer.len - 1]);
             // A prefix of `buffer`, so the stamp's slot follows it.
             assert(edits.len < buffer.len);
             switch (verdict) {
