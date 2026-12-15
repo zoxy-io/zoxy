@@ -1709,8 +1709,9 @@ read as a new request.
 
 Flow control is the transport's. A body is read only as far as its
 relay buffer has room; the rest stays in the transport, and QUIC's
-stream window holds the client to it. Each body frame the origin takes
-makes room, and the stream is read again.
+stream window holds the client to it. The stream is read again when a
+send makes room or a policy consult lets the request proceed. Bytes
+already in the transport need not raise a second event.
 
 A connection has one timer. Its deadline is the earliest of the
 transport's own timers (loss detection, the acknowledgement delay, the

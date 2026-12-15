@@ -320,9 +320,8 @@ pub fn Half(comptime runtime: Runtime) type {
             slot.drain(stream.h3_id);
         }
 
-        /// A body frame reached the origin: its stream is read for the room,
-        /// by the pass the caller's `kick` runs — never inside the body's
-        /// own send completion, which goes on after this returns.
+        /// A send or a consult made room for the body. The caller's
+        /// `kick` runs the pass that reads the stream, never this call.
         pub fn bodyRoomOpened(stream: *StreamType) void {
             assert(stream.mux == .h3);
             assert(!stream.ending);

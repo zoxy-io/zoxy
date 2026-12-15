@@ -159,6 +159,7 @@ pub fn Exchange(comptime runtime: Runtime) type {
         const Proxy = @import("../proxy.zig").Proxy(runtime);
         const Driver = @import("Connection.zig").Driver(runtime);
         const H3Half = @import("../h3/exchange.zig").Half(runtime);
+        const BodyDisposition = enum { forward, handler, park, discard };
 
         /// A stream opened with a well-formed request: a shared slot and a
         /// head buffer for it, its request written out as the HTTP/1.1
@@ -595,18 +596,18 @@ pub fn Exchange(comptime runtime: Runtime) type {
             assert(conn.state == .h2);
             const length: u32 = @intCast(data.bytes.len);
             const stream = find(conn, data.stream) orelse return drop(conn, data);
-            if (stream.phase == .consulting) {
-                if (!stream.ending) return null;
+            switch (bodyDisposition(stream)) {
+                .park => return null,
+                .discard => return drop(conn, data),
+                .forward => return takeData(server, stream, data.bytes, data.end_stream),
+                .handler => {
+                    // A handler keeps the whole body beside its head, so
+                    // its window is credited now (#434).
+                    if (length >= 1) conn.h2.?.session.consume(data.stream, length);
+                    Proxy.takeHandlerData(server, stream, data.bytes, data.end_stream);
+                    return length;
+                },
             }
-            // A handler route's body (#434) is kept beside its head, all of
-            // it at once, so its window is credited now.
-            if (Proxy.readsHandlerBody(stream)) {
-                if (length >= 1) conn.h2.?.session.consume(data.stream, length);
-                Proxy.takeHandlerData(server, stream, data.bytes, data.end_stream);
-                return length;
-            }
-            if (!forwarding(stream)) return drop(conn, data);
-            return takeData(server, stream, data.bytes, data.end_stream);
         }
 
         /// What the request body's buffer can take now on an exchange that
@@ -615,10 +616,12 @@ pub fn Exchange(comptime runtime: Runtime) type {
         /// that does not.
         pub fn dataRoom(stream: *const StreamType) u32 {
             assert(stream.muxed());
-            // A handler route takes its whole body beside its head, and past
-            // the head buffer's room answers 413 itself (#434).
-            if (Proxy.readsHandlerBody(stream)) return std.math.maxInt(u32);
-            if (!forwarding(stream)) return 0;
+            switch (bodyDisposition(stream)) {
+                .park, .discard => return 0,
+                // The handler answers 413 itself past the head buffer's room.
+                .handler => return std.math.maxInt(u32),
+                .forward => {},
+            }
             const body = &stream.h2_body;
             if (body.payload_start >= headroom(stream)) return bodyRoom(stream);
             // A chunked body before its first payload: its headroom is not
@@ -651,7 +654,7 @@ pub fn Exchange(comptime runtime: Runtime) type {
         /// how many were taken.
         pub fn takeData(server: *ServerType, stream: *StreamType, bytes: []const u8, end_stream: bool) u32 {
             assert(stream.muxed());
-            assert(forwarding(stream));
+            assert(bodyDisposition(stream) == .forward);
             const conn = stream.conn;
             const length: u32 = @intCast(bytes.len);
             const body = &stream.h2_body;
@@ -684,10 +687,13 @@ pub fn Exchange(comptime runtime: Runtime) type {
         /// HTTP/3's trailers or FIN (#449).
         pub fn endBody(server: *ServerType, stream: *StreamType) void {
             assert(stream.muxed());
-            // A trailer section ends a handler route's body too (#434).
-            if (Proxy.readsHandlerBody(stream)) return Proxy.takeHandlerData(server, stream, &.{}, true);
-            if (!forwarding(stream)) return;
-            stream.h2_body.client_ended = true;
+            switch (bodyDisposition(stream)) {
+                .discard => return,
+                .handler => return Proxy.takeHandlerData(server, stream, &.{}, true),
+                // Even with no DATA room a read may report the end. Keep
+                // it for the resumed handler or the origin's first send.
+                .park, .forward => stream.h2_body.client_ended = true,
+            }
             if (stream.l7.request_leg == .pumping_body) frameAndSend(server, stream);
         }
 
@@ -699,23 +705,40 @@ pub fn Exchange(comptime runtime: Runtime) type {
             return length;
         }
 
-        /// The exchange forwards a request body: its upstream half runs,
-        /// and the client's half is still arriving.
-        ///
-        /// Not once the §8 deadline has condemned it. `beginExpiry` shut
-        /// its upstream down to force its ops, and it answers 504 once
-        /// they settle, so a frame held for its room until then must not
-        /// be sent on that socket. Another stream's answer can drive the
-        /// session in that window, which is how a soak seed met it
-        /// (456163385). A pending replay is not condemned: its try is
-        /// rebuilt, so what gathers still goes.
-        fn forwarding(stream: *const StreamType) bool {
+        /// Who takes the body, if anyone. A consult has not decided yet.
+        /// A deadline has: after §8's shutdown nothing may go on that
+        /// socket, even a frame held for room (seed 456163385). A pending
+        /// replay still takes what gathers for its fresh try.
+        fn bodyDisposition(stream: *const StreamType) BodyDisposition {
             assert(stream.muxed());
-            if (stream.ending) return false;
-            if (stream.l7.pending_verdict == .gateway_timeout) return false;
-            if (stream.phase != .dialing and stream.phase != .exchanging) return false;
-            if (stream.l7.request_framing == .none) return false;
-            return !stream.h2_body.client_ended;
+            if (stream.ending) return .discard;
+            if (stream.l7.pending_verdict == .gateway_timeout) return .discard;
+            switch (stream.phase) {
+                .none, .responding, .draining_request => return .discard,
+                .consulting => return .park,
+                .reading_head => return if (Proxy.readsHandlerBody(stream)) .handler else .discard,
+                .dialing, .exchanging => {},
+            }
+            if (stream.l7.request_framing == .none) return .discard;
+            if (stream.h2_body.client_ended) return .discard;
+            return .forward;
+        }
+
+        /// A consult settled. QUIC raises no second event for DATA left
+        /// unread while parked. Look up the stream again: dispatch may
+        /// have answered it, or parked it on another consult.
+        pub fn resumeH3Body(server: *ServerType, conn: *ConnType, id: u62) void {
+            if (conn.state != .h3) return;
+            const stream = findH3(conn, id) orelse return;
+            assert(stream.mux == .h3);
+            assert(stream.h3_id == id);
+            switch (bodyDisposition(stream)) {
+                .discard, .park => return,
+                .handler => if (stream.h2_body.client_ended) return endBody(server, stream),
+                .forward => {},
+            }
+            H3Half.bodyRoomOpened(stream);
+            H3Half.kick(server, conn);
         }
 
         /// New payload or a successful send refreshes this exchange's
