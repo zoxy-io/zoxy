@@ -387,6 +387,8 @@ const HttpOrigin = struct {
     conns: [16]OConn = @splat(.{}),
     accepted_count: u32 = 0,
     requests_served: u32 = 0,
+    /// Read a second request in full, then lose the connection before replying.
+    close_on_reuse: bool = false,
 
     const OConn = struct {
         origin: *HttpOrigin = undefined,
@@ -495,6 +497,13 @@ const HttpOrigin = struct {
                 return;
             }
             oconn.request_complete = true;
+            if (oconn.origin.close_on_reuse) {
+                if (oconn.request_offset > 0) {
+                    oconn.origin.io.closeNow(oconn.socket);
+                    oconn.closed = true;
+                    return;
+                }
+            }
             if (oconn.origin.mute or
                 oconn.origin.requests_served >= oconn.origin.mute_after_served)
             {
@@ -7402,7 +7411,37 @@ test "l7: a stale parked connection is replayed for free on a fresh dial" {
     try bed.expectDrained();
 }
 
-test "l7: a replayed POST re-sends its coalesced body intact" {
+test "l7: an origin may have applied the request even when reuse yielded no reply" {
+    const requests = [_][]const u8{
+        "POST /b HTTP/1.1\r\nHost: o\r\nConnection: close\r\nContent-Length: 5\r\n\r\nhello",
+        "PATCH /b HTTP/1.1\r\nHost: o\r\nConnection: close\r\n\r\n",
+        "CUSTOM /b HTTP/1.1\r\nHost: o\r\nConnection: close\r\n\r\n",
+    };
+    for (requests, 0..) |request, index| {
+        var bed: Http1Bed = undefined;
+        try bed.setUp(std.testing.allocator, .{
+            .seed = 55 + index,
+            .origin_response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+        });
+        defer bed.tearDown();
+
+        bed.origin.close_on_reuse = true;
+        bed.client.next = &bed.client2;
+        bed.client2.request = request;
+        try bed.exchange("GET /a HTTP/1.1\r\nHost: o\r\nConnection: close\r\n\r\n");
+
+        const origin = &bed.origin.conns[0];
+        try std.testing.expect(origin.request_offset > 0);
+        try std.testing.expectEqual(origin.request_expected, origin.request_len - origin.request_offset);
+        try std.testing.expectEqual(@as(u64, 1), bed.server.counters.get("upstream_reused"));
+        try std.testing.expectEqual(@as(u64, 0), bed.server.counters.get("upstream_replayed"));
+        try std.testing.expectEqual(@as(u32, 1), bed.origin.accepted_count);
+        try std.testing.expect(std.mem.startsWith(u8, bed.client2.response(), "HTTP/1.1 502 "));
+        try bed.expectDrained();
+    }
+}
+
+test "l7: a replayed PUT re-sends its coalesced body intact" {
     var bed: Http1Bed = undefined;
     try bed.setUp(std.testing.allocator, .{
         .seed = 55,
@@ -7415,7 +7454,7 @@ test "l7: a replayed POST re-sends its coalesced body intact" {
     // head: the replay must re-derive the framing from the re-parse and
     // re-feed the excess — double-consuming it would corrupt the body.
     bed.client.next = &bed.client2;
-    bed.client2.request = "POST /b HTTP/1.1\r\nHost: o\r\nConnection: close\r\n" ++
+    bed.client2.request = "PUT /b HTTP/1.1\r\nHost: o\r\nConnection: close\r\n" ++
         "Content-Length: 5\r\n\r\nhello";
     try bed.exchange("GET /a HTTP/1.1\r\nHost: o\r\nConnection: close\r\n\r\n");
 
@@ -7424,12 +7463,12 @@ test "l7: a replayed POST re-sends its coalesced body intact" {
         bed.client2.response(),
     );
     try std.testing.expectEqual(@as(u64, 1), bed.server.counters.get("upstream_replayed"));
-    // The replay's connection received the whole POST — head and body —
+    // The replay's connection received the whole PUT — head and body —
     // byte-intact.
     const replay_conn = &bed.origin.conns[1];
     try std.testing.expect(replay_conn.request_complete);
     const forwarded = replay_conn.request_buffer[0..replay_conn.request_len];
-    try std.testing.expect(std.mem.startsWith(u8, forwarded, "POST /b HTTP/1.1\r\n"));
+    try std.testing.expect(std.mem.startsWith(u8, forwarded, "PUT /b HTTP/1.1\r\n"));
     try std.testing.expect(std.mem.endsWith(u8, forwarded, "\r\n\r\nhello"));
     try bed.expectDrained();
 }

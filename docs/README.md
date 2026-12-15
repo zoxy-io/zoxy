@@ -1368,8 +1368,8 @@ instead of parked.
   is counted in `zoxy_upstream_tls_failed` and is not retried on another
   endpoint, because the dial itself succeeded.
 - **A slow handshake:** it gets `connect_ms` from its start.
-- **A reused connection the origin had closed:** it costs the request the
-  usual free replay.
+- **A reused connection the origin had closed:** only an idempotent
+  request is eligible for the usual free replay.
 - **Sessions:** each pooled connection holds one session of about 117 KiB.
   `limits.upstream_tls_sessions` bounds them. The default is 16 per HTTPS
   endpoint, within `upstream_slots` and within the libcrypto heap that the
@@ -1586,8 +1586,8 @@ nothing for an idle window is told `GOAWAY` and closed.
 
 What fails on an origin stream fails that request alone, as a socket
 error would: a refused dial is a `502` and a silent origin a `504`. A
-stream the origin resets, or refuses past its `GOAWAY`, earns the same
-free replay a stale pooled connection does. An `h2c` cluster may not be
+stream the origin resets, or refuses past its `GOAWAY`, is subject to the
+same replay limits as a stale pooled connection. An `h2c` cluster may not be
 reached from an `l4` listener, nor from one carrying upgrades (HTTP/2 has
 no `101`), and its health checks are `tcp` or `grpc`, not `http`: that
 prober speaks HTTP/1.1. A [`grpc` check](#grpc-health-checks) asks the gRPC
@@ -2199,7 +2199,12 @@ forever.
 }
 ```
 
-A retry is safe for every method, `POST` included: a dial that failed sent
+Reusing a stale pooled connection is different from a failed dial. Even
+without a reply the origin may have applied the request. Only `GET`,
+`HEAD`, `PUT`, `DELETE` and `OPTIONS` qualify for one free replay on reuse,
+and only before any response or streamed request body.
+
+A dial retry is safe for every method, `POST` included: a dial that failed sent
 nothing, so no application saw the request. Each retry goes to an
 endpoint this request has not tried yet, picked by the cluster's own
 `pick` policy. All tries share one `connect_ms`, so `retries` never

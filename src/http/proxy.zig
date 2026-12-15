@@ -4850,6 +4850,13 @@ pub fn Proxy(comptime runtime: Runtime) type {
             if (!stream.l7.upstream_was_reused) {
                 return false;
             }
+            // No reply does not prove the origin never acted. A proxy may
+            // retry only idempotent methods here (RFC 9110 §9.2.2); a
+            // failed dial, before any write, is a separate decision.
+            switch (stream.l7.request_method) {
+                .get, .head, .put, .delete, .options => {},
+                .post, .patch, .extension, .connect, .trace => return false,
+            }
             if (stream.l7.replay_used) {
                 return false;
             }
