@@ -98,6 +98,8 @@ const HttpClient = struct {
     /// reads nothing, so they land once the server's answers back up.
     later_request: ?[]const u8 = null,
     later_after_ms: u32 = 0,
+    /// An optional third write one more `later_after_ms` after the second.
+    final_request: ?[]const u8 = null,
     /// A client that does not read at first (`reads` false) starts this
     /// long after connecting, once what it held back has backed up.
     reads_after_ms: u32 = 0,
@@ -237,7 +239,8 @@ const HttpClient = struct {
     fn onLater(client: *HttpClient, result: Io.TimerError!void) void {
         result catch unreachable; // Nothing cancels the client's timer.
         const later = client.later_request.?;
-        client.later_request = null;
+        client.later_request = client.final_request;
+        client.final_request = null;
         // The server may have ended the connection meanwhile.
         if (client.outcome != .pending) return client.finish();
         client.request = later;
@@ -3013,6 +3016,49 @@ fn originBody(bed: *Http1Bed) []u8 {
     const raw = oconn.request_buffer[0..oconn.request_len];
     const head_end = std.mem.indexOf(u8, raw, "\r\n\r\n").? + 4;
     return raw[head_end..];
+}
+
+test "h2: upload progress refreshes only the stream's idle window (§8)" {
+    // At 600 ms the second frame can push the 1 s idle deadline past
+    // the final frame at 1200 ms. An empty frame cannot, and a request
+    // cap at 900 ms stays put even when the upload makes progress.
+    const Case = enum { active, empty, capped };
+    for ([_]Case{ .active, .empty, .capped }) |case| {
+        var options = h2BedOptions(40);
+        if (case == .capped) options.request_timeout_ms = 900;
+        var bed: Http1Bed = undefined;
+        try bed.setUp(std.testing.allocator, options);
+        defer bed.tearDown();
+
+        var wire: H2Wire = .{};
+        wire.preface(&.{});
+        wire.headers(1, &.{
+            .{ ":method", "POST" }, .{ ":scheme", "http" },     .{ ":path", "/upload" },
+            .{ ":authority", "a" }, .{ "content-length", "5" },
+        }, false);
+        wire.data(1, "a", false);
+        var more: H2Wire = .{};
+        more.data(1, if (case == .empty) "" else "bc", false);
+        var end: H2Wire = .{};
+        end.data(1, if (case == .empty) "bcde" else "de", true);
+        bed.client.later_after_ms = 600;
+        bed.client.later_request = more.written();
+        bed.client.final_request = end.written();
+        try bed.exchange(wire.written());
+
+        var storage: [1]H2Answer = undefined;
+        const answers = try h2Answers(bed.client.response(), &storage);
+        try std.testing.expectEqual(@as(usize, 1), answers.len);
+        const status: u16 = if (case == .active) 200 else 504;
+        try std.testing.expectEqual(status, answers[0].status);
+        const expected = switch (case) {
+            .active => "abcde",
+            .empty => "a",
+            .capped => "abc",
+        };
+        try std.testing.expectEqualStrings(expected, originBody(&bed));
+        try bed.expectDrained();
+    }
 }
 
 test "h2: a request body goes to the origin — a declared length as sent, an undeclared one chunked" {

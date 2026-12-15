@@ -675,6 +675,7 @@ pub fn Exchange(comptime runtime: Runtime) type {
                 fail(server, stream);
                 return length;
             }
+            if (take > 0) uploadProgress(server, stream);
             if (take == length and end_stream) body.client_ended = true;
             if (stream.l7.request_leg == .pumping_body) frameAndSend(server, stream);
             return take;
@@ -715,6 +716,17 @@ pub fn Exchange(comptime runtime: Runtime) type {
             if (stream.phase != .dialing and stream.phase != .exchanging) return false;
             if (stream.l7.request_framing == .none) return false;
             return !stream.h2_body.client_ended;
+        }
+
+        /// New payload or a successful send refreshes this exchange's
+        /// idle window, never a dial or a verdict's grace. The absolute
+        /// request cap still clamps the store (§8).
+        fn uploadProgress(server: *ServerType, stream: *StreamType) void {
+            assert(stream.muxed());
+            assert(!stream.ending);
+            if (stream.phase != .exchanging) return;
+            if (stream.l7.pending_verdict != .none) return;
+            server.storeExchangeDeadline(stream, server.idleTimeoutMs());
         }
 
         /// A chunked body's headroom: room before the payload for its size
@@ -827,6 +839,8 @@ pub fn Exchange(comptime runtime: Runtime) type {
                 server.witnessKernelPressure(.send, err);
                 return Proxy.failUpstream(server, stream);
             };
+            assert(sent >= 1);
+            uploadProgress(server, stream);
             const body = &stream.h2_body;
             body.frame_sent += sent;
             assert(body.frame_start + body.frame_sent <= body.frame_end);
