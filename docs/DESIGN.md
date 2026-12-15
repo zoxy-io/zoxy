@@ -1759,15 +1759,22 @@ connection's datagrams that arrive from any other address (§12).
 An `h2c` or `h2` cluster shares its origin connections
 (`upstream_h2_connections`) among many exchanges, each on a stream of
 its own. The part of an exchange that runs on one of those streams is
-called a *leg*. A leg is not a second exchange, and the exchange does
-not know it has one: its upstream ops dispatch either to a socket or to
-a leg (`origin_pool.zig`).
+called a *leg*. A leg is not a second exchange: the same upstream ops
+dispatch either to a socket or to a leg (`origin_pool.zig`).
 
 On the way out, the rendered HTTP/1.1 request head is read back and said
 as HTTP/2 fields (`origin.zig`). On the way back, the origin's answer is
 written as an HTTP/1.1 head and parsed like any origin's. The declared
 length of a bodiless answer binds nothing, but a HEAD's or a 304's is
 still written, because it says what a GET would carry (RFC 9110 §8.6).
+
+For a multiplexed client, a length in the head is not a stream end. The
+session checks the DATA count against it. The leg keeps the length in
+the head but stages an open body in chunks, so only END_STREAM ends it
+and trailing HEADERS can travel in the last chunk. This framing is
+internal: the client sees the length, DATA and any trailing HEADERS.
+An HTTP/1.1 client still gets a fixed-length body when a length was
+declared, and can receive trailers only on a chunked body.
 
 **Ring cost.** A leg's ops complete on the exchange's own completions,
 through a zero-delay timer, so an exchange costs the same ring ops on an

@@ -3856,7 +3856,8 @@ pub fn Proxy(comptime runtime: Runtime) type {
             assert(rendered_len >= 1);
             assert(stream.l7.response_leg == .awaiting_head);
             const upstream = stream.upstream.?;
-            stream.l7.response_framing = framingFromParsed(response.framing);
+            const framing = stream.h2_origin.responseFraming(response.framing);
+            stream.l7.response_framing = framingFromParsed(framing);
 
             // Feed the framing tracker over the body excess that arrived
             // coalesced with the head.

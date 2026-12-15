@@ -174,14 +174,13 @@ const Writer = struct {
 // The answer
 // ---------------------------------------------------------------------------
 
-/// How the body after a written response head is delimited, which is how
-/// the caller writes the DATA and trailers that follow it.
+/// The framing described by a written response head. A leg to a
+/// multiplexed client can frame the staged body separately (§7).
 pub const Framing = enum {
     /// No body follows: an interim head, an answer that can carry none, or
     /// one whose stream ended with its head.
     none,
-    /// The origin's declared length: DATA octets as they are. A trailer
-    /// section has no place in this framing and is dropped.
+    /// The origin's declared length: DATA octets as they are.
     length,
     /// Chunked: each run of DATA a chunk, and the end the last chunk with
     /// the trailer section in it.
@@ -199,8 +198,7 @@ pub const Answer = struct {
     status: u16,
     /// `:status` among them; skipped.
     fields: []const hpack.Field,
-    /// The declared length that binds DATA, as the session read it — null
-    /// when none was declared or none binds.
+    /// The declared length, even when it does not bind DATA (HEAD, 304).
     content_length: ?u64,
     interim: bool,
     end_stream: bool,
@@ -248,11 +246,14 @@ fn framingFor(answer: *const Answer) Framing {
         if (answer.interim) break :framing .none;
         if (answer.bodiless) break :framing .none;
         if (answer.status == 204 or answer.status == 304) break :framing .none;
-        if (answer.content_length != null) break :framing .length;
         if (answer.end_stream) break :framing .none;
+        if (answer.content_length != null) break :framing .length;
         break :framing .chunked;
     };
-    if (framing == .length) assert(answer.content_length != null);
+    if (framing == .length) {
+        assert(answer.content_length != null);
+        assert(!answer.end_stream);
+    }
     if (framing == .chunked) assert(!answer.interim and !answer.bodiless and !answer.end_stream);
     return framing;
 }
@@ -470,6 +471,7 @@ test "origin: a declared length is kept, and an answer that can carry no body sa
     const Case = struct { status: u16, length: ?u64, end_stream: bool, bodiless: bool, framing: Framing, method: parser.Method, want: parser.BodyFraming };
     const cases = [_]Case{
         .{ .status = 200, .length = 5, .end_stream = false, .bodiless = false, .framing = .length, .method = .get, .want = .{ .content_length = 5 } },
+        .{ .status = 200, .length = 0, .end_stream = true, .bodiless = false, .framing = .none, .method = .get, .want = .{ .content_length = 0 } },
         .{ .status = 200, .length = null, .end_stream = true, .bodiless = false, .framing = .none, .method = .get, .want = .{ .content_length = 0 } },
         .{ .status = 200, .length = 42, .end_stream = true, .bodiless = true, .framing = .none, .method = .head, .want = .none },
         .{ .status = 204, .length = null, .end_stream = true, .bodiless = false, .framing = .none, .method = .get, .want = .none },

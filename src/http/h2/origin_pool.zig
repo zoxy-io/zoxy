@@ -14,9 +14,9 @@
 //! stream; the body's octets are unframed into DATA. The answer is written
 //! out by `origin.responseHead` as the HTTP/1.1 head it stands for, the
 //! exchange parses that like any origin's, and its DATA and trailers come
-//! back framed for it — chunked when the origin declared no length, so a
-//! trailer section reaches the client (#275's trailing HEADERS for an
-//! HTTP/2 one, the chunked trailer section for an HTTP/1.1 one).
+//! back framed for it. To a multiplexed client a declared length is
+//! metadata, not the end of the stream: an open body still travels in
+//! chunks inside the leg so the last chunk can carry trailing HEADERS.
 //!
 //! A leg's op completes on the exchange's own completion, through a
 //! zero-delay timer, never inside the call that armed it: whatever an
@@ -163,6 +163,17 @@ pub const Leg = struct {
 
     pub fn attached(leg: *const Leg) bool {
         return leg.phase != .detached;
+    }
+
+    /// What the exchange reads after the head. Only a multiplexed
+    /// downstream can carry both a declared length and trailing HEADERS.
+    /// Its head keeps the length, but the body reader needs the last chunk
+    /// from END_STREAM, not a byte countdown. Sockets pass through.
+    pub fn responseFraming(leg: *const Leg, parsed: parser.BodyFraming) parser.BodyFraming {
+        if (leg.framing != .chunked) return parsed;
+        assert(leg.attached());
+        assert(parsed == .content_length or parsed == .chunked);
+        return .chunked;
     }
 
     fn staged(leg: *const Leg) u32 {
@@ -929,7 +940,12 @@ pub fn Mux(comptime runtime: Runtime) type {
                 return fail(server, slot, stream, .internal_error);
             };
             leg.head_text += head.len;
-            if (!response.interim) leg.framing = head.framing;
+            // The session checks the DATA count. Reaching it does not
+            // preclude trailers, even when the declared count is zero.
+            leg.framing = switch (head.framing) {
+                .none, .chunked => head.framing,
+                .length => if (stream.muxed()) .chunked else .length,
+            };
             offerRecv(server, stream);
         }
 
@@ -966,8 +982,8 @@ pub fn Mux(comptime runtime: Runtime) type {
         }
 
         /// The origin's END_STREAM: a chunked answer's last chunk, with the
-        /// trailer section if one came. A declared length ends on its own
-        /// count, and a section has no place in it, so it is dropped.
+        /// trailer section if one came. An HTTP/1.1 client receiving a
+        /// fixed-length body has no place for that section.
         fn stageEnd(leg: *Leg, fields: []const hpack.Field) origin.Error!void {
             assert(leg.phase == .open);
             assert(leg.end_text == 0); // The origin ends a stream once.

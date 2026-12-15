@@ -1529,7 +1529,9 @@ Everything before the origin is unchanged — routing, filters, edits,
 gets back. The request is said to the origin as HTTP/2, with
 `te: trailers`. An answer without a declared length comes back to an
 HTTP/1.1 client chunked, so its trailer section has somewhere to go. To
-an HTTP/2 client it comes back as DATA and trailing HEADERS. That is
+an HTTP/2 or HTTP/3 client it comes back as DATA and trailing HEADERS,
+even when the origin declared a length. The length is checked and
+forwarded; it does not end the stream before the trailers. That is
 what gRPC needs: a gRPC client over HTTP/2 (`h2c` or `h2` in ALPN on the
 listener) reaches a gRPC server in an `h2c` cluster, and `grpc-status`
 arrives in the trailers. A streaming call is one exchange whose two

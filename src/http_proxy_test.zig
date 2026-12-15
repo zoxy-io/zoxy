@@ -2179,6 +2179,45 @@ test "h2 origin: a gRPC call from an HTTP/2 client reaches the origin and its tr
     }
 }
 
+test "h2 origin: a declared length counts DATA but does not end the stream before trailers" {
+    const Case = struct { length: []const u8, body: []const u8, trailers: bool };
+    for ([_]Case{
+        .{ .length = "8", .body = "\x00\x00\x00\x00\x03abc", .trailers = true },
+        .{ .length = "0", .body = "", .trailers = true },
+        .{ .length = "2", .body = "ok", .trailers = false },
+        .{ .length = "0", .body = "", .trailers = false },
+    }) |case| {
+        var options = h2BedOptions(74);
+        options.origin_h2 = true;
+        options.short_transfers = true;
+        var bed: Http1Bed = undefined;
+        try bed.setUp(std.testing.allocator, options);
+        defer bed.tearDown();
+        bed.h2_origin.headers = &.{.{ "content-length", case.length }};
+        bed.h2_origin.body = case.body;
+        if (case.trailers) bed.h2_origin.trailers = &.{ .{ "grpc-status", "0" }, .{ "grpc-message", "OK" } };
+
+        var wire: H2Wire = .{};
+        wire.preface(&.{});
+        wire.get(1, "GET", "/");
+        try bed.exchange(wire.written());
+
+        var storage: [2]H2Answer = undefined;
+        const answers = try h2Answers(bed.client.response(), &storage);
+        try std.testing.expectEqual(@as(usize, 1), answers.len);
+        const answer = &answers[0];
+        try std.testing.expectEqual(@as(u16, 200), answer.status);
+        try std.testing.expectEqual(@as(?u64, case.body.len), answer.content_length);
+        try std.testing.expect(!answer.chunked_field);
+        try std.testing.expectEqualStrings(case.body, answer.dataSlice());
+        try std.testing.expectEqual(@as(u32, @intFromBool(case.trailers)), answer.trailer_blocks);
+        try std.testing.expectEqualStrings(if (case.trailers) "grpc-status=0;grpc-message=OK;" else "", answer.trailersSlice());
+        try std.testing.expect(answer.ended);
+        try std.testing.expect(answer.reset == null);
+        try bed.expectDrained();
+    }
+}
+
 test "h2 origin: a bidirectional call is answered while its request is still arriving, and ends after it" {
     for ([_]bool{ false, true }) |short_transfers| {
         var options = h2BedOptions(84 + @as(u64, @intFromBool(short_transfers)));
