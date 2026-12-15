@@ -1595,6 +1595,11 @@ credited back to the client only once they have been sent upstream, so
 a client that sends ahead of the origin is held at its window. Streams
 waiting on the connection's window take turns, one frame each.
 
+A frame that does not fit, or arrives while the stream is consulting a
+policy, waits in the session. This holds up reads on the connection
+until a send makes room or the consult settles. Even an empty DATA or
+trailing HEADERS can be holding the request's end.
+
 **Trailers.** An origin's chunked trailers go to the client as trailing
 HEADERS. A client's request trailers end its half of the stream and go
 no further.

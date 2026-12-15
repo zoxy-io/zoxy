@@ -588,14 +588,16 @@ pub fn Exchange(comptime runtime: Runtime) type {
         /// Request body octets for `data.stream`, taken into its buffer as
         /// far as there is room. Answers how many were taken: the driver
         /// holds the rest of the frame — and the connection's input with it
-        /// — until the body's next send makes room, which in steady state
-        /// the window each stream advertises means it never has to. An
-        /// exchange not forwarding a body — answered by §7, or ending — has
-        /// its octets consumed and dropped, so the client's window opens.
-        pub fn onData(server: *ServerType, conn: *ConnType, data: *const Session.Step.Data) u32 {
+        /// — until the body's next send makes room. Null holds the whole
+        /// frame, even a zero-length END_STREAM: a consult has yet to decide
+        /// who takes the body. Only an answered or ending exchange drops it.
+        pub fn onData(server: *ServerType, conn: *ConnType, data: *const Session.Step.Data) ?u32 {
             assert(conn.state == .h2);
             const length: u32 = @intCast(data.bytes.len);
             const stream = find(conn, data.stream) orelse return drop(conn, data);
+            if (stream.phase == .consulting) {
+                if (!stream.ending) return null;
+            }
             // A handler route's body (#434) is kept beside its head, all of
             // it at once, so its window is credited now.
             if (Proxy.readsHandlerBody(stream)) {
@@ -678,8 +680,7 @@ pub fn Exchange(comptime runtime: Runtime) type {
             return take;
         }
 
-        /// The request's end with no more of its body: HTTP/2's trailers or
-        /// END_STREAM on empty DATA, HTTP/3's trailers or FIN (#449).
+        /// HTTP/3's trailers or FIN (#449).
         pub fn endBody(server: *ServerType, stream: *StreamType) void {
             assert(stream.muxed());
             // A trailer section ends a handler route's body too (#434).
@@ -687,15 +688,6 @@ pub fn Exchange(comptime runtime: Runtime) type {
             if (!forwarding(stream)) return;
             stream.h2_body.client_ended = true;
             if (stream.l7.request_leg == .pumping_body) frameAndSend(server, stream);
-        }
-
-        /// The request's trailer section ends the client's half. It is not
-        /// carried: the chunked body's last chunk goes out with none
-        /// (#275). An origin's, the other way, are (`stageTrailers`).
-        pub fn onTrailers(server: *ServerType, conn: *ConnType, trailers: *const Session.Step.Trailers) void {
-            assert(conn.state == .h2);
-            const stream = find(conn, trailers.stream) orelse return;
-            endBody(server, stream);
         }
 
         /// Octets for an exchange that will not forward them, consumed.

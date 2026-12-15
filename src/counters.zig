@@ -413,10 +413,10 @@ pub const Counters = struct {
     /// stream is refused before any work, which the client may retry, and
     /// the connection goes on serving the others.
     h2_shed_streams: Value = Value.init(0),
-    /// Request-body DATA frames held because their stream's relay buffer
-    /// had no room for them (#373), each counted once, when it is first
-    /// held. Not a shed: the frame waits, and is forwarded once the
-    /// stream's send makes room, or dropped if the stream ends first. But
+    /// Request-body frames held for buffer room (#373) or a policy's
+    /// consult (#437), including a request's trailing HEADERS. Counted
+    /// once on the first hold. Not a shed: the frame waits for the send
+    /// or the consult, or is dropped if the stream ends first. But
     /// while it waits its connection reads nothing else, so every other
     /// stream on it waits too. A client that sends before it
     /// applies this side's window can cause it, and so can a full 16 KiB

@@ -11680,6 +11680,51 @@ test "h2c: a stream's policy consults, and its answer decides the stream (#437)"
     try bed.expectDrained();
 }
 
+test "h2c: a consult holds the request body and its end until dispatch (#437)" {
+    const Frame = enum { payload, empty, trailers };
+    for ([_]Frame{ .payload, .empty, .trailers }) |frame| {
+        var policy: ScriptedConsultPolicy = .{ .cluster_name = "origin" };
+        const selected = [_]extension.Selection{extension.select(runtime.extensions.request_policies, &policy)};
+        var options = h2BedOptions(4387);
+        options.request_policies = &selected;
+        options.consult_slots = 1;
+        var bed: Http1Bed = undefined;
+        try bed.setUp(std.testing.allocator, options);
+        defer bed.tearDown();
+
+        var wire: H2Wire = .{};
+        wire.preface(&.{});
+        const fields = [_][2][]const u8{
+            .{ ":method", "POST" }, .{ ":scheme", "http" }, .{ ":path", "/upload" }, .{ ":authority", "a" },
+        };
+        if (frame == .payload) {
+            wire.headers(1, &(fields ++ .{.{ "content-length", "5" }}), false);
+        } else {
+            wire.headers(1, &fields, false);
+        }
+        switch (frame) {
+            .payload => wire.data(1, "hello", true),
+            .empty => wire.data(1, "", true),
+            .trailers => wire.headers(1, &.{.{ "x-end", "yes" }}, true),
+        }
+        try bed.exchange(wire.written());
+
+        var storage: [1]H2Answer = undefined;
+        const answers = try h2Answers(bed.client.response(), &storage);
+        try std.testing.expectEqual(@as(usize, 1), answers.len);
+        try std.testing.expectEqual(@as(u16, 200), answers[0].status);
+        try std.testing.expectEqual(@as(u64, 1), bed.server.counters.get("h2_frames_held"));
+        try std.testing.expectEqual(@as(u32, 1), policy.replies);
+        // The consult went first, then the admitted POST on its own socket.
+        try std.testing.expectEqual(@as(u32, 2), bed.origin.accepted_count);
+        const post = &bed.origin.conns[1];
+        const raw = post.request_buffer[0..post.request_len];
+        const expected = if (frame == .payload) "\r\n\r\nhello" else "\r\n\r\n0\r\n\r\n";
+        try std.testing.expect(std.mem.endsWith(u8, raw, expected));
+        try bed.expectDrained();
+    }
+}
+
 test "h2c: a stream's request deadline runs out under its consult (#437)" {
     var policy: ScriptedConsultPolicy = .{ .cluster_name = "origin" };
     const selected = [_]extension.Selection{extension.select(runtime.extensions.request_policies, &policy)};
