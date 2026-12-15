@@ -1355,17 +1355,17 @@ pub fn Proxy(comptime runtime: Runtime) type {
             respond(server, stream, 504, "l7_policy_consult_expired");
         }
 
-        /// The request head parsed again (#437), from the bytes that held
-        /// it while it parked: they parsed once and nothing has written
-        /// them since — no read is armed on a parked request — so they
-        /// parse again, to the same head.
+        /// Only the bytes survive an await (§7). The caller still holds
+        /// the head parsed at routing and lends its own header scratch.
         fn reparsedHead(server: *ServerType, stream: *StreamType, storage: *parser.HeaderStorage) parser.RequestHead {
-            assert(stream.head_len >= 1);
-            assert(stream.l7.consult.outcome != .none);
-            // The bytes hold the whole head, so whether they fill their
-            // buffer is moot, on a multiplexed stream or a socket alike.
-            const bytes = headBytes(server, stream);
-            return parser.parseRequestHead(bytes[0..stream.head_len], false, storage, null) catch unreachable;
+            const head_length = stream.l7.request_head_len;
+            assert(head_length >= 1);
+            assert(head_length <= stream.head_len);
+            const head = headBytes(server, stream)[0..head_length];
+            const request = parser.parseRequestHead(head, false, storage, null) catch unreachable;
+            assert(request.head_len == head_length);
+            assert(request.method == stream.l7.request_method);
+            return request;
         }
 
         /// The consult's reply as `consulted` reads it (#437): its head
@@ -1578,9 +1578,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
             assert(stream.l7.request_head_len >= 1);
             const storage = server.borrowHeaderScratch();
             defer server.returnHeaderScratch();
-            const head = headBytes(server, stream)[0..stream.l7.request_head_len];
-            // The same bytes parsed at routing, so the same verdict.
-            const request = parser.parseRequestHead(head, false, storage, null) catch unreachable;
+            const request = reparsedHead(server, stream, storage);
             const render_scratch = server.borrowRenderScratch();
             defer server.returnRenderScratch();
             const keys = requestKeys(&request, server.target_scratch, &render_scratch.route_host) catch unreachable;
@@ -2390,12 +2388,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
             const pick = pick: {
                 const storage = server.borrowHeaderScratch();
                 defer server.returnHeaderScratch();
-                const request = parser.parseRequestHead(
-                    headBytes(server, stream)[0..stream.head_len],
-                    false,
-                    storage,
-                    null,
-                ) catch unreachable;
+                const request = reparsedHead(server, stream, storage);
                 // Re-derived rather than remembered, like the replay's
                 // framing: same bytes, same key. A cookie cluster's #178
                 // announcement still names whichever endpoint finally
@@ -2418,16 +2411,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
             assert(stream.phase == .dialing);
             const storage = server.borrowHeaderScratch();
             defer server.returnHeaderScratch();
-            // The same bytes parsed successfully at routing (§7:
-            // bytes are the single source of truth), so a failure here is
-            // an invariant violation, not an input condition.
-            const request = parser.parseRequestHead(
-                headBytes(server, stream)[0..stream.head_len],
-                false,
-                storage,
-                null,
-            ) catch unreachable;
-            assert(request.head_len == stream.l7.request_head_len);
+            const request = reparsedHead(server, stream, storage);
             // Only this path pays for canonicalization twice, and it has
             // to: dispatchHead's use of the shared scratch ended with its
             // frame at the dial — which is also why reusing the same
@@ -4936,13 +4920,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
             const pick = pick: {
                 const storage = server.borrowHeaderScratch();
                 defer server.returnHeaderScratch();
-                const request = parser.parseRequestHead(
-                    headBytes(server, stream)[0..stream.head_len],
-                    false,
-                    storage,
-                    null,
-                ) catch unreachable;
-                assert(request.head_len == stream.l7.request_head_len);
+                const request = reparsedHead(server, stream, storage);
                 stream.l7 = .{
                     .request_method = stream.l7.request_method,
                     .request_framing = framingFromParsed(request.framing),
