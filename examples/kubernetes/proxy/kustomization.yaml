@@ -15,4 +15,4 @@ configMapGenerator:
       - config.json
 images:
   - name: ghcr.io/zoxy-io/zoxy
-    newTag: "2.3.0"
+    newTag: "2.3.1"
