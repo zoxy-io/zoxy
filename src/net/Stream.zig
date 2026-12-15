@@ -267,10 +267,9 @@ pub const LogState = struct {
     status: u16 = 0,
     /// The request's extension tag (#433): what the last request policy
     /// to set one left, read by every later view of the request and
-    /// written into its line. Zero is no tag. Here rather than in `l7`
-    /// because its life is the request's, as this struct's is: a keep-
-    /// alive turnaround clears it, and the §7 replay — which rebuilds
-    /// `l7` and evaluates no policy again — leaves it be.
+    /// written into its line. Zero is no tag. Like the rest of the line
+    /// it survives a replay, which evaluates no policy again, but not a
+    /// keep-alive turnaround.
     tag: u64 = 0,
     outcome: access_log.Outcome = .aborted,
     /// Set once this request's line has been written, so the teardown
@@ -481,8 +480,7 @@ pub fn Stream(comptime IoType: type, comptime ConnType: type) type {
         /// path's cluster once the head parses (§7).
         cluster_index: u16,
         /// The route the request took (#424), set with `cluster_index` at
-        /// routing: whose response policies its response head meets. Not
-        /// in `l7`, so the §7 replay keeps it.
+        /// routing: whose response policies its response head meets.
         route_index: u16,
         /// The leased upstream slot during an L7 exchange; released at
         /// teardown alongside the conn slot (§5). Null outside exchanges
@@ -495,9 +493,8 @@ pub fn Stream(comptime IoType: type, comptime ConnType: type) type {
         phase: Phase,
         /// L7 exchange bookkeeping (§7); reset per exchange.
         l7: L7State,
-        /// The pick this exchange owes a completion for (#423). Outside
-        /// `l7` because the §7 replay rebuilds that, and on the stream
-        /// rather than the log because an L4 connection owes one too.
+        /// The pick this exchange owes a completion for (#423). An L4
+        /// connection owes one too, so it lives outside `l7`.
         /// Void in a build whose pickers do not complete.
         pick: if (ConnType.completes_picks) PendingPick else void,
         /// The request policies this exchange owes a completion (#429).
@@ -635,37 +632,15 @@ pub fn Stream(comptime IoType: type, comptime ConnType: type) type {
             until_close,
         };
 
-        /// Per-leg progress of an L7 exchange (§7). The request leg sends
-        /// the rendered head, then pumps the framed body client → origin;
-        /// the response leg starts as soon as the request head is on the
-        /// wire (early responses are legal, §7) and mirrors it back.
+        /// One client request (§7). A keep-alive turnaround clears all
+        /// of it. A stale replay resets only the attempt: routing facts,
+        /// budgets and claims like the upgrade buffer belong to the request.
         pub const L7State = struct {
-            request_leg: Leg = .idle,
-            response_leg: Leg = .idle,
+            attempt: Attempt = .{},
             request_method: parser.Method = .get,
-            request_framing: Framing = .none,
-            response_framing: Framing = .none,
             /// Bytes of the head buffer consumed by the request head; body
             /// excess received with it sits at [request_head_len..head_len].
             request_head_len: u32 = 0,
-            /// Bytes of the upstream's head buffer consumed by the response
-            /// head; body excess received with it sits at [marker..head_len].
-            response_head_len_marker: u32 = 0,
-            /// Length of the rendered request head being sent from the
-            /// upstream's head buffer, and the cursor over it (short sends
-            /// resume).
-            /// The response head has no pair here: it goes out through the
-            /// client-write channel, which owns its own cursor
-            /// (`ClientWrite`).
-            rendered_request_len: u32 = 0,
-            request_head_sent: u32 = 0,
-            /// Response body bytes that arrived coalesced with the response
-            /// head and did not fit in the head buffer beside the rendered
-            /// head: they follow it from the upstream's head buffer, at
-            /// `[response_head_len_marker..]`, as the channel's next write.
-            /// Zero when the excess rode along with the head, or when there
-            /// was none.
-            response_excess_len: u32 = 0,
             /// Absolute cap on this exchange, set at routing from
             /// `request_timeout_ms` (§8); `storeDeadline` clamps every
             /// deadline to it, so unlike the idle timeout no activity can
@@ -675,10 +650,8 @@ pub fn Stream(comptime IoType: type, comptime ConnType: type) type {
             /// turnaround clears `l7` wholesale, so the cap cannot outlive
             /// the exchange that set it even if a rung forgets to retire
             /// it. Rungs that answer early *do* retire it explicitly, via
-            /// `Server.clearRequestDeadline`. The §7 replay is the one
-            /// place `l7` is rebuilt mid-exchange, so it carries this field
-            /// across by hand — a replay is the same request retrying, not
-            /// a new one earning a fresh budget.
+            /// `Server.clearRequestDeadline`. A replay is still the same
+            /// request, so it gets no fresh budget.
             request_deadline_ns: u64 = 0,
             /// The deadline above is the client's own: a gRPC call's
             /// `grpc-timeout`, earlier than `request_timeout_ms` or with
@@ -700,14 +673,6 @@ pub fn Stream(comptime IoType: type, comptime ConnType: type) type {
             /// In `l7` rather than on the connection because the budget is
             /// one head's, and the wholesale clear at every keep-alive
             /// turnaround is what makes the next request earn its own.
-            ///
-            /// Unlike `request_deadline_ns` above, the §7 replay does *not*
-            /// carry this across its rebuild, and does not need to: a
-            /// replay runs from `.exchanging` and moves to
-            /// `.dialing`, so it never re-enters the `.reading_head`
-            /// state `installHeadBudget` asserts on. There is no second
-            /// head to budget, so a flag reset to false is inert rather
-            /// than a budget silently reissued.
             head_budget_installed: bool = false,
             /// The handler route this request took (#434), or null for one
             /// that sends to a cluster — set at routing, so its line names
@@ -725,16 +690,8 @@ pub fn Stream(comptime IoType: type, comptime ConnType: type) type {
             /// response render (§7 buffer rotation), and the render is
             /// exactly who asks: it compares this against the endpoint
             /// that actually served, and stamps a Set-Cookie on any
-            /// mismatch. The replay rebuild re-derives it from its
-            /// re-parse, like the framing.
+            /// mismatch, even when a replay picked a different endpoint.
             sticky_cookie: ?u64 = null,
-            /// True once the request head has been forwarded off the head
-            /// buffer (head sent and any coalesced body excess drained), so
-            /// the response head may render into it (§7 buffer rotation).
-            request_head_vacated: bool = false,
-            /// The origin's head parsed while the head buffer was still
-            /// occupied; render it once `request_head_vacated`.
-            response_render_pending: bool = false,
             /// True once any response byte reached the client — the §8
             /// verdict split between answering 502 and plain teardown.
             response_started: bool = false,
@@ -743,11 +700,6 @@ pub fn Stream(comptime IoType: type, comptime ConnType: type) type {
             /// are *forced* — the upstream socket is shut down and each
             /// armed op completes with an error its handler diverts on.
             pending_verdict: PendingVerdict = .none,
-            /// The armed request-leg op is a recv on the CLIENT socket
-            /// (the body pump). Such an op cannot be forced without closing
-            /// the client the verdict would answer, so expiry stays a
-            /// teardown then — the stall is the client's own body (§8).
-            request_op_on_client: bool = false,
             /// The client's persistence ask (RFC 9112 §9), captured at
             /// routing; the render-time decision may still announce close
             /// (pressure, drain, §8).
@@ -756,18 +708,11 @@ pub fn Stream(comptime IoType: type, comptime ConnType: type) type {
             /// honors its own announcement: a keep-alive answer keeps
             /// serving, an announced close closes (§7).
             downstream_close_announced: bool = true,
-            /// The origin's persistence verdict from its response head;
-            /// parking requires it (§5).
-            upstream_reusable: bool = false,
             /// The client sent bytes past the request's framing — a
             /// pipelined next request. Pipelining is unsupported: the
             /// exchange completes and the connection closes, dropping the
             /// early bytes (§7 note; clients recover per RFC).
             client_pipelined: bool = false,
-            /// This try runs over a checked-out parked connection (§5) —
-            /// the precondition for the §7 stale replay: only a *reused*
-            /// connection's early failure is blamed on staleness.
-            upstream_was_reused: bool = false,
             /// The request leg entered the body pump: relay-buffer chunks
             /// flowed and were overwritten, so the try is no longer
             /// reconstructible from the head buffer — replay is off the
@@ -810,6 +755,53 @@ pub fn Stream(comptime IoType: type, comptime ConnType: type) type {
             /// permits (`Server.retry_dials`). Set where the retry arms its
             /// connect, cleared when that connect is delivered.
             holds_retry_permit: bool = false,
+
+            /// Progress on the two legs of a single try. Sending the
+            /// request head starts the response leg even if the request
+            /// body is still flowing: early responses are legal (§7).
+            pub const Attempt = struct {
+                request_leg: Leg = .idle,
+                response_leg: Leg = .idle,
+                request_framing: Framing = .none,
+                response_framing: Framing = .none,
+                /// Bytes of the upstream's head buffer consumed by the response
+                /// head; body excess received with it sits at [marker..head_len].
+                response_head_len_marker: u32 = 0,
+                /// Length of the rendered request head being sent from the
+                /// upstream's head buffer, and the cursor over it (short sends
+                /// resume).
+                /// The response head has no pair here: it goes out through the
+                /// client-write channel, which owns its own cursor
+                /// (`ClientWrite`).
+                rendered_request_len: u32 = 0,
+                request_head_sent: u32 = 0,
+                /// Response body bytes that arrived coalesced with the response
+                /// head and did not fit in the head buffer beside the rendered
+                /// head: they follow it from the upstream's head buffer, at
+                /// `[response_head_len_marker..]`, as the channel's next write.
+                /// Zero when the excess rode along with the head, or when there
+                /// was none.
+                response_excess_len: u32 = 0,
+                /// True once the request head has been forwarded off the head
+                /// buffer (head sent and any coalesced body excess drained), so
+                /// the response head may render into it (§7 buffer rotation).
+                request_head_vacated: bool = false,
+                /// The origin's head parsed while the head buffer was still
+                /// occupied; render it once `request_head_vacated`.
+                response_render_pending: bool = false,
+                /// The armed request-leg op is a recv on the CLIENT socket
+                /// (the body pump). Such an op cannot be forced without closing
+                /// the client the verdict would answer, so expiry stays a
+                /// teardown then — the stall is the client's own body (§8).
+                request_op_on_client: bool = false,
+                /// The origin's persistence verdict from its response head;
+                /// parking requires it (§5).
+                upstream_reusable: bool = false,
+                /// This try runs over a checked-out parked connection (§5) —
+                /// the precondition for the §7 stale replay: only a *reused*
+                /// connection's early failure is blamed on staleness.
+                upstream_was_reused: bool = false,
+            };
 
             pub const Leg = enum(u8) {
                 idle,
@@ -992,7 +984,7 @@ pub fn Stream(comptime IoType: type, comptime ConnType: type) type {
             assert(stream.head_len == 0);
             assert(stream.client_write.pending.len == 0);
             assert(stream.upstream == null);
-            assert(stream.l7.request_leg == .idle);
+            assert(stream.l7.attempt.request_leg == .idle);
             assert(!stream.log.emitted);
             assert(stream.log.bytes_in == 0);
             assert(stream.log.started_ns == 0);

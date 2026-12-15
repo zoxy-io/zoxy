@@ -3459,7 +3459,7 @@ const ExpireBehindHeld = struct {
     /// Its body pumping, nothing of it in flight, and its response awaited:
     /// the one op its expiry forces.
     fn idlePumping(stream: anytype) bool {
-        if (stream.l7.request_leg != .pumping_body) return false;
+        if (stream.l7.attempt.request_leg != .pumping_body) return false;
         if (stream.h2_body.inFlight()) return false;
         if (stream.armed.data_client_to_upstream) return false;
         return stream.armed.data_upstream_to_client;
@@ -7084,9 +7084,7 @@ test "l7: an exchange inside the request deadline is untouched by it" {
 
 test "l7: the §7 replay inherits the request deadline, it does not restart it" {
     // A replay is the same client request taking its one free retry, so
-    // the §8 cap must ride across it. `beginReplay` rebuilds `l7` field by
-    // field, which is exactly where a cap can be dropped silently — and a
-    // dropped cap does not fail loudly, it just stops clamping.
+    // the §8 cap must outlive the failed attempt.
     //
     // Serve request one and close behind it, so the parked upstream is
     // stale; request two checks it out, fails on first use, and replays
@@ -7112,9 +7110,7 @@ test "l7: the §7 replay inherits the request deadline, it does not restart it" 
     try std.testing.expectEqual(@as(u64, 1), bed.server.counters.get("upstream_replayed"));
     try std.testing.expectEqual(@as(u64, 1), bed.server.counters.get("deadline_expired"));
     try std.testing.expectEqual(@as(u64, 1), bed.server.counters.get("l7_gateway_timeout"));
-    // The discriminator: drop `request_deadline_ns` from `beginReplay`'s
-    // literal and `storeDeadline` stops clamping, so the stalled replay
-    // waits out the whole idle timeout instead of this budget.
+    // Without the cap the stalled replay waits out the whole idle timeout.
     const elapsed_ms = (bed.sim_io.nowNs() - start_ns) / std.time.ns_per_ms;
     try std.testing.expect(elapsed_ms >= request_ms);
     try std.testing.expect(elapsed_ms < Http1Bed.idle_timeout_ms);
@@ -7493,6 +7489,38 @@ test "l7: a stale parked connection is replayed for free on a fresh dial" {
     // the replay's fresh dial.
     try std.testing.expectEqual(@as(u32, 2), bed.origin.accepted_count);
     try std.testing.expectEqual(@as(u32, 2), bed.origin.requests_served);
+    try bed.expectDrained();
+}
+
+test "l7: a stale replay remembers the endpoint the client's cookie named" {
+    var bed: Http1Bed = undefined;
+    try bed.setUp(std.testing.allocator, .{
+        .seed = 54,
+        .origin_response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+        .origin_closes = true,
+        .pick = .hash,
+        .hash_key = .{ .cookie = "zoxy-srv" },
+    });
+    defer bed.tearDown();
+
+    var buffer: [256]u8 = undefined;
+    bed.client.next = &bed.client2;
+    bed.client2.request = try std.fmt.bufPrint(
+        &buffer,
+        "GET /b HTTP/1.1\r\nHost: o\r\nCookie: zoxy-srv={s}\r\nConnection: close\r\n\r\n",
+        .{&bedEndpointTag(&bed)},
+    );
+    try bed.exchange("GET /a HTTP/1.1\r\nHost: o\r\nConnection: close\r\n\r\n");
+
+    // Only the first client needs a stamp. The second already named
+    // the endpoint that served it, even though its connection changed.
+    try std.testing.expectEqual(@as(u64, 1), bed.server.counters.get("upstream_replayed"));
+    try std.testing.expectEqual(@as(u64, 1), bed.server.counters.get("l7_sticky_assigned"));
+    try std.testing.expectEqual(@as(u64, 1), bed.server.counters.get("l7_sticky_followed"));
+    try std.testing.expectEqualStrings(
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+        bed.client2.response(),
+    );
     try bed.expectDrained();
 }
 
