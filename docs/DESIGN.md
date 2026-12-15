@@ -1179,6 +1179,8 @@ be dead when a request reuses it. Such a request gets one free replay,
 when all of these hold:
 
 - the checkout reused a pooled connection;
+- the method is `GET`, `HEAD`, `PUT`, `DELETE` or `OPTIONS`: a lost reply
+  does not prove that the origin never acted (RFC 9110 §9.2.2);
 - no response byte has arrived, and no interim response was relayed;
 - the request never entered the body pump, so it is still whole in the
   head buffer.
@@ -1783,8 +1785,8 @@ client never holds up a connection its siblings share.
 
 **Failures.** An origin reset, a refusal past `GOAWAY` or a lost
 connection fails the leg just as a socket error would fail an HTTP/1.1
-exchange. A leg on a connection that was already open gets the
-stale-connection replay.
+exchange. A leg on a connection that was already open follows the same
+stale-connection replay rules, including the method restriction.
 
 **Loader rules.** HTTP/2 clusters can be reached only from `http`
 listeners without upgrades. They are probed by `tcp` or `grpc` checks,
