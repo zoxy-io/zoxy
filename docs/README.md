@@ -662,6 +662,10 @@ continues. An edit therefore never shields a request from a `reject` below
 it. An `allow` does, which is how you write an allowlist; see
 [matching the client address](#matching-the-client-address).
 
+On requests and responses, header edits run in order. `header_set`
+replaces all earlier values of that name, `header_remove` clears them,
+and `header_add` appends another value. Names are case-insensitive.
+
 Rules compile into immutable tables at load and run in bounded loops. There
 are no plugins and no scripting, and nothing can allocate or run unbounded.
 A rewrite changes only what is *forwarded*: routing has already chosen the

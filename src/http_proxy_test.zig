@@ -10916,6 +10916,49 @@ test "l7: a route a listener lacks, or one chosen at the route phase, falls back
     try bed.expectDrained();
 }
 
+test "l7: later filter edits win with or without unrelated policy edits (#424)" {
+    const requests = [_]filter.Rule{
+        .{ .match = .{}, .actions = &.{.{ .header_set = .{ .name = "X-Mode", .value = "first" } }} },
+        .{ .match = .{}, .actions = &.{.{ .header_remove = "x-mode" }} },
+    };
+    const responses = [_]filter.ResponseRule{
+        .{ .match = .{}, .edits = &.{.{ .kind = .add, .name = "x-mode", .value = "first" }} },
+        .{ .match = .{}, .edits = &.{
+            .{ .kind = .set, .name = "X-Mode", .value = "second" },
+            .{ .kind = .add, .name = "X-Mode", .value = "third" },
+        } },
+    };
+    const edits = &[_]extension.Edit{.{ .set = .{ .name = "X-Other", .value = "extra" } }};
+    for (0..2) |count| {
+        var request: ScriptedPolicy = .{ .edits = edits };
+        var response: ScriptedResponsePolicy = .{ .edits = edits };
+        const before = [_]extension.Selection{extension.select(runtime.extensions.request_policies, &request)};
+        const after = [_]extension.Selection{extension.select(runtime.extensions.response_policies, &response)};
+        var bed: Http1Bed = undefined;
+        try bed.setUp(std.testing.allocator, .{
+            .seed = 4246,
+            .origin_response = "HTTP/1.1 200 OK\r\nX-Mode: origin\r\nContent-Length: 2\r\n\r\nok",
+            .request_filters = &requests,
+            .response_filters = &responses,
+            .request_policies = before[0..count],
+            .response_policies = after[0..count],
+        });
+        defer bed.tearDown();
+
+        try bed.exchange("GET / HTTP/1.1\r\nHost: o\r\nX-Mode: client\r\nConnection: close\r\n\r\n");
+        try std.testing.expectEqual(@as(u32, 1), bed.origin.requests_served);
+        const heard = bed.origin.conns[0].request_buffer[0..bed.origin.conns[0].request_len];
+        const answer = bed.client.response();
+        try std.testing.expect(std.ascii.findIgnoreCase(heard, "X-Mode:") == null);
+        try std.testing.expect(std.mem.indexOf(u8, answer, "first") == null);
+        try std.testing.expect(std.mem.indexOf(u8, answer, "origin") == null);
+        try std.testing.expect(std.mem.indexOf(u8, answer, "\r\nX-Mode: second\r\nX-Mode: third\r\n") != null);
+        try std.testing.expectEqual(count, std.mem.count(u8, heard, "X-Other: extra"));
+        try std.testing.expectEqual(count, std.mem.count(u8, answer, "X-Other: extra"));
+        try bed.expectDrained();
+    }
+}
+
 test "l7: policies edit the upstream head in decision order with the filters, the last word winning (#424)" {
     // The listener's policy, then the filter, then the route's policy:
     // the route's `set` of X-Tenant overrides the listener's, the filter's
