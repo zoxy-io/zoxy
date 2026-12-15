@@ -257,7 +257,10 @@ pub fn Client(comptime IoType: type) type {
             const body = client.bodies[index][0..plan.body_len];
             for (body, 0..) |*octet, position| octet.* = canon.requestBodyOctet(salt, @intCast(position));
             const trailers: []const TestClient.Field = if (plan.trailers) &request_trailers else &.{};
-            return .{ .method = "POST", .path = plan.path(), .headers = headers[0..count], .body = body, .trailers = trailers };
+            // A POST on the first stream consults (#437). Its body was
+            // sent with the head: no new datagram need wake it on resume.
+            const path = if (index == 0) canon.consult_prefix else plan.path();
+            return .{ .method = "POST", .path = path, .headers = headers[0..count], .body = body, .trailers = trailers };
         }
 
         pub fn begin(client: *Self) void {
