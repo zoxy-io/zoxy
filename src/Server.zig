@@ -5156,7 +5156,7 @@ pub fn Server(comptime runtime: Runtime) type {
                 .host = stream.log.hostSlice(),
                 .path = stream.log.pathSlice(),
                 .status = stream.log.status,
-                .upstream_reused = stream.l7.upstream_was_reused,
+                .upstream_reused = stream.l7.attempt.upstream_was_reused,
                 .upstream_replayed = stream.l7.replay_used,
                 .request_headers = logged.request,
                 .response_headers = logged.response,

@@ -1187,7 +1187,9 @@ when all of these hold:
 - the request never entered the body pump, so it is still whole in the
   head buffer.
 
-The replay makes a fresh pick under its own connect deadline. On HTTP/1.1
+The replay resets the two forwarding legs, not the client request. Its
+route and absolute request deadline stay in force. The new attempt makes
+a fresh pick under its own connect deadline. On HTTP/1.1
 it dials a new connection rather than taking another parked one, because
 the endpoint's whole idle list may be stale in the same way. On an HTTP/2
 cluster it may join another open connection.

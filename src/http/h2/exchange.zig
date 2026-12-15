@@ -295,8 +295,8 @@ pub fn Exchange(comptime runtime: Runtime) type {
             const section = stream.h2_trailers;
             if (section.len == 0) return false;
             assert(section.len >= 2);
-            assert(stream.l7.response_framing == .chunked);
-            assert(stream.l7.response_framing.chunked.state == .done);
+            assert(stream.l7.attempt.response_framing == .chunked);
+            assert(stream.l7.attempt.response_framing.chunked.state == .done);
             return section.len > 2;
         }
 
@@ -356,7 +356,8 @@ pub fn Exchange(comptime runtime: Runtime) type {
             return switch (stream.client_write.then) {
                 .lingering_close, .next_request => true,
                 .redirect_lingering_close, .redirect_next_request => true,
-                .response_excess => stream.l7.response_excess_len == 0 and Proxy.framingDone(stream),
+                .response_excess => stream.l7.attempt.response_excess_len == 0 and
+                    Proxy.framingDone(stream),
                 .response_body => Proxy.framingDone(stream),
                 .interim_sent => false,
                 .tunnel_start => unreachable, // No upgrade reaches HTTP/2 or HTTP/3.
@@ -415,7 +416,7 @@ pub fn Exchange(comptime runtime: Runtime) type {
         /// that verdict is given here instead of reading for it.
         pub fn pumpBody(server: *ServerType, stream: *StreamType) void {
             assert(stream.phase == .exchanging);
-            assert(stream.l7.response_leg == .pumping_body);
+            assert(stream.l7.attempt.response_leg == .pumping_body);
             assert(stream.client_write.pending.len == 0);
             const buffer = stream.relay_buffer.?.upstream_to_client;
             const kept = stream.h2_trailers;
@@ -432,7 +433,8 @@ pub fn Exchange(comptime runtime: Runtime) type {
             stream.delivered(&stream.op_data_upstream_to_client, "data_upstream_to_client");
             if (server.exchangeOver(stream)) return;
             assert(stream.phase == .exchanging);
-            assert(stream.l7.response_leg == .pumping_body);
+            const attempt = &stream.l7.attempt;
+            assert(attempt.response_leg == .pumping_body);
             // No verdict can be pending: the response began, which is what
             // makes an expiry end the stream rather than answer it.
             assert(stream.l7.pending_verdict == .none);
@@ -440,8 +442,8 @@ pub fn Exchange(comptime runtime: Runtime) type {
                 // An until-close body is delimited by the origin's FIN, and
                 // only that one: its framing is done, and END_STREAM alone
                 // says so. Any other framing's EOF is a body cut short.
-                if (err == error.EndOfStream and stream.l7.response_framing == .until_close) {
-                    stream.l7.response_framing = .none;
+                if (err == error.EndOfStream and attempt.response_framing == .until_close) {
+                    attempt.response_framing = .none;
                     stream.client_write = .{ .pending = &.{}, .then = .response_body };
                     return answer(server, stream);
                 }
@@ -453,12 +455,12 @@ pub fn Exchange(comptime runtime: Runtime) type {
             server.storeExchangeDeadline(stream, server.idleTimeoutMs());
             // The read landed behind a trailer section already begun.
             const chunk = stream.relay_buffer.?.upstream_to_client[stream.h2_trailers.len..][0..received];
-            const fed = Proxy.payloadFraming(&stream.l7.response_framing, chunk, true);
+            const fed = Proxy.payloadFraming(&attempt.response_framing, chunk, true);
             if (fed.feed.malformed) return fail(server, stream);
             keepTrailers(stream, chunk, &fed);
             // Octets past the body: the origin said more than its framing
             // allowed, and the connection cannot be trusted with another.
-            if (fed.feed.consumed < received) stream.l7.upstream_reusable = false;
+            if (fed.feed.consumed < received) attempt.upstream_reusable = false;
             stream.client_write = .{ .pending = chunk[0..fed.forward_len], .then = .response_body };
             answer(server, stream);
         }
@@ -630,9 +632,9 @@ pub fn Exchange(comptime runtime: Runtime) type {
             assert(body.payload_start == 0);
             assert(body.payload_len == 0);
             const capacity: u32 = @intCast(stream.relay_buffer.?.client_to_upstream.len);
-            const tail: u32 = if (stream.l7.request_framing == .chunked) chunk_tail_bytes else 0;
-            assert(capacity > headroom(stream) + tail);
-            return capacity - headroom(stream) - tail;
+            assert(stream.l7.attempt.request_framing == .chunked);
+            assert(capacity > headroom(stream) + chunk_tail_bytes);
+            return capacity - headroom(stream) - chunk_tail_bytes;
         }
 
         /// What one HTTP/3 read may report at once (#449): `dataRoom`, less
@@ -643,7 +645,7 @@ pub fn Exchange(comptime runtime: Runtime) type {
         /// since every payload after it gathers behind the frame in flight.
         pub fn dataRoomAtOnce(stream: *const StreamType) u32 {
             const room = dataRoom(stream);
-            if (stream.l7.request_framing != .chunked) return room;
+            if (stream.l7.attempt.request_framing != .chunked) return room;
             if (stream.h2_body.inFlight()) return room;
             const framing: u32 = render.chunk_prefix_bytes_max + @as(u32, render.chunk_suffix.len);
             return room -| framing;
@@ -680,7 +682,7 @@ pub fn Exchange(comptime runtime: Runtime) type {
             }
             if (take > 0) uploadProgress(server, stream);
             if (take == length and end_stream) body.client_ended = true;
-            if (stream.l7.request_leg == .pumping_body) frameAndSend(server, stream);
+            if (stream.l7.attempt.request_leg == .pumping_body) frameAndSend(server, stream);
             return take;
         }
 
@@ -694,7 +696,7 @@ pub fn Exchange(comptime runtime: Runtime) type {
                 // it for the resumed handler or the origin's first send.
                 .park, .forward => stream.h2_body.client_ended = true,
             }
-            if (stream.l7.request_leg == .pumping_body) frameAndSend(server, stream);
+            if (stream.l7.attempt.request_leg == .pumping_body) frameAndSend(server, stream);
         }
 
         /// Octets for an exchange that will not forward them, consumed.
@@ -719,7 +721,7 @@ pub fn Exchange(comptime runtime: Runtime) type {
                 .reading_head => return if (Proxy.readsHandlerBody(stream)) .handler else .discard,
                 .dialing, .exchanging => {},
             }
-            if (stream.l7.request_framing == .none) return .discard;
+            if (stream.l7.attempt.request_framing == .none) return .discard;
             if (stream.h2_body.client_ended) return .discard;
             return .forward;
         }
@@ -755,7 +757,8 @@ pub fn Exchange(comptime runtime: Runtime) type {
         /// A chunked body's headroom: room before the payload for its size
         /// line, written there when the payload goes.
         fn headroom(stream: *const StreamType) u32 {
-            return if (stream.l7.request_framing == .chunked) render.chunk_prefix_bytes_max else 0;
+            if (stream.l7.attempt.request_framing != .chunked) return 0;
+            return render.chunk_prefix_bytes_max;
         }
 
         /// What the buffer can take behind the payload already gathered,
@@ -763,7 +766,8 @@ pub fn Exchange(comptime runtime: Runtime) type {
         fn bodyRoom(stream: *const StreamType) u32 {
             const body = &stream.h2_body;
             const capacity: u32 = @intCast(stream.relay_buffer.?.client_to_upstream.len);
-            const tail: u32 = if (stream.l7.request_framing == .chunked) chunk_tail_bytes else 0;
+            const chunked = stream.l7.attempt.request_framing == .chunked;
+            const tail: u32 = if (chunked) chunk_tail_bytes else 0;
             const used = body.payload_start + body.payload_len + tail;
             assert(body.payload_start >= headroom(stream));
             assert(body.payload_start + body.payload_len <= capacity);
@@ -773,8 +777,8 @@ pub fn Exchange(comptime runtime: Runtime) type {
         /// The request head is out (§7's request leg): what the body has
         /// gathered goes, and the rest follows as it arrives.
         pub fn forwardBody(server: *ServerType, stream: *StreamType) void {
-            assert(stream.l7.request_leg == .pumping_body);
-            assert(stream.l7.request_framing != .none);
+            assert(stream.l7.attempt.request_leg == .pumping_body);
+            assert(stream.l7.attempt.request_framing != .none);
             // The head's completions settle a pending verdict before they
             // come here, so a condemned exchange never begins its body.
             assert(stream.l7.pending_verdict == .none);
@@ -790,10 +794,10 @@ pub fn Exchange(comptime runtime: Runtime) type {
         /// bare octets. The next payload gathers past it.
         fn frameAndSend(server: *ServerType, stream: *StreamType) void {
             const body = &stream.h2_body;
-            assert(stream.l7.request_leg == .pumping_body);
+            assert(stream.l7.attempt.request_leg == .pumping_body);
             if (body.inFlight()) return;
             if (body.payload_len == 0 and !body.client_ended) return;
-            const chunked = stream.l7.request_framing == .chunked;
+            const chunked = stream.l7.attempt.request_framing == .chunked;
             const buffer = stream.relay_buffer.?.client_to_upstream;
             var start = body.payload_start;
             var end = body.payload_start + body.payload_len;
@@ -838,7 +842,7 @@ pub fn Exchange(comptime runtime: Runtime) type {
             assert(body.inFlight());
             assert(body.frame_start + body.frame_sent < body.frame_end);
             // A send on the upstream socket, never a read of the client's.
-            stream.l7.request_op_on_client = false;
+            stream.l7.attempt.request_op_on_client = false;
             stream.arm(&stream.op_data_client_to_upstream, "data_client_to_upstream");
             server.upstreamSend(
                 stream,
@@ -854,7 +858,7 @@ pub fn Exchange(comptime runtime: Runtime) type {
             stream.delivered(&stream.op_data_client_to_upstream, "data_client_to_upstream");
             if (server.exchangeOver(stream)) return;
             assert(stream.phase == .exchanging);
-            assert(stream.l7.request_leg == .pumping_body);
+            assert(stream.l7.attempt.request_leg == .pumping_body);
             // A verdict forced this send's completion: it is settled here,
             // as the HTTP/1.1 body pump settles it (§8).
             if (stream.l7.pending_verdict != .none) return Proxy.settleVerdict(server, stream);
@@ -906,7 +910,7 @@ pub fn Exchange(comptime runtime: Runtime) type {
             assert(stream.h2_body.client_ended);
             assert(!stream.h2_body.inFlight());
             assert(stream.h2_body.payload_len == 0);
-            stream.l7.request_leg = .done;
+            stream.l7.attempt.request_leg = .done;
         }
 
         /// The response is whole while the request is still on its way: the
@@ -917,7 +921,7 @@ pub fn Exchange(comptime runtime: Runtime) type {
             const conn = stream.conn;
             const mux = stream.mux;
             assert(stream.h2_ended);
-            assert(stream.l7.request_leg != .done);
+            assert(stream.l7.attempt.request_leg != .done);
             stopClient(stream);
             server.endSharedStream(stream);
             kick(server, conn, mux);

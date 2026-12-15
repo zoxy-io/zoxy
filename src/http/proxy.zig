@@ -1080,7 +1080,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
             // so a second recording would mean a head was routed twice.
             assert(stream.l7.request_head_len == 0);
             stream.l7.request_method = request.method;
-            stream.l7.request_framing = framingFromParsed(request.framing);
+            stream.l7.attempt.request_framing = framingFromParsed(request.framing);
             stream.l7.request_head_len = request.head_len;
             stream.l7.client_keep_alive = request.keep_alive;
             // Copied out now because the head buffer is not the log's to
@@ -1608,8 +1608,8 @@ pub fn Proxy(comptime runtime: Runtime) type {
             // for the turnaround's resync. An HTTP/2 stream's has nothing
             // to resync, and its DATA octets are no chunked framing.
             if (!stream.muxed()) {
-                if (body.len >= 1) _ = feedFraming(&stream.l7.request_framing, body);
-                assert(framingDoneOf(&stream.l7.request_framing));
+                if (body.len >= 1) _ = feedFraming(&stream.l7.attempt.request_framing, body);
+                assert(framingDoneOf(&stream.l7.attempt.request_framing));
             }
             const view = requestView(stream, request, host, views, render_scratch, null);
             var response: extension.HandlerResponse = .{
@@ -1703,10 +1703,8 @@ pub fn Proxy(comptime runtime: Runtime) type {
         /// The endpoint a sticky cookie names (#178), for the response's
         /// half of the contract — "did the request already name the
         /// endpoint it got?" — or null when the cluster keys on no cookie
-        /// or the request named none. Derived while the head is live: at
-        /// routing on the first try, and from the replay's re-parse on the
-        /// second, the same source-of-truth rule the replay applies to the
-        /// framing.
+        /// or the request named none. Recorded once at routing: a replay
+        /// can change the serving endpoint, not the client's cookie.
         fn stickyCookieOf(
             server: *const ServerType,
             stream: *const StreamType,
@@ -1733,7 +1731,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
             const conn = stream.conn;
             assert(stream.phase == .exchanging);
             if (conn.max_body_bytes == 0) return false; // Opted out.
-            return switch (stream.l7.request_framing) {
+            return switch (stream.l7.attempt.request_framing) {
                 .chunked => |scanner| scanner.body_bytes > conn.max_body_bytes,
                 .none, .content_length, .until_close => false,
             };
@@ -2006,7 +2004,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
                 // socket is closed with the slot — the shed costs a
                 // parked origin connection, not a client one).
                 if (!acquireUpstreamHeadOrShed(server, stream)) return;
-                stream.l7.upstream_was_reused = true;
+                stream.l7.attempt.upstream_was_reused = true;
                 server.notePickConnected(stream);
                 stream.moveTo(.dialing);
                 // No await happened: this runs in the same callback as the
@@ -2044,9 +2042,9 @@ pub fn Proxy(comptime runtime: Runtime) type {
             switch (ServerType.OriginMux.attach(server, stream, stream.cluster_index, pick.endpoint_index)) {
                 .reused => {
                     server.counters.increment("upstream_reused");
-                    stream.l7.upstream_was_reused = true;
+                    stream.l7.attempt.upstream_was_reused = true;
                 },
-                .fresh => stream.l7.upstream_was_reused = false,
+                .fresh => stream.l7.attempt.upstream_was_reused = false,
                 .shed_connections => {
                     respond(server, stream, 503, "l7_shed_h2_origin_connections");
                     return false;
@@ -2503,10 +2501,10 @@ pub fn Proxy(comptime runtime: Runtime) type {
                 return respond(server, stream, 431, "l7_headers_too_large");
             };
             assert(rendered.len >= 1);
-            stream.l7.rendered_request_len = @intCast(rendered.len);
-            stream.l7.request_head_sent = 0;
+            stream.l7.attempt.rendered_request_len = @intCast(rendered.len);
+            stream.l7.attempt.request_head_sent = 0;
             stream.moveTo(.exchanging);
-            stream.l7.request_leg = .sending_head;
+            stream.l7.attempt.request_leg = .sending_head;
             server.storeExchangeDeadline(stream, server.idleTimeoutMs());
             armRequestHeadSend(server, stream);
         }
@@ -2635,14 +2633,15 @@ pub fn Proxy(comptime runtime: Runtime) type {
 
         fn armRequestHeadSend(server: *ServerType, stream: *StreamType) void {
             assert(stream.phase == .exchanging);
-            assert(stream.l7.request_leg == .sending_head);
-            const l7 = &stream.l7;
-            assert(l7.request_head_sent < l7.rendered_request_len);
-            l7.request_op_on_client = false; // A send on the upstream socket.
+            const attempt = &stream.l7.attempt;
+            assert(attempt.request_leg == .sending_head);
+            assert(attempt.request_head_sent < attempt.rendered_request_len);
+            attempt.request_op_on_client = false; // A send on the upstream socket.
             stream.arm(&stream.op_data_client_to_upstream, "data_client_to_upstream");
+            const head = upstreamHeadBytes(stream.upstream.?);
             server.upstreamSend(
                 stream,
-                upstreamHeadBytes(stream.upstream.?)[l7.request_head_sent..l7.rendered_request_len],
+                head[attempt.request_head_sent..attempt.rendered_request_len],
                 &stream.op_data_client_to_upstream.completion,
                 onRequestHeadSent,
             );
@@ -2654,7 +2653,8 @@ pub fn Proxy(comptime runtime: Runtime) type {
             stream.delivered(&stream.op_data_client_to_upstream, "data_client_to_upstream");
             if (server.exchangeOver(stream)) return;
             assert(stream.phase == .exchanging);
-            assert(stream.l7.request_leg == .sending_head);
+            const attempt = &stream.l7.attempt;
+            assert(attempt.request_leg == .sending_head);
             if (stream.l7.pending_verdict != .none) {
                 settlePendingVerdict(server, stream);
                 return;
@@ -2665,9 +2665,9 @@ pub fn Proxy(comptime runtime: Runtime) type {
                 return;
             };
             assert(sent >= 1);
-            stream.l7.request_head_sent += sent;
-            assert(stream.l7.request_head_sent <= stream.l7.rendered_request_len);
-            if (stream.l7.request_head_sent < stream.l7.rendered_request_len) {
+            attempt.request_head_sent += sent;
+            assert(attempt.request_head_sent <= attempt.rendered_request_len);
+            if (attempt.request_head_sent < attempt.rendered_request_len) {
                 armRequestHeadSend(server, stream);
                 return;
             }
@@ -2679,7 +2679,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
             // op is never canceled (§5) — so a malformed body found later
             // can only tear down. Checking here keeps the 400 reachable.
             const excess = headBytes(server, stream)[stream.l7.request_head_len..stream.head_len];
-            const feed = feedFraming(&stream.l7.request_framing, excess);
+            const feed = feedFraming(&attempt.request_framing, excess);
             if (feed.malformed) {
                 respond(server, stream, 400, "l7_bad_request");
                 return;
@@ -2710,7 +2710,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
         /// the caller.
         fn forwardRequestExcess(server: *ServerType, stream: *StreamType, feed: FeedResult) void {
             assert(stream.phase == .exchanging);
-            assert(stream.l7.request_leg == .sending_head);
+            assert(stream.l7.attempt.request_leg == .sending_head);
             assert(!feed.malformed);
             const excess = headBytes(server, stream)[stream.l7.request_head_len..stream.head_len];
             if (feed.consumed < excess.len) {
@@ -2718,7 +2718,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
             }
             const direction = &stream.directions[0];
             direction.owe(feed.consumed);
-            stream.l7.request_leg = .sending_body_excess;
+            stream.l7.attempt.request_leg = .sending_body_excess;
             if (direction.owed() >= 1) {
                 armRequestExcessSend(server, stream);
             } else {
@@ -2728,10 +2728,10 @@ pub fn Proxy(comptime runtime: Runtime) type {
 
         fn armRequestExcessSend(server: *ServerType, stream: *StreamType) void {
             assert(stream.phase == .exchanging);
-            assert(stream.l7.request_leg == .sending_body_excess);
+            assert(stream.l7.attempt.request_leg == .sending_body_excess);
             const direction = &stream.directions[0];
             const base = stream.l7.request_head_len;
-            stream.l7.request_op_on_client = false; // A send on the upstream socket.
+            stream.l7.attempt.request_op_on_client = false; // A send on the upstream socket.
             stream.arm(&stream.op_data_client_to_upstream, "data_client_to_upstream");
             server.upstreamSend(
                 stream,
@@ -2747,7 +2747,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
             stream.delivered(&stream.op_data_client_to_upstream, "data_client_to_upstream");
             if (server.exchangeOver(stream)) return;
             assert(stream.phase == .exchanging);
-            assert(stream.l7.request_leg == .sending_body_excess);
+            assert(stream.l7.attempt.request_leg == .sending_body_excess);
             if (stream.l7.pending_verdict != .none) {
                 settlePendingVerdict(server, stream);
                 return;
@@ -2773,10 +2773,10 @@ pub fn Proxy(comptime runtime: Runtime) type {
         /// carried the whole body).
         fn requestHeadVacated(server: *ServerType, stream: *StreamType) void {
             assert(stream.phase == .exchanging);
-            assert(stream.l7.request_leg == .sending_body_excess);
-            stream.l7.request_head_vacated = true;
-            if (stream.l7.response_render_pending) {
-                stream.l7.response_render_pending = false;
+            assert(stream.l7.attempt.request_leg == .sending_body_excess);
+            stream.l7.attempt.request_head_vacated = true;
+            if (stream.l7.attempt.response_render_pending) {
+                stream.l7.attempt.response_render_pending = false;
                 beginResponseForward(server, stream);
                 // A deferred render that fails (oversize/malformed origin
                 // head) answers 502 (.responding) or tears down — either
@@ -2784,11 +2784,11 @@ pub fn Proxy(comptime runtime: Runtime) type {
                 // keep pumping into a connection that is already closing (§7).
                 if (stream.phase != .exchanging) return;
             }
-            if (framingDoneOf(&stream.l7.request_framing)) {
-                stream.l7.request_leg = .done;
+            if (framingDoneOf(&stream.l7.attempt.request_framing)) {
+                stream.l7.attempt.request_leg = .done;
                 return;
             }
-            stream.l7.request_leg = .pumping_body;
+            stream.l7.attempt.request_leg = .pumping_body;
             // Relay chunks will flow and be overwritten: from here the try
             // is no longer reconstructible — no replay (§7).
             stream.l7.request_body_pumped = true;
@@ -2859,18 +2859,18 @@ pub fn Proxy(comptime runtime: Runtime) type {
 
             pub fn beforeRecv(stream: *StreamType) void {
                 assert(stream.phase == .exchanging);
-                assert(stream.l7.request_leg == .pumping_body);
+                assert(stream.l7.attempt.request_leg == .pumping_body);
                 // A client-side recv is never armed under a pending verdict:
                 // expiry is unanswerable then, and a verdict arms nothing.
                 assert(stream.l7.pending_verdict == .none);
                 // A recv on the CLIENT socket: an expiry cannot force it, so
                 // the deadline verdict is unanswerable while this op is armed.
-                stream.l7.request_op_on_client = true;
+                stream.l7.attempt.request_op_on_client = true;
             }
 
             pub fn beforeSend(stream: *StreamType) void {
                 assert(stream.phase == .exchanging);
-                stream.l7.request_op_on_client = false; // A send on the upstream socket.
+                stream.l7.attempt.request_op_on_client = false; // A send on the upstream socket.
             }
 
             /// Completion-time re-checks (post-await): a client-side body
@@ -2878,13 +2878,13 @@ pub fn Proxy(comptime runtime: Runtime) type {
             /// unanswerable then — so none can have arrived during the await.
             pub fn onRecvEntry(stream: *StreamType) void {
                 assert(stream.phase == .exchanging);
-                assert(stream.l7.request_leg == .pumping_body);
+                assert(stream.l7.attempt.request_leg == .pumping_body);
                 assert(stream.l7.pending_verdict == .none);
             }
 
             pub fn feed(stream: *StreamType, chunk: []const u8) pump.FeedResult {
                 const conn = stream.conn;
-                const fr = feedFraming(&stream.l7.request_framing, chunk);
+                const fr = feedFraming(&stream.l7.attempt.request_framing, chunk);
                 if (fr.malformed) return fr;
                 // A chunked body announces no size, so the cap can only be
                 // read off what has actually arrived (#236). Checked after
@@ -2915,7 +2915,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
             }
 
             pub fn framingDone(stream: *StreamType) bool {
-                return framingDoneOf(&stream.l7.request_framing);
+                return framingDoneOf(&stream.l7.attempt.request_framing);
             }
 
             pub fn onRecvError(server: *ServerType, stream: *StreamType, err: Io.RecvError) void {
@@ -2933,20 +2933,20 @@ pub fn Proxy(comptime runtime: Runtime) type {
 
             pub fn onDrained(server: *ServerType, stream: *StreamType) void {
                 _ = server;
-                stream.l7.request_leg = .done;
+                stream.l7.attempt.request_leg = .done;
                 // The delivered recv was the flag's referent; keep the
                 // flag self-descriptive now that no request op is armed.
-                stream.l7.request_op_on_client = false;
+                stream.l7.attempt.request_op_on_client = false;
             }
 
             pub fn onComplete(server: *ServerType, stream: *StreamType) void {
                 _ = server;
-                stream.l7.request_leg = .done;
+                stream.l7.attempt.request_leg = .done;
             }
 
             pub fn onSendEntry(server: *ServerType, stream: *StreamType) bool {
                 assert(stream.phase == .exchanging);
-                assert(stream.l7.request_leg == .pumping_body);
+                assert(stream.l7.attempt.request_leg == .pumping_body);
                 if (stream.l7.pending_verdict != .none) {
                     settlePendingVerdict(server, stream);
                     return true;
@@ -2988,15 +2988,15 @@ pub fn Proxy(comptime runtime: Runtime) type {
 
         fn startResponseLeg(server: *ServerType, stream: *StreamType) void {
             assert(stream.phase == .exchanging);
-            assert(stream.l7.response_leg == .idle);
+            assert(stream.l7.attempt.response_leg == .idle);
             assert(stream.upstream.?.head_len == 0);
-            stream.l7.response_leg = .awaiting_head;
+            stream.l7.attempt.response_leg = .awaiting_head;
             armResponseHeadRecv(server, stream);
         }
 
         fn armResponseHeadRecv(server: *ServerType, stream: *StreamType) void {
             assert(stream.phase == .exchanging);
-            assert(stream.l7.response_leg == .awaiting_head);
+            assert(stream.l7.attempt.response_leg == .awaiting_head);
             const upstream = stream.upstream.?;
             assert(upstream.head_len < upstreamHeadBytes(upstream).len);
             stream.arm(&stream.op_data_upstream_to_client, "data_upstream_to_client");
@@ -3014,7 +3014,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
             stream.delivered(&stream.op_data_upstream_to_client, "data_upstream_to_client");
             if (server.exchangeOver(stream)) return;
             assert(stream.phase == .exchanging);
-            assert(stream.l7.response_leg == .awaiting_head);
+            assert(stream.l7.attempt.response_leg == .awaiting_head);
             if (stream.l7.pending_verdict != .none) {
                 settlePendingVerdict(server, stream);
                 return;
@@ -3102,15 +3102,15 @@ pub fn Proxy(comptime runtime: Runtime) type {
             // The render reuses the head buffer, so it must wait until the
             // request head has vacated it (§7 buffer rotation);
             // record the head boundary so the deferred render agrees.
-            stream.l7.response_head_len_marker = response.head_len;
-            if (stream.l7.request_head_vacated) {
+            stream.l7.attempt.response_head_len_marker = response.head_len;
+            if (stream.l7.attempt.request_head_vacated) {
                 // The head buffer is already free, so render straight from the
                 // parse we just did — no second parse of the same bytes.
                 // This is the common path: the request head vacates long
                 // before the origin answers.
                 renderResponse(server, stream, &response);
             } else {
-                stream.l7.response_render_pending = true;
+                stream.l7.attempt.response_render_pending = true;
             }
         }
 
@@ -3121,8 +3121,8 @@ pub fn Proxy(comptime runtime: Runtime) type {
         /// from the first parse via `renderResponse` and never gets here.
         fn beginResponseForward(server: *ServerType, stream: *StreamType) void {
             assert(stream.phase == .exchanging);
-            assert(stream.l7.response_leg == .awaiting_head);
-            assert(stream.l7.request_head_vacated);
+            assert(stream.l7.attempt.response_leg == .awaiting_head);
+            assert(stream.l7.attempt.request_head_vacated);
             forwardUnderBorrow(server, stream);
             resumeOwedInterim(server);
         }
@@ -3137,7 +3137,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
                 storage,
                 stream.l7.request_method,
             ) catch unreachable;
-            assert(response.head_len == stream.l7.response_head_len_marker);
+            assert(response.head_len == stream.l7.attempt.response_head_len_marker);
             renderResponse(server, stream, &response);
         }
 
@@ -3304,7 +3304,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
             response: *const parser.ResponseHead,
         ) bool {
             assert(stream.phase == .exchanging);
-            assert(stream.l7.response_leg == .awaiting_head);
+            assert(stream.l7.attempt.response_leg == .awaiting_head);
             return stream.l7.client_keep_alive and
                 !stream.l7.client_pipelined and !server.draining and
                 !server.keepAliveSuppressed() and response.framing != .until_close;
@@ -3498,7 +3498,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
             }
             @memcpy(headBytes(server, stream)[rendered.len..][0..trailing.len], trailing);
             const head_write_len: u32 = @intCast(rendered.len + trailing.len);
-            stream.l7.response_leg = .sending_head;
+            stream.l7.attempt.response_leg = .sending_head;
             stream.l7.response_started = true;
             server.notePickHead(stream);
             // The status is recorded at `beginTunnel`, not here: a `101`
@@ -3635,7 +3635,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
             response: *const parser.ResponseHead,
         ) void {
             assert(stream.phase == .exchanging);
-            assert(stream.l7.response_leg == .awaiting_head);
+            assert(stream.l7.attempt.response_leg == .awaiting_head);
             assert(response.status >= 100);
             assert(response.status < 200);
             assert(response.status != 101); // The caller diverts both 101 cases.
@@ -3680,7 +3680,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
                 );
             }
             upstream.head_len = rest;
-            stream.l7.response_head_len_marker = 0;
+            stream.l7.attempt.response_head_len_marker = 0;
             server.counters.increment("l7_interim_forwarded");
             armClientWrite(server, stream, headBytes(server, stream)[0..rendered.len], .interim_sent);
         }
@@ -3690,7 +3690,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
         /// sent `100` and its `200` in one write — or the socket owes it.
         fn resumeAfterInterim(server: *ServerType, stream: *StreamType) void {
             assert(stream.phase == .exchanging);
-            assert(stream.l7.response_leg == .awaiting_head);
+            assert(stream.l7.attempt.response_leg == .awaiting_head);
             assert(!stream.l7.response_started);
             assert(stream.l7.interims_seen >= 1);
             const upstream = stream.upstream.?;
@@ -3761,11 +3761,11 @@ pub fn Proxy(comptime runtime: Runtime) type {
             const head = headBytes(server, stream);
             assert(rendered_len <= head.len);
             if (rendered_len + excess.len > head.len) {
-                stream.l7.response_excess_len = @intCast(excess.len);
+                stream.l7.attempt.response_excess_len = @intCast(excess.len);
                 return rendered_len;
             }
             @memcpy(head[rendered_len..][0..excess.len], excess);
-            stream.l7.response_excess_len = 0; // It rides the head write.
+            stream.l7.attempt.response_excess_len = 0; // It rides the head write.
             return rendered_len + @as(u32, @intCast(excess.len));
         }
 
@@ -3780,8 +3780,8 @@ pub fn Proxy(comptime runtime: Runtime) type {
             response: *const parser.ResponseHead,
         ) void {
             assert(stream.phase == .exchanging);
-            assert(stream.l7.response_leg == .awaiting_head);
-            assert(stream.l7.request_head_vacated);
+            assert(stream.l7.attempt.response_leg == .awaiting_head);
+            assert(stream.l7.attempt.request_head_vacated);
             // Not every status reaching here is *the* response: a tunnel,
             // an interim and an uninvited switch all divert first.
             if (!dispatchByStatus(server, stream, response)) return;
@@ -3800,7 +3800,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
                 downstreamKeepAlive(server, stream, response),
             );
             stream.l7.downstream_close_announced = !keep_downstream;
-            stream.l7.upstream_reusable = response.keep_alive;
+            stream.l7.attempt.upstream_reusable = response.keep_alive;
             const verdict = stickyVerdict(server, stream);
             const scratch = server.borrowRenderScratch();
             defer server.returnRenderScratch();
@@ -3842,10 +3842,10 @@ pub fn Proxy(comptime runtime: Runtime) type {
             rendered_len: u32,
         ) void {
             assert(rendered_len >= 1);
-            assert(stream.l7.response_leg == .awaiting_head);
+            assert(stream.l7.attempt.response_leg == .awaiting_head);
             const upstream = stream.upstream.?;
             const framing = stream.h2_origin.responseFraming(response.framing);
-            stream.l7.response_framing = framingFromParsed(framing);
+            stream.l7.attempt.response_framing = framingFromParsed(framing);
 
             // Feed the framing tracker over the body excess that arrived
             // coalesced with the head.
@@ -3854,7 +3854,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
             // HTTP/1.1 client, which reads the same framing; for an HTTP/2
             // stream, the payload alone — DATA frames the body itself, so a
             // chunked one is dechunked, in place, at the front (#275).
-            const fed = payloadFraming(&stream.l7.response_framing, excess, stream.muxed());
+            const fed = payloadFraming(&stream.l7.attempt.response_framing, excess, stream.muxed());
             if (fed.feed.malformed) {
                 upstreamFailed(server, stream);
                 return;
@@ -3897,7 +3897,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
             assert(stream.phase == .exchanging);
             assert(!stream.l7.response_started);
             assert(head_write_len >= 1);
-            stream.l7.response_leg = .sending_head;
+            stream.l7.attempt.response_leg = .sending_head;
             stream.l7.response_started = true;
             server.notePickHead(stream);
             creditSticky(server, verdict);
@@ -3975,7 +3975,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
                     assert(stream.phase == .exchanging);
                     assert(stream.l7.pending_verdict == .none);
                     assert(!stream.l7.response_started);
-                    assert(stream.l7.response_leg == .awaiting_head);
+                    assert(stream.l7.attempt.response_leg == .awaiting_head);
                 },
                 // The handshake is out and nothing has been relayed yet:
                 // still the exchange, still no verdict, and the tunnel
@@ -4125,7 +4125,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
                 .interim_sent => resumeAfterInterim(server, stream),
                 .response_excess => sendResponseExcess(server, stream),
                 .response_body => {
-                    assert(stream.l7.response_leg == .sending_body_excess);
+                    assert(stream.l7.attempt.response_leg == .sending_body_excess);
                     afterResponseExcess(server, stream);
                 },
                 // A static answer is fully delivered. Log it here rather
@@ -4162,15 +4162,15 @@ pub fn Proxy(comptime runtime: Runtime) type {
         /// coalesced with it but did not fit beside it follows straight from
         /// the upstream head buffer; otherwise the body pump takes over.
         fn sendResponseExcess(server: *ServerType, stream: *StreamType) void {
-            assert(stream.l7.response_leg == .sending_head);
-            const excess_len = stream.l7.response_excess_len;
+            assert(stream.l7.attempt.response_leg == .sending_head);
+            const excess_len = stream.l7.attempt.response_excess_len;
             if (excess_len == 0) {
                 afterResponseExcess(server, stream);
                 return;
             }
-            stream.l7.response_leg = .sending_body_excess;
+            stream.l7.attempt.response_leg = .sending_body_excess;
             server.counters.increment("l7_response_excess_sent");
-            const base = stream.l7.response_head_len_marker;
+            const base = stream.l7.attempt.response_head_len_marker;
             // These are bytes the origin actually delivered past its head —
             // the bound `DirectionState.pending` used to check for this write
             // before the channel owned the cursor.
@@ -4187,8 +4187,8 @@ pub fn Proxy(comptime runtime: Runtime) type {
         /// body ended there, else pump the remaining body from the origin.
         fn afterResponseExcess(server: *ServerType, stream: *StreamType) void {
             assert(stream.phase == .exchanging);
-            stream.l7.response_leg = .pumping_body;
-            if (framingDoneOf(&stream.l7.response_framing)) return finishExchange(server, stream);
+            stream.l7.attempt.response_leg = .pumping_body;
+            if (framingDone(stream)) return finishExchange(server, stream);
             // The session is a multiplexed exchange's client (#275): its
             // body pump offers DATA rather than sending.
             if (stream.muxed()) return H2Exchange.pumpBody(server, stream);
@@ -4258,7 +4258,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
 
             pub fn beforeRecv(stream: *StreamType) void {
                 assert(stream.phase == .exchanging);
-                assert(stream.l7.response_leg == .pumping_body);
+                assert(stream.l7.attempt.response_leg == .pumping_body);
                 assert(stream.l7.pending_verdict == .none); // response_started.
             }
 
@@ -4267,12 +4267,12 @@ pub fn Proxy(comptime runtime: Runtime) type {
             /// invariant must still hold after the await.
             pub fn onRecvEntry(stream: *StreamType) void {
                 assert(stream.phase == .exchanging);
-                assert(stream.l7.response_leg == .pumping_body);
+                assert(stream.l7.attempt.response_leg == .pumping_body);
                 assert(stream.l7.pending_verdict == .none); // response_started.
             }
 
             pub fn feed(stream: *StreamType, chunk: []const u8) pump.FeedResult {
-                return feedFraming(&stream.l7.response_framing, chunk);
+                return feedFraming(&stream.l7.attempt.response_framing, chunk);
             }
 
             /// Response body bytes that reached the client. The head and
@@ -4284,13 +4284,13 @@ pub fn Proxy(comptime runtime: Runtime) type {
             }
 
             pub fn framingDone(stream: *StreamType) bool {
-                return framingDoneOf(&stream.l7.response_framing);
+                return framingDoneOf(&stream.l7.attempt.response_framing);
             }
 
             pub fn onRecvError(server: *ServerType, stream: *StreamType, err: Io.RecvError) void {
                 const conn = stream.conn;
                 if (err == error.EndOfStream) {
-                    if (stream.l7.response_framing == .until_close) {
+                    if (stream.l7.attempt.response_framing == .until_close) {
                         // The origin's EOF is this framing's terminator.
                         finishExchange(server, stream);
                         return;
@@ -4319,7 +4319,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
             pub fn onSendEntry(server: *ServerType, stream: *StreamType) bool {
                 _ = server;
                 assert(stream.phase == .exchanging);
-                assert(stream.l7.response_leg == .pumping_body);
+                assert(stream.l7.attempt.response_leg == .pumping_body);
                 assert(stream.l7.pending_verdict == .none); // response_started.
                 return false;
             }
@@ -4338,7 +4338,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
             const conn = stream.conn;
             assert(stream.phase == .exchanging);
             assert(stream.l7.response_started);
-            stream.l7.response_leg = .done;
+            stream.l7.attempt.response_leg = .done;
             server.counters.increment("l7_responses");
             // #423: the whole response reached the client.
             assert(stream.log.status != 0);
@@ -4404,8 +4404,8 @@ pub fn Proxy(comptime runtime: Runtime) type {
             stream.log.outcome = .ok;
             server.logExchange(stream);
 
-            const request_complete = stream.l7.request_leg == .done;
-            if (stream.l7.upstream_reusable and request_complete and !server.draining) {
+            const request_complete = stream.l7.attempt.request_leg == .done;
+            if (stream.l7.attempt.upstream_reusable and request_complete and !server.draining) {
                 parkUpstream(server, stream);
             }
             // A multiplexed exchange's end is its stream's (#275): there is
@@ -4600,7 +4600,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
             if (stream.l7.response_started) {
                 return false;
             }
-            if (stream.armed.data_client_to_upstream and stream.l7.request_op_on_client) {
+            if (stream.armed.data_client_to_upstream and stream.l7.attempt.request_op_on_client) {
                 return false;
             }
             return true;
@@ -4836,7 +4836,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
         /// the request leg already done.
         fn replayEligible(stream: *const StreamType) bool {
             assert(stream.phase == .exchanging);
-            if (!stream.l7.upstream_was_reused) {
+            if (!stream.l7.attempt.upstream_was_reused) {
                 return false;
             }
             // No reply does not prove the origin never acted. A proxy may
@@ -4870,8 +4870,8 @@ pub fn Proxy(comptime runtime: Runtime) type {
             if (stream.l7.request_body_pumped) {
                 return false; // Relay chunks flowed; not reconstructible.
             }
-            assert(stream.l7.request_leg != .idle);
-            assert(stream.l7.request_leg != .pumping_body); // Implied by the flag.
+            assert(stream.l7.attempt.request_leg != .idle);
+            assert(stream.l7.attempt.request_leg != .pumping_body); // Implied by the flag.
             return true;
         }
 
@@ -4882,16 +4882,9 @@ pub fn Proxy(comptime runtime: Runtime) type {
             assert(stream.phase == .exchanging);
             assert(stream.l7.pending_verdict == .none);
             assert(stream.l7.replay_used); // Spent before the try began.
-            // A replay always precedes any #181 retry, never follows one:
-            // it needs a *reused* checkout, and a retry only ever dials
-            // fresh. So the rebuild below defaulting the tried set to
-            // empty is the truth, not a reset.
+            // Only a reuse can be stale. Dial retries go fresh, and
+            // an interim would already have ruled out a replay (§7).
             assert(stream.l7.tried_count == 0);
-            // No interim was relayed, so the rebuild below defaulting
-            // `interims_seen` to zero is the truth rather than a reset —
-            // `replayEligible` refuses a replay once one has gone out
-            // (#232), and this is what would trip if that ever stopped
-            // being true.
             assert(stream.l7.interims_seen == 0);
             assert(!stream.armed.data_client_to_upstream);
             assert(!stream.armed.data_upstream_to_client);
@@ -4904,58 +4897,20 @@ pub fn Proxy(comptime runtime: Runtime) type {
             stream.upstream = null;
             stream.upstream_socket = null;
             server.counters.increment("upstream_replayed");
-            // Rebuild the per-try state from the §7 source of truth — the
-            // client's bytes, intact in the head buffer (the eligible legs sent
-            // only from it). The same bytes parsed at routing, so this
-            // cannot fail; the framing tracker MUST re-derive from the
-            // parse — the coalesced excess was already fed once and will
-            // be fed again on the fresh try.
-            //
-            // The scratch is held for that parse and what reads it, and is
-            // back before the dial: a dial to a multiplexed origin renders
-            // at once, and the render borrows it too (#275). Holding it
-            // across the dial crashed the simulator on its first HTTP/2
-            // cluster replay.
+            // Reset the legs, not the request. The fresh try feeds the
+            // same coalesced body again, so start its framing at the head.
+            // Return the scratch before dialing: an HTTP/2 origin renders
+            // immediately and borrows it again (#275).
             const pick = pick: {
                 const storage = server.borrowHeaderScratch();
                 defer server.returnHeaderScratch();
                 const request = reparsedHead(server, stream, storage);
-                stream.l7 = .{
-                    .request_method = stream.l7.request_method,
+                stream.l7.attempt = .{
                     .request_framing = framingFromParsed(request.framing),
-                    .request_head_len = stream.l7.request_head_len,
-                    .client_keep_alive = stream.l7.client_keep_alive,
-                    .replay_used = true,
-                    // The §8 cap rides across too: a replay is the *same*
-                    // client-visible request taking its one free retry, not a
-                    // new exchange, so it must not win itself a fresh budget.
-                    // Dropping it here would silently uncap the rest of the
-                    // exchange, since `storeDeadline` stops clamping at zero.
-                    .request_deadline_ns = stream.l7.request_deadline_ns,
-                    // And whose deadline it is, which decides its answer.
-                    .grpc_deadline = stream.l7.grpc_deadline,
-                    // The #180 claim rides across, and must: the tunnel
-                    // buffer is held on the connection, so a rebuild that
-                    // dropped this flag would re-render the head *without*
-                    // its participating `Upgrade` — the origin would answer
-                    // an ordinary request, the client would get a `200` it
-                    // never asked for, and the claim would sit unspent until
-                    // the connection closed. Found by the simulator, on a
-                    // seed where a stale checkout replayed a handshake.
-                    .upgrade_requested = stream.l7.upgrade_requested,
-                    // upstream_was_reused stays default-false: the replay try
-                    // is a fresh dial, and a second early failure answers 502.
                 };
                 stream.directions = .{ .{}, .{} };
-                // A fresh pick and a fresh dial — never another checkout (§7):
-                // the endpoint's whole idle list may be stale the same way.
-                //
-                // The replay is a fresh try against the same cluster, so it
-                // meets the same §8 cap; its budget is already spent (§7), so
-                // a cap hit here answers rather than replaying again — and
-                // the same request key (#178), re-derived from the re-parse
-                // exactly like the framing: same bytes, same key.
-                stream.l7.sticky_cookie = stickyCookieOf(server, stream, &request);
+                // Pick again under the same cap. Never take another parked
+                // socket: the whole idle list may be stale the same way.
                 break :pick pickAgain(server, stream, &request) orelse return;
             };
             assert(!server.headerScratchLent());
@@ -5059,7 +5014,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
             // with `request_head_len`'s zero.
             assert(stream.head_len >= 1);
             assert(stream.l7.request_head_len <= stream.head_len);
-            if (!framingDoneOf(&stream.l7.request_framing)) return false;
+            if (!framingDoneOf(&stream.l7.attempt.request_framing)) return false;
             return stream.head_len == stream.l7.request_head_len;
         }
 
@@ -5850,7 +5805,7 @@ pub fn Proxy(comptime runtime: Runtime) type {
 
         pub fn framingDone(stream: *const StreamType) bool {
             assert(stream.l7.response_started);
-            return framingDoneOf(&stream.l7.response_framing);
+            return framingDoneOf(&stream.l7.attempt.response_framing);
         }
 
         /// Advance a framing tracker over `bytes`, reporting how many of
