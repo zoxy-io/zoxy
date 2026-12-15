@@ -783,7 +783,8 @@ pub fn outboundSent(engine: *Engine, n: usize) void {
 /// Chunked by the caller: `tls_app_chunk_bytes` is what the outbox is
 /// sized against, so a larger plaintext has nowhere to go.
 pub fn sendApp(engine: *Engine, bytes: []const u8) !void {
-    assert(engine.isConnected());
+    // A peer's close_notify ends our reads, not our writes (RFC 8446 §6.1).
+    assert(engine.hs.writable());
     assert(bytes.len > 0);
     assert(bytes.len <= constants.tls_app_chunk_bytes);
     assert(engine.outboundRoom() >= app_record_bytes_max);

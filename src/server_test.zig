@@ -2569,6 +2569,36 @@ test "tls: a Finished that does not decrypt is refused with bad_record_mac (RFC 
     try bed.expectDrained();
 }
 
+test "tls: a final payload and close_notify in one read still get the whole echo (§6)" {
+    var bed: TestBed = undefined;
+    try bed.setUp(std.testing.allocator, .{
+        .sim = .{ .seed = 41 },
+        .server = .{ .conn_slots = 4, .relay_buffers = 2, .tls_engines = 2 },
+        .tls = true,
+    });
+    defer bed.tearDown();
+
+    // After the first echo, the client writes a second payload and the
+    // alert together. It leaves TCP open to hear the second echo.
+    var client: TlsClient = undefined;
+    try client.start(&bed.sim_io, TestBed.bindAddress(), .{
+        .host_name = fixture_host_name,
+        .app_data = echo_token,
+        .close_with_data = true,
+    });
+    var wind_down: TlsWindDown = .{ .bed = &bed, .expected = 1 };
+    wind_down.attach(&client);
+    try bed.sim_io.run();
+
+    try std.testing.expect(client.close_sent);
+    try std.testing.expectEqualStrings(echo_token ++ echo_token, client.app_received[0..client.app_received_len]);
+    // The origin closes on FIN; waiting for another read instead would
+    // keep the session alive until the idle deadline.
+    try std.testing.expectEqual(@as(u64, 0), bed.server.counters.get("deadline_expired"));
+    try std.testing.expect(bed.server.reconcile());
+    try bed.expectDrained();
+}
+
 test "tls: an L4 listener terminates, and relays the plaintext both ways" {
     // The whole promise in one scenario: a real zssl client handshakes
     // against the proxy, sends application data, and the origin — which
