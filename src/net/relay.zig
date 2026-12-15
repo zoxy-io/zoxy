@@ -139,12 +139,9 @@ pub fn Relay(comptime runtime: Runtime) type {
                     }
                 }
 
-                /// A FIN never arrives through here (relay has no length to
-                /// count down); the loop only leaves on EOF or teardown.
-                pub fn framingDone(stream: *StreamType) bool {
-                    _ = stream;
-                    return false;
-                }
+                /// If close_notify rode with plaintext, finish this direction
+                /// only once the last byte reached the origin (§6).
+                pub const framingDone = transformEnded;
 
                 pub fn onRecvError(server: *ServerType, stream: *StreamType, err: Io.RecvError) void {
                     const conn = stream.conn;
@@ -190,12 +187,8 @@ pub fn Relay(comptime runtime: Runtime) type {
                     maybeFinish(server, stream);
                 }
 
-                /// Unreachable for L4: `framingDone` is always false.
-                pub fn onComplete(server: *ServerType, stream: *StreamType) void {
-                    _ = server;
-                    _ = stream;
-                    unreachable;
-                }
+                /// A close with plaintext propagates the same FIN as a bare alert.
+                pub const onComplete = onDrained;
 
                 // -- the TLS transform (§4, #125) --
                 //
